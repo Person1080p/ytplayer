@@ -171,6 +171,24 @@ pub struct ClearBody {
     all: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimBody {
+    device_id: String,
+}
+
+/// `POST /player/claim`: this device started playing. Every other device pauses (see
+/// [`ServerEvent::Player`]): two devices playing the shared queue would each move it on at the
+/// end of their own copy of a song, cutting the other one off.
+pub async fn claim_player(State(st): State<SharedState>, Json(b): Json<ClaimBody>) -> ApiResult<serde_json::Value> {
+    if b.device_id.is_empty() || b.device_id.len() > 64 {
+        return Err(AppError::bad("invalid device id"));
+    }
+    *st.player.lock().unwrap_or_else(|p| p.into_inner()) = Some(b.device_id.clone());
+    st.emit(ServerEvent::Player { device_id: b.device_id });
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
 pub async fn clear(State(st): State<SharedState>, Json(b): Json<ClearBody>) -> ApiResult<Queue> {
     mutate(&st, |q| {
         if b.all {

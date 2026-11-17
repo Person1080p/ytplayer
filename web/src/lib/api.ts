@@ -361,6 +361,8 @@ export const api = {
   setLiked: (track: Track, liked: boolean) =>
     req<LikedState>(`/tracks/${enc(track.videoId)}/liked`, { method: "PUT", body: { track, liked } }),
   history: () => req<HistoryEntry[]>("/history"),
+  /** This device started playing: the server tells the others to stop. */
+  claimPlayer: (deviceId: string) => req<{ ok: boolean }>("/player/claim", { body: { deviceId } }),
   playback: (ev: {
     sessionId: string;
     track: Track;
@@ -368,7 +370,7 @@ export const api = {
     position: number;
     duration?: number;
     source?: string | null;
-  }) => req<{ ok: boolean }>("/playback", { body: ev }),
+  }) => req<{ ok: boolean; player?: string | null }>("/playback", { body: ev }),
 
   queue: {
     get: () => req<Queue>("/queue"),

@@ -421,6 +421,11 @@ async fn youtube_stream(
                             "This video isn't available on YouTube any more. Pick another with ⋯ → Change audio source.".into(),
                         ));
                     }
+                    // YouTube is limiting this server: the pipe runs yt-dlp too, and would only
+                    // fail the same way (and keep the limit going).
+                    if missing::rate_limited(&format!("{e:#}")) {
+                        return Tried::Failed(AppError::NotConfigured("YouTube is limiting this server right now; try again in a while".into()));
+                    }
                     break;
                 }
             };

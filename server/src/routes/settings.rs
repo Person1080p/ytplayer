@@ -536,5 +536,6 @@ pub async fn clear_youtube_log() -> ApiResult<Value> {
 
 pub async fn playback_event(State(st): State<SharedState>, Json(ev): Json<PlaybackEvent>) -> ApiResult<Value> {
     playback::handle(&st, ev).await?;
-    Ok(ok())
+    let player = st.player.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    Ok(Json(json!({ "ok": true, "player": player })))
 }

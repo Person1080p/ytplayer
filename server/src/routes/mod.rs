@@ -72,6 +72,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/queue/clear", post(queue::clear))
         .route("/queue/shuffle", post(queue::shuffle))
         .route("/queue/autoplay", post(queue::autoplay))
+        .route("/player/claim", post(queue::claim_player))
         // saved playlists
         .route("/playlists", get(playlists::list).post(playlists::create))
         .route("/playlists/{id}", get(playlists::get).put(playlists::update).delete(playlists::delete))

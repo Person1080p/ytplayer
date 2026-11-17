@@ -44,6 +44,7 @@ async fn main() -> anyhow::Result<()> {
         lastfm: LastFm::new(http.clone(), db.clone(), cfg.lastfm_api_key.clone(), cfg.lastfm_api_secret.clone()),
         queue: Mutex::new(Queue::load(&db).await),
         sessions: Mutex::new(HashMap::new()),
+        player: std::sync::Mutex::new(None),
         tailscale: Arc::new(Mutex::new(tailscale::TailscaleInfo::default())),
         events,
         http,

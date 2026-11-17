@@ -105,7 +105,12 @@ let pendingVideoId: string | null = null;
 let sessionId = "";
 let sessionTrack: Track | null = null;
 let lastReportAt = 0;
-let triedFallback = false;
+/** Recoveries tried after the current song failed: 0 none, 1 reloaded at the same spot, 2 yt-dlp's pipe. */
+let recoveries = 0;
+/** Songs skipped in a row because nothing could play them (reset by a song that plays, or the user). */
+let failedInARow = 0;
+/** After this many, stop instead of running through the whole queue (and asking YouTube for each). */
+const MAX_FAILED_IN_A_ROW = 3;
 let loadToken = 0;
 let warmTimer: ReturnType<typeof setTimeout> | undefined;
 /** Video id the active element has loaded (set once its audio is actually in place). */
@@ -282,9 +287,114 @@ function onStall() {
   // Without Opus, YouTube has only the one AAC file that plays right: a reload gets the same.
   if (!opusOk && get().source === "youtube") return;
   if (!lower || performance.now() - lastQualityReload < 20000) return;
+  if (!switchQuality()) return; // the next song gets the lower quality
   lastQualityReload = performance.now();
   get().toastMsg("Slow connection to the server: switching to lower quality");
-  reloadAtPosition();
+}
+
+// ---- switching quality mid-song -------------------------------------------------------------
+
+/** A lower-quality copy of the playing song, loading in the spare element (see `switchQuality`). */
+type Swap = { el: HTMLAudioElement; ac: AbortController; timer: ReturnType<typeof setTimeout>; source?: AudioSource };
+let swap: Swap | null = null;
+/** `loadToken` of the song whose switch failed (its new stream couldn't seek): not tried again. */
+let swapFailedFor = -1;
+
+function seekableAt(el: HTMLAudioElement, t: number) {
+  const s = el.seekable;
+  for (let i = 0; i < s.length; i++) if (s.start(i) <= t && t <= s.end(i)) return true;
+  return false;
+}
+
+/**
+ * Move the playing song to the (now lower) quality budget without losing its place. The new
+ * stream loads in the spare element, is moved to the same spot, and replaces the playing one only
+ * once it's ready to play there. A stream that can't seek (a Plex or Jellyfin transcode, yt-dlp's
+ * pipe) is dropped, and the song carries on as it was. With a single element (iOS) reloading would
+ * start the song over unless it has only just begun, so there the next song gets the new budget.
+ * False: nothing was started.
+ */
+function switchQuality(): boolean {
+  const it = current();
+  if (!it || it.track.videoId !== activeVideoId || isSilent() || swapFailedFor === loadToken) return false;
+  if (!dual) {
+    if (audio.currentTime > 10) return false;
+    reloadAtPosition();
+    return true;
+  }
+  if (fade) return false;
+  cancelSwap();
+  const old = audio;
+  const el = spareEl();
+  if (spare?.el === el) spare = null; // the next song preloads again afterwards
+  const videoId = it.track.videoId;
+  const token = loadToken;
+  const local = localUrl(videoId);
+  const url = local ?? playUrl(it.track);
+  const ac = new AbortController();
+  const s: Swap = {
+    el,
+    ac,
+    timer: setTimeout(() => swap === s && failSwap(token), 30000),
+    source: local ? "local" : undefined,
+  };
+  swap = s;
+  let seeks = 0;
+  /** Where the new stream should be: where the playing one is now (it may have moved on). */
+  const align = () => {
+    const target = old.currentTime;
+    if (Math.abs(el.currentTime - target) <= 2) return true;
+    if (++seeks > 3 || !seekableAt(el, target)) failSwap(token);
+    else el.currentTime = target;
+    return false;
+  };
+  const check = () => {
+    if (swap !== s) return;
+    if (token !== loadToken || audio !== old) return cancelSwap();
+    if (el.seeking || el.readyState < 3 || !align()) return;
+    swap = null;
+    clearTimeout(s.timer);
+    ac.abort();
+    // The same play carries on: no second "start" report for it.
+    const reported = lastReportAt;
+    activate(el, videoId, !old.paused, 0);
+    lastReportAt = reported;
+    if (s.source) set({ source: s.source });
+  };
+  const opts = { signal: ac.signal };
+  el.addEventListener("loadedmetadata", () => swap === s && align(), opts);
+  el.addEventListener("canplay", check, opts);
+  el.addEventListener("seeked", check, opts);
+  el.addEventListener("error", () => swap === s && failSwap(token), opts);
+  el.src = url;
+  assign(el, videoId, url);
+  if (!local) {
+    api
+      .source(videoId)
+      .then((r) => {
+        knownSource.set(videoId, r.source);
+        setKbps(el, videoId, r.kbps ?? typicalKbps(r.source));
+        if (swap === s) s.source = r.source;
+      })
+      .catch(() => {});
+  }
+  return true;
+}
+
+/** The switch can't work for this song: keep playing the stream it has. */
+function failSwap(token: number) {
+  swapFailedFor = token;
+  cancelSwap();
+}
+
+/** Drop a quality switch being prepared, freeing the spare element. */
+function cancelSwap() {
+  const s = swap;
+  if (!s) return;
+  swap = null;
+  clearTimeout(s.timer);
+  s.ac.abort();
+  if (s.el !== audio) resetEl(s.el);
 }
 
 /** Reload the current song at the current quality budget, carrying on from the same spot. */
@@ -312,6 +422,7 @@ function reloadAtPosition(play = true) {
 export function reloadSource(videoId: string) {
   bumpSourceRev(videoId);
   invalidateLocal(videoId);
+  cancelSwap();
   for (const [k, v] of blobs) {
     if (!k.startsWith(`${videoId}|`) && !k.startsWith(`${videoId}pipe|`)) continue;
     if (!els.some((el) => el.src === v.url)) URL.revokeObjectURL(v.url);
@@ -436,11 +547,74 @@ function loadBlob(videoId: string, via?: "pipe"): Promise<Loaded> {
   return p;
 }
 
+// ---- one device plays at a time -------------------------------------------------------------
+// Every device follows the shared queue, and each moves it on when its own copy of a song ends
+// (or fails). Two devices playing at once would play over each other and cut each other's songs
+// short, so a device that starts playing claims the player and the others pause.
+
+/** This page, among the devices playing the queue. */
+const deviceId = randomId();
+/** The device that last claimed the player, as far as this page knows. */
+let playerDevice: string | null = null;
+/**
+ * This device's latest claim: `state` of the request, and whether its event has come back on the
+ * event stream (the server sends claims in the order it took them, so any claim seen before ours
+ * came back is older than ours).
+ */
+let claim: { state: "sent" | "ok" | "failed"; echoed: boolean } | null = null;
+
+function claimPlayer() {
+  if (playerDevice === deviceId) return;
+  playerDevice = deviceId;
+  const c: NonNullable<typeof claim> = { state: "sent", echoed: false };
+  claim = c;
+  const send = (retry: boolean) =>
+    api.claimPlayer(deviceId).then(
+      () => (c.state = "ok"),
+      () => {
+        if (claim !== c) return;
+        if (retry) setTimeout(() => claim === c && send(false), 2000);
+        else c.state = "failed";
+      },
+    );
+  void send(true);
+}
+
+/** A claim on the event stream. */
+function playerEvent(id: string) {
+  if (id === deviceId) {
+    if (claim) claim.echoed = true;
+    return;
+  }
+  // Ours is on its way and the server hasn't sent it back yet: this claim came before it.
+  if (playerDevice === deviceId && claim && !claim.echoed && claim.state !== "failed") return;
+  otherDevicePlaying(id);
+}
+
+/** Another device started playing: stop here. */
+function otherDevicePlaying(id: string) {
+  playerDevice = id;
+  claim = null;
+  if (audio.paused && !get().playing) return;
+  const it = current();
+  if (pending && it) {
+    // A song is on its way and would start once it arrives: load it paused instead.
+    setSrc(it.track, false);
+    set({ buffering: false });
+  }
+  pause();
+  get().toastMsg("Playing on another device");
+}
+
 // ---- reporting -------------------------------------------------------------------------
 
 function report(event: "start" | "progress" | "end") {
   if (!sessionTrack || !sessionId) return;
   lastReportAt = Date.now();
+  // The server's answer says who has the player; it only counts against this device's claim if
+  // the claim was settled before this report was sent (else the server may not have it yet).
+  const sentClaim = claim;
+  const settled = !!sentClaim && sentClaim.state !== "sent";
   api
     .playback({
       sessionId,
@@ -449,6 +623,12 @@ function report(event: "start" | "progress" | "end") {
       position: audio.currentTime || 0,
       duration: isFinite(audio.duration) ? audio.duration : undefined,
       source: get().source,
+    })
+    .then((r) => {
+      // The event stream may have missed another device's claim (iOS drops it in the background).
+      if (!r.player || r.player === deviceId || audio.paused) return;
+      if (playerDevice === deviceId && !(claim === sentClaim && settled)) return;
+      otherDevicePlaying(r.player);
     })
     .catch(() => {});
 }
@@ -463,7 +643,9 @@ function beginSession(track: Track) {
 // ---- loading ---------------------------------------------------------------------------
 
 function setSrc(track: Track, autoplay: boolean, fadeSeconds = 0) {
-  triedFallback = false;
+  recoveries = 0;
+  // A quality switch being prepared in the spare element: that element is about to be reused.
+  cancelSwap();
   const token = ++loadToken;
   pending = true;
   // `playing`: what it will do once loaded, so the button shows that (with the loading ring).
@@ -654,7 +836,8 @@ function currentLoaded() {
 }
 
 function maybePreload() {
-  if (!dual || fade) return;
+  // `swap`: the spare element is busy with the playing song at a lower quality.
+  if (!dual || fade || swap) return;
   const q = get().queue;
   const cur = current();
   const n = q?.items[q.index + 1];
@@ -764,8 +947,9 @@ function checkCrossfade() {
   next(true, remaining);
 }
 
-/** Call inside a click handler so mobile browsers allow playback to start. */
-function prime(track: Track, fadeSeconds = 0) {
+/** Call inside a click handler so mobile browsers allow playback to start. `auto`: not the user's doing. */
+function prime(track: Track, fadeSeconds = 0, auto = false) {
+  if (!auto) failedInARow = 0;
   pendingVideoId = track.videoId;
   if (isTailnet()) unlockAudio();
   beginSession(track);
@@ -783,6 +967,7 @@ function follow(q: Queue | null) {
   if (!item) {
     if (loadedUid) {
       endFade();
+      cancelSwap();
       audio.pause();
       audio.removeAttribute("src");
       audio.load();
@@ -882,6 +1067,7 @@ for (const el of els) {
 
 on("playing", () => {
   set({ playing: true, buffering: false });
+  claimPlayer();
   if (lastReportAt === 0) report("start");
 });
 on("pause", () => set({ playing: false }));
@@ -897,6 +1083,7 @@ on("progress", () => {
 });
 on("timeupdate", () => {
   set({ position: audio.currentTime });
+  if (audio.currentTime >= 30) failedInARow = 0;
   publishBuffered();
   if (!audio.paused && Date.now() - lastReportAt > 15000) report("progress");
   maybePreload();
@@ -914,6 +1101,7 @@ on("timeupdate", () => {
   }
 });
 on("ended", () => {
+  failedInARow = 0;
   report("end");
   sessionTrack = null;
   next(true);
@@ -921,6 +1109,14 @@ on("ended", () => {
 on("error", () => {
   const it = current();
   if (!it || !audio.src) return;
+  // Only a song that was playing (or about to) may be started again. A device sitting paused on
+  // the shared queue, whose copy of the song failed to load in the background, must stay quiet
+  // and must not skip the queue for every device: play() loads it again when asked.
+  const wantsPlay = !audio.paused || get().playing;
+  if (!wantsPlay) {
+    set({ buffering: false });
+    return;
+  }
   const local = localUrl(it.track.videoId);
   if (local && audio.src === local) {
     // The file in the music folder couldn't be played (moved, unreadable): the server plays it.
@@ -939,11 +1135,12 @@ on("error", () => {
     audio.play().catch(() => {});
     return;
   }
-  if (!triedFallback) {
-    // Retry through yt-dlp's pipe mode (no seeking, but robust).
-    triedFallback = true;
+  if (recoveries < 2) {
+    const step = recoveries++;
     const token = loadToken;
     if (isTailnet()) {
+      // Retry through yt-dlp's pipe mode (the download was whole, so there's no spot to keep).
+      recoveries = 2;
       loadBlob(it.track.videoId, "pipe")
         .then((l) => {
           if (token !== loadToken) return;
@@ -955,20 +1152,34 @@ on("error", () => {
     } else {
       // The page's address may have stopped reaching the server (e.g. left home Wi-Fi):
       // re-check, and reload this track over the Tailscale fallback if that's now in use.
-      const at = audio.currentTime;
+      const el = audio;
+      const at = el.currentTime;
       detectConnection(true).then((c) => {
-        if (token !== loadToken) return;
+        if (token !== loadToken || audio !== el) return;
         if (c?.mode === "tailnet") {
           setSrc(it.track, true);
-          if (at > 0) audio.addEventListener("loadedmetadata", () => (audio.currentTime = at), { once: true });
           return;
         }
-        const url = streamUrl(it.track.videoId, "pipe");
-        audio.src = url;
-        assign(audio, it.track.videoId, url);
-        audio.play().catch(() => {});
+        // First the same stream again, from the same spot: a dropped connection or an expired
+        // YouTube link (the server looks the song up afresh) carries on where it stopped. Then
+        // yt-dlp's pipe, which works when YouTube's links don't but can't seek: the song starts over.
+        const url = step === 0 ? playUrl(it.track) : streamUrl(it.track.videoId, "pipe");
+        el.src = url;
+        assign(el, it.track.videoId, url);
+        quiet();
+        if (step === 0 && at > 0) el.addEventListener("loadedmetadata", () => audio === el && (el.currentTime = at), { once: true });
+        el.play().catch(() => {});
       });
     }
+    return;
+  }
+  if (++failedInARow >= MAX_FAILED_IN_A_ROW) {
+    // Song after song failing is the server's link to YouTube (blocked or rate-limited), not the
+    // songs: skipping on would run through the queue and keep YouTube's block going.
+    failedInARow = 0;
+    audio.pause();
+    set({ playing: false, buffering: false });
+    get().toastMsg("Several songs in a row couldn't play, so playback stopped. YouTube may be blocking the server for a while.");
     return;
   }
   get().toastMsg(`Couldn't play “${it.track.title}”, skipping`);
@@ -1013,7 +1224,9 @@ export function play() {
   const it = current();
   if (!it) return;
   if (isTailnet()) unlockAudio();
-  if (it.uid !== loadedUid || isSilent() || !audio.src) {
+  failedInARow = 0;
+  // `error`: it failed to load (e.g. while this device sat paused): load it afresh.
+  if (it.uid !== loadedUid || isSilent() || !audio.src || audio.error) {
     loadedUid = it.uid;
     beginSession(it.track);
     setSrc(it.track, true);
@@ -1049,7 +1262,7 @@ export function next(auto = false, fadeSeconds = 0) {
     audio.pause();
     return;
   }
-  prime(n.track, fadeSeconds);
+  prime(n.track, fadeSeconds, auto);
   apply(api.queue.setIndex(q.index + 1));
 }
 
@@ -1132,6 +1345,7 @@ async function eventLoop() {
             if (ev.type === "queue") get().setQueue(ev.queue);
             if (ev.type === "import") set((s) => ({ importTick: s.importTick + 1 }));
             if (ev.type === "profile") loadProfile();
+            if (ev.type === "player" && typeof ev.deviceId === "string") playerEvent(ev.deviceId);
             if (ev.type === "missing")
               set((s) => {
                 const m = new Set(s.missing);

@@ -70,6 +70,11 @@ pub async fn clear(st: &AppState, video_id: &str) {
 /// network or rate-limit problem).
 pub fn video_gone(error: &str) -> bool {
     let e = error.to_lowercase();
+    // YouTube's answer while it's limiting this server reads "Video unavailable. This content
+    // isn't available, try again later.": every song fails that way for a while, none is gone.
+    if rate_limited(&e) {
+        return false;
+    }
     [
         "video unavailable",
         "private video",
@@ -90,6 +95,14 @@ pub fn video_gone(error: &str) -> bool {
     .any(|m| e.contains(m))
 }
 
+/// Whether a yt-dlp error is YouTube limiting or blocking this server (it passes with time).
+pub fn rate_limited(error: &str) -> bool {
+    let e = error.to_lowercase();
+    ["try again later", "429", "too many requests", "rate-limit", "rate limit", "sign in to confirm"]
+        .iter()
+        .any(|m| e.contains(m))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -98,5 +111,7 @@ mod tests {
         assert!(super::video_gone("ERROR: [youtube] abc: Private video. Sign in if you've been granted access"));
         assert!(!super::video_gone("HTTP Error 429: Too Many Requests"));
         assert!(!super::video_gone("timed out"));
+        assert!(!super::video_gone("ERROR: [youtube] abc: Video unavailable. This content isn't available, try again later."));
+        assert!(!super::video_gone("ERROR: [youtube] abc: Sign in to confirm you're not a bot."));
     }
 }

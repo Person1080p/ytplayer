@@ -28,7 +28,11 @@ pub enum ServerEvent {
     Scrobbled { video_id: String },
     Profile { active: String },
     /// A song has no audio anywhere (`missing`), or has again.
+    #[serde(rename_all = "camelCase")]
     Missing { video_id: String, missing: bool },
+    /// Device `device_id` started playing: the others stop, so one device plays the shared queue.
+    #[serde(rename_all = "camelCase")]
+    Player { device_id: String },
 }
 
 pub struct AppState {
@@ -44,6 +48,9 @@ pub struct AppState {
     pub lastfm: LastFm,
     pub queue: Mutex<Queue>,
     pub sessions: Mutex<HashMap<String, PlaySession>>,
+    /// The device that last started playing (`/player/claim`). Returned with playback reports, for
+    /// a device that missed the event (iOS drops the event stream in the background).
+    pub player: std::sync::Mutex<Option<String>>,
     pub events: broadcast::Sender<ServerEvent>,
     pub tailscale: Arc<Mutex<TailscaleInfo>>,
 }

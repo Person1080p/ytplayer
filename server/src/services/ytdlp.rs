@@ -26,6 +26,8 @@ const FORMAT: &str = "bestaudio[ext=m4a]/bestaudio[acodec=opus]/bestaudio/best";
 /// AAC-LC for browsers without Opus, at every level (see [`AudioLevel::format`]).
 const FORMAT_NO_HEAAC: &str = "140/bestaudio[ext=m4a][format_id!=139]/bestaudio[ext=m4a]/bestaudio/best";
 const URL_TTL: Duration = Duration::from_secs(60 * 60 * 4);
+/// Longest a lookup may take (it normally takes a few seconds).
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(60);
 /// YouTube clients yt-dlp asks first (`YTP_YOUTUBE_CLIENTS` overrides; empty: yt-dlp's choice).
 /// With a JS runtime (the Docker image has Deno) yt-dlp's own choice is the TV client, whose
 /// audio URLs googlevideo mostly answers with 403 now; the visionOS client's play.
@@ -243,7 +245,14 @@ impl YtDlp {
             if let Some(c) = clients {
                 cmd.arg("--extractor-args").arg(format!("youtube:player_client={c}"));
             }
-            cmd.arg(watch_url(video_id)).stdin(Stdio::null()).output()
+            cmd.arg(watch_url(video_id)).stdin(Stdio::null()).kill_on_drop(true);
+            // A yt-dlp that hangs (a stalled connection to YouTube) would hold this song's lookup,
+            // and every request for the song waiting on it, forever.
+            async move {
+                tokio::time::timeout(RESOLVE_TIMEOUT, cmd.output())
+                    .await
+                    .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "yt-dlp took too long")))
+            }
         };
         let mut out = run(self.clients.as_deref()).await;
         // The preferred clients can't get this video (or yt-dlp no longer knows them): yt-dlp's own.
@@ -261,7 +270,7 @@ impl YtDlp {
         };
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let outcome = if err.contains("429") || err.contains("Sign in to confirm") { "rate-limited" } else { "error" };
+            let outcome = if crate::services::missing::rate_limited(&err) { "rate-limited" } else { "error" };
             timer.done(outcome, None, 1, Some(err.chars().take(200).collect()));
             bail!("yt-dlp failed: {err}");
         }
