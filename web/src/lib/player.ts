@@ -1063,6 +1063,12 @@ for (const el of els) {
       spare = null; // load it normally when its turn comes
     }
   });
+  // Only the playing element (and one fading out) may make sound. iOS can start the spare by
+  // itself (resuming what an interruption stopped, when it holds the next song by then): that
+  // played over the current song, and pausing didn't reach it.
+  el.addEventListener("play", () => {
+    if (el !== audio && fade?.old !== el) el.pause();
+  });
 }
 
 on("playing", () => {
@@ -1237,7 +1243,8 @@ export function play() {
 
 export function pause() {
   endFade();
-  audio.pause();
+  // Every element: pause means silence, whatever else may have started.
+  for (const el of els) el.pause();
 }
 
 export function toggle() {
