@@ -301,6 +301,8 @@ a.btn { text-decoration: none; }
   padding: 2px 7px; border-radius: 6px; background: var(--bg-3); color: var(--text); font-size: 12px; font-variant-numeric: tabular-nums;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
 }
+/* Touch: a taller target (44px, Apple's minimum) in the same space, so a tap doesn't miss it. */
+@media (pointer: coarse) { .seek-hit:not(.bar) { height: 44px; margin: -8px 0; } }
 .seek-times { user-select: none; -webkit-user-select: none; display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-top: 6px; font-variant-numeric: tabular-nums; }
 .crossfade-range { width: 100%; max-width: 360px; accent-color: var(--accent); margin: 4px 0; }
 .np-controls { display: flex; align-items: center; justify-content: space-between; width: 100%; max-width: 420px; margin: 10px 0 18px; }

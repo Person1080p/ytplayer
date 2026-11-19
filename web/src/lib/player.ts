@@ -1079,6 +1079,7 @@ on("playing", () => {
 on("pause", () => set({ playing: false }));
 on("waiting", () => set({ buffering: true }));
 on("canplay", () => set({ buffering: false }));
+on("seeked", () => set({ position: shownTime() }));
 on("durationchange", () => {
   if (isFinite(audio.duration)) set({ duration: audio.duration });
   publishBuffered();
@@ -1088,7 +1089,7 @@ on("progress", () => {
   maybePreload();
 });
 on("timeupdate", () => {
-  set({ position: audio.currentTime });
+  set({ position: shownTime() });
   if (audio.currentTime >= 30) failedInARow = 0;
   publishBuffered();
   if (!audio.paused && Date.now() - lastReportAt > 15000) report("progress");
@@ -1252,11 +1253,28 @@ export function toggle() {
   else pause();
 }
 
+/** Where the last seek went: shown while the element is still getting there. */
+let seekTarget: { el: HTMLAudioElement; t: number } | null = null;
+/**
+ * The position to show. Mid-seek it's the target: Safari can report the old spot until the new
+ * one has loaded (HLS fetches its segment first), and the bar jumping back looked like the tap
+ * hadn't worked.
+ */
+function shownTime() {
+  const s = seekTarget;
+  if (s && s.el === audio && audio.seeking) return s.t;
+  seekTarget = null;
+  return audio.currentTime;
+}
+
 export function seek(t: number) {
   if (!isFinite(t)) return;
   endFade();
   quiet();
-  audio.currentTime = Math.max(0, Math.min(t, isFinite(audio.duration) ? audio.duration - 0.5 : t));
+  const to = Math.max(0, Math.min(t, isFinite(audio.duration) ? audio.duration - 0.5 : t));
+  audio.currentTime = to;
+  seekTarget = { el: audio, t: to };
+  set({ position: to });
 }
 
 /** `fadeSeconds`: crossfade into it (used near the end of a song when crossfade is on). */
