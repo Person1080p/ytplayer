@@ -175,3 +175,4 @@ Cargo features:
 
 - YouTube Music has no public API. The InnerTube endpoints and the cookie login can break when Google changes them, and using them may conflict with YouTube's Terms of Service. This project is intended for personal use.
 - iOS suspends PWAs aggressively. Background playback works, but auto-advancing to the next track while the screen is locked is less reliable than on Android.
+ 
