@@ -586,7 +586,20 @@ async fn hls_playlist(st: &SharedState, video_id: &str, quality: QualityQuery, q
             return Err(format!("not MP4 ({})", resolved.mime));
         }
         match fetch_index(st, &resolved).await {
-            Ok(Some(index)) => {
+            Ok(Some((index, head, total))) => {
+                // The player never asks for the bytes between the header and the first fragment
+                // (the index), so without these the cached copy would never be complete.
+                if let (Some(total), AudioLevel::High) = (total, quality.level()) {
+                    let meta = audiocache::Meta {
+                        title: resolved.title.clone(),
+                        artist: resolved.artist.clone(),
+                        album: resolved.album.clone(),
+                        thumbnail: resolved.thumbnail.clone(),
+                    };
+                    if let Some(tx) = st.audio_cache.tee(&youtube, 0, total, meta) {
+                        let _ = tx.send(head.into());
+                    }
+                }
                 let mut seg = format!("../{video_id}?via=dash");
                 for kv in query.split('&').filter(|kv| !kv.is_empty() && !kv.starts_with("via=")) {
                     seg.push('&');
@@ -605,8 +618,12 @@ async fn hls_playlist(st: &SharedState, video_id: &str, quality: QualityQuery, q
     Err(why)
 }
 
-/// Read the start of YouTube's file and its fragment index. Ok(None): not an indexed MP4.
-async fn fetch_index(st: &SharedState, resolved: &crate::services::ytdlp::ResolvedStream) -> anyhow::Result<Option<Mp4Index>> {
+/// Read the start of YouTube's file and its fragment index: the index, the bytes read (from the
+/// file's start) and the file's length if YouTube said. Ok(None): not an indexed MP4.
+async fn fetch_index(
+    st: &SharedState,
+    resolved: &crate::services::ytdlp::ResolvedStream,
+) -> anyhow::Result<Option<(Mp4Index, Vec<u8>, Option<u64>)>> {
     let get = |from: u64, to: u64| {
         let mut req = st.http.get(&resolved.url).header(header::RANGE, format!("bytes={from}-{to}"));
         for (k, v) in &resolved.headers {
@@ -619,18 +636,19 @@ async fn fetch_index(st: &SharedState, resolved: &crate::services::ytdlp::Resolv
             if !resp.status().is_success() {
                 anyhow::bail!("upstream returned {}", resp.status());
             }
-            anyhow::Ok(resp.bytes().await?.to_vec())
+            let total = body_span(resp.status(), resp.headers()).map(|(_, t)| t);
+            anyhow::Ok((resp.bytes().await?.to_vec(), total))
         }
     };
-    let mut head = get(0, 64 * 1024 - 1).await?;
+    let (mut head, total) = get(0, 64 * 1024 - 1).await?;
     // A long file's index can outgrow the first read: read up to its end.
     if let Some(end) = index_end(&head) {
         if end > head.len() as u64 && end < 4 * 1024 * 1024 {
-            let more = get(head.len() as u64, end - 1).await?;
+            let (more, _) = get(head.len() as u64, end - 1).await?;
             head.extend_from_slice(&more);
         }
     }
-    Ok(Mp4Index::parse(&head))
+    Ok(Mp4Index::parse(&head).map(|i| (i, head, total)))
 }
 
 /// An indexed MP4: the header (`ftyp` + `moov`) and its fragments as (offset, size, seconds).
