@@ -37,9 +37,9 @@ final class AppModel {
     var tab: Tab = .home
     var paths: [Tab: [Route]] = [:]
     var toast: String?
+    /// Resting state of Now Playing. The live drag position lives in `NowPlayingPanel` (not here), so a drag
+    /// frame does not invalidate every view observing the app model.
     var nowPlayingOpen = false
-    /// Live open fraction (0...1) while a finger is dragging Now Playing; nil when not dragging.
-    var nowPlayingDrag: Double?
     var sheet: AppSheet?
     var likedIDs: Set<String> = []
     var missing: Set<String> = []

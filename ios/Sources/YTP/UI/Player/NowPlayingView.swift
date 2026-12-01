@@ -2,74 +2,41 @@
 import SwiftUI
 import YTPCore
 
-/// Full-screen Now Playing (spec-ui 5.2).
+/// Full-screen Now Playing content (spec-ui 5.2). `NowPlayingHost` supplies the panel surface (background,
+/// backdrop, rounded corners) and the offset; this view lays out inside the safe area.
 struct NowPlayingView: View {
     @Environment(PlayerEngine.self) private var player
     @Environment(AppModel.self) private var model
-    @State private var dragIsVertical: Bool?
 
     var body: some View {
-        ZStack {
-            Theme.bg.ignoresSafeArea()
-            if let item = player.queue.current {
-                backdrop(item.track)
-                content(item.track)
-            } else {
-                Color.clear.onAppear { model.nowPlayingOpen = false }
-            }
+        if let item = player.queue.current {
+            content(item.track)
+        } else {
+            Color.clear.onAppear { model.nowPlayingOpen = false }
         }
-        .preferredColorScheme(.dark)
     }
 
-    /// Interactive drag-to-dismiss on the header and artwork only (the seek bar, controls and any scrolling
-    /// content are outside this region). Intent is decided in the first points; horizontal drags are ignored.
-    private var dismissDrag: some Gesture {
-        let h = Double(UIScreen.main.bounds.height)
-        return DragGesture(minimumDistance: 8)
-            .onChanged { v in
-                if dragIsVertical == nil {
-                    dragIsVertical = NowPlayingDrag.isVertical(dx: v.translation.width, dy: v.translation.height)
-                }
-                guard dragIsVertical == true else { return }
-                model.nowPlayingDrag = NowPlayingDrag.progress(startOpen: true, translationY: v.translation.height, height: h)
-            }
-            .onEnded { v in
-                let vertical = dragIsVertical == true
-                dragIsVertical = nil
-                guard vertical else { model.nowPlayingDrag = nil; return }
-                let p = NowPlayingDrag.progress(startOpen: true, translationY: v.translation.height, height: h)
-                let open = NowPlayingDrag.shouldOpen(progress: p, startOpen: true, velocityY: v.velocity.height)
-                withAnimation(.interpolatingSpring(stiffness: 220, damping: 28)) {
-                    model.nowPlayingOpen = open
-                    model.nowPlayingDrag = nil
-                }
-            }
-    }
-
-    private func backdrop(_ track: Track) -> some View {
-        GeometryReader { g in
-            CoverView(src: track.thumbnail, size: max(g.size.width, g.size.height), radius: 0)
-                .frame(width: g.size.width, height: g.size.height).clipped()
-                .scaleEffect(1.3).blur(radius: 60).saturation(1.4).opacity(0.35)
-        }
-        .ignoresSafeArea().allowsHitTesting(false)
-    }
-
+    /// The header, artwork and title block drag the panel down; so does the panel surface behind every gap (see
+    /// `NowPlayingHost`). The seek bar, the transport controls and the radio button keep their touches.
     private func content(_ track: Track) -> some View {
         let snap = player.snapshot
         return VStack(spacing: 0) {
             VStack(spacing: 12) {
                 header(track)
                 GeometryReader { g in
-                    let side = max(120, min(400, g.size.width * 0.78, g.size.height))
+                    // Fills the height the rest leaves over, so the controls never clip on short screens (SE).
+                    let side = max(0, min(400, g.size.width, g.size.height))
                     CoverView(src: track.thumbnail, size: side, videoId: track.videoId, radius: 14)
                         .shadow(color: .black.opacity(0.5), radius: 30, y: 20)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
             .contentShape(Rectangle())
-            .gesture(dismissDrag)
-            meta(track, snap).padding(.top, 14)
+            .modifier(NowPlayingDragGesture(startOpen: true))
+            meta(track, snap)
+                .padding(.top, 14)
+                .contentShape(Rectangle())
+                .modifier(NowPlayingDragGesture(startOpen: true))
             SeekBar(position: snap.position, duration: snap.duration, buffered: snap.buffered) { player.seek(to: $0) }
                 .padding(.top, 10)
             controls(track).padding(.top, 8)
@@ -79,12 +46,16 @@ struct NowPlayingView: View {
             .buttonStyle(.pill()).padding(.top, 14)
         }
         .frame(maxWidth: 520)
-        .padding(.horizontal, 24).padding(.bottom, 16)
+        .padding(.horizontal, 24)
+        .padding(.top, 4)
+        // Comfortable clearance above the home indicator (the safe area already excludes it).
+        .padding(.bottom, 18)
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
     }
 
     private func header(_ track: Track) -> some View {
         HStack {
-            Button { withAnimation(.spring(response: 0.38, dampingFraction: 0.88)) { model.nowPlayingOpen = false } } label: {
+            Button { withAnimation(NowPlayingPanel.toggleAnimation) { model.nowPlayingOpen = false } } label: {
                 Image(systemName: "chevron.down").font(.system(size: 22, weight: .semibold)).foregroundStyle(Theme.text)
                     .frame(width: 44, height: 44).contentShape(Rectangle())
             }
@@ -94,7 +65,6 @@ struct NowPlayingView: View {
             Spacer()
             MoreButton(track: track).frame(width: 44)
         }
-        .padding(.top, 4)
     }
 
     private func meta(_ track: Track, _ snap: PlayerSnapshot) -> some View {
@@ -130,13 +100,26 @@ struct NowPlayingView: View {
             }.buttonStyle(.plain).accessibilityLabel("Next")
             Spacer()
             Button {
-                model.nowPlayingOpen = false
+                withAnimation(NowPlayingPanel.toggleAnimation) { model.nowPlayingOpen = false }
                 model.tab = .queue
             } label: {
                 Image(systemName: "list.bullet").font(.system(size: 22)).foregroundStyle(Theme.text).frame(width: 40, height: 40)
             }.buttonStyle(.plain).accessibilityLabel("Queue")
         }
         .frame(maxWidth: 420)
+    }
+}
+
+/// Blurred artwork behind Now Playing; drawn by the host inside the panel's rounded surface.
+struct NowPlayingBackdrop: View {
+    let track: Track
+
+    var body: some View {
+        GeometryReader { g in
+            CoverView(src: track.thumbnail, size: max(g.size.width, g.size.height), radius: 0)
+                .frame(width: g.size.width, height: g.size.height).clipped()
+                .scaleEffect(1.3).blur(radius: 60).saturation(1.4).opacity(0.35)
+        }
     }
 }
 #endif

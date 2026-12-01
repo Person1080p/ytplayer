@@ -7,6 +7,8 @@ import YTPCore
 struct RootView: View {
     @Environment(AppModel.self) private var model
     @Environment(PlayerEngine.self) private var player
+    /// Live Now Playing drag, shared by the mini player and the host; only the host re-renders per drag frame.
+    @State private var nowPlayingPanel = NowPlayingPanel()
 
     var body: some View {
         @Bindable var model = model
@@ -28,6 +30,7 @@ struct RootView: View {
         .toolbarColorScheme(.dark, for: .tabBar)
         .background(Theme.bg.ignoresSafeArea())
         .overlay { NowPlayingHost() }
+        .environment(nowPlayingPanel)
         .overlay(alignment: .bottom) { ToastView() }
         .fullScreenCover(isPresented: $model.showSignIn) { GoogleSignInSheet() }
         .appSheets()
@@ -45,10 +48,19 @@ struct RootView: View {
         NavigationStack(path: Binding(get: { model.paths[tab] ?? [] }, set: { model.paths[tab] = $0 })) {
             content()
                 .background(Theme.bg.ignoresSafeArea())
+                .modifier(TabStatusBarBackdrop(enabled: tab != .home))   // Home applies its own
                 .routeDestinations()
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { MiniPlayerBar() }
         .id(model.profileGeneration)
+    }
+}
+
+/// The status-bar material band (see `statusBarBackdrop()`) on a tab's root screen.
+private struct TabStatusBarBackdrop: ViewModifier {
+    let enabled: Bool
+    func body(content: Content) -> some View {
+        if enabled { content.statusBarBackdrop() } else { content }
     }
 }
 

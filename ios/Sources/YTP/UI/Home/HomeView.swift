@@ -13,6 +13,7 @@ final class HomeModel {
     var loadingMore = false
     var failure: LoadFailure?
     var moreFailed = false
+    var moreError = ""
     var loadedOnce = false
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var folderCount = -1
@@ -22,7 +23,7 @@ final class HomeModel {
         generation += 1
         let gen = generation
         loading = true
-        if refresh { continuation = nil }
+        if refresh { continuation = nil; loadingMore = false } // a refresh supersedes any in-flight page
         failure = nil
         moreFailed = false
         let music = AppEnvironment.shared.data.music
@@ -52,6 +53,8 @@ final class HomeModel {
         let gen = generation
         loadingMore = true
         moreFailed = false
+        // Whatever happens (stale page, error, cancel) the flag is cleared, or paging would stay wedged for good.
+        defer { if gen == generation { loadingMore = false } }
         do {
             let feed = try await AppEnvironment.shared.data.music.homeMore(token: token)
             guard gen == generation else { return }
@@ -63,9 +66,14 @@ final class HomeModel {
                 continuation = feed.continuation
             }
         } catch {
-            if gen == generation, LoadFailure.from(error) != nil { moreFailed = true }
+            if gen == generation, let f = LoadFailure.from(error) { moreFailed = true; moreError = f.message }
         }
-        loadingMore = false // always, so a refresh during a stale request can't wedge paging
+    }
+
+    /// Distance, in points, from the bottom of the visible area to the end of the content; the second paging trigger.
+    func scrolled(contentBottom: CGFloat, viewport: CGFloat) async {
+        guard viewport > 0, contentBottom - viewport < viewport * 1.5 else { return }
+        await loadMoreIfNeeded()
     }
 
     /// Changes whenever a new page request may become possible, so the bottom sentinel re-evaluates while still on screen.
@@ -105,10 +113,16 @@ extension Array where Element == Shelf {
     }
 }
 
+private struct HomeBottomKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
 /// Home, "Listen now" (spec-ui 4.1).
 struct HomeView: View {
     @Environment(AppModel.self) private var model
     @State private var home = HomeModel()
+    @State private var viewport: CGFloat = 0
 
     var body: some View {
         ScrollView {
@@ -135,11 +149,22 @@ struct HomeView: View {
                         }
                 }
                 footer
+                pagingSentinel
             }
             .padding(.horizontal, Metrics.page)
             .padding(.bottom, 16)
+            .background(GeometryReader { g in
+                Color.clear.preference(key: HomeBottomKey.self, value: g.frame(in: .named("homeScroll")).maxY)
+            })
+        }
+        .coordinateSpace(name: "homeScroll")
+        .background(GeometryReader { g in Color.clear.onAppear { viewport = g.size.height }.onChange(of: g.size.height) { _, h in viewport = h } })
+        .onPreferenceChange(HomeBottomKey.self) { bottom in
+            // Second trigger: within 1.5 screens of the end, whatever the sentinel did.
+            Task { await home.scrolled(contentBottom: bottom, viewport: viewport) }
         }
         .refreshable { await home.load(refresh: true, youtubeOn: model.youtubeOn) }
+        .statusBarBackdrop()
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .navigationBar)
         .task(id: "\(model.youtubeOn)-\(model.statusLoaded)-\(model.profileGeneration)") {
@@ -194,11 +219,20 @@ struct HomeView: View {
         if home.loading && home.shelves.isEmpty && home.discover.isEmpty { Spinner() }
     }
 
+    /// After the last shelf: asks for the next page when it appears and again whenever the paging state changes while it is still on screen.
+    @ViewBuilder private var pagingSentinel: some View {
+        if home.continuation != nil || home.loadingMore {
+            Color.clear.frame(height: 1)
+                .onAppear { Task { await home.loadMoreIfNeeded() } }
+                .task(id: home.pagingKey) { await home.loadMoreIfNeeded() }
+        }
+    }
+
     @ViewBuilder private var footer: some View {
         if home.loadingMore { Spinner().frame(maxWidth: .infinity, minHeight: 44) }
         if home.moreFailed {
             HStack(spacing: 4) {
-                Text("Couldn't load more.").foregroundStyle(Theme.muted)
+                Text(home.moreError.isEmpty ? "Couldn't load more." : "Couldn't load more: \(home.moreError)").foregroundStyle(Theme.muted)
                 Button("Try again") { Task { await home.loadMore() } }.buttonStyle(LinkButtonStyle())
             }.font(.ytp(14)).padding(.vertical, 8)
         }

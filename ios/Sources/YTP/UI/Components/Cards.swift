@@ -35,14 +35,14 @@ struct HomeCard: View {
     private func card(_ isArtist: Bool) -> some View {
         VStack(alignment: isArtist ? .center : .leading, spacing: 6) {
             CoverView(src: item.thumbnail, size: width, round: isArtist, videoId: item.track?.videoId, radius: 8)
-            Text(item.title).font(.ytp(14, .semibold)).foregroundStyle(Theme.text).lineLimit(2)
+            Text(item.title).font(.ytp(14, .semibold)).foregroundStyle(Theme.text).lineLimit(2, reservesSpace: true)
                 .multilineTextAlignment(isArtist ? .center : .leading)
-            if !item.subtitle.isEmpty {
-                Text(item.subtitle).font(.ytp(12)).foregroundStyle(Theme.muted).lineLimit(2)
-                    .multilineTextAlignment(isArtist ? .center : .leading)
-            }
+            // Always present and reserved, so every card has the same height whatever its data.
+            Text(item.subtitle).font(.ytp(12)).foregroundStyle(Theme.muted).lineLimit(1, reservesSpace: true)
+                .multilineTextAlignment(isArtist ? .center : .leading)
         }
         .frame(width: width, alignment: isArtist ? .center : .leading)
+        .fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .combine)
     }
 }
@@ -79,11 +79,14 @@ struct ShelfView: View {
                 songGrid(rows: rows)
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(alignment: .top, spacing: 14) {
+                    // Plain HStack, not Lazy: a LazyHStack reports an estimated height until its children are realised,
+                    // which left a large blank gap under the shelf that collapsed on scroll. Shelves are short.
+                    HStack(alignment: .top, spacing: 14) {
                         ForEach(Array(items.enumerated()), id: \.offset) { i, item in
                             HomeCard(item: item, onPlay: playHandler(i))
                         }
                     }
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.bottom, 6)
                 }
             }
@@ -95,7 +98,7 @@ struct ShelfView: View {
     private func songGrid(rows: Int) -> some View {
         let columns = stride(from: 0, to: items.count, by: rows).map { Array($0..<min($0 + rows, items.count)) }
         return ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(alignment: .top, spacing: 16) {
+            HStack(alignment: .top, spacing: 16) {
                 ForEach(columns, id: \.first) { col in
                     VStack(spacing: 4) {
                         ForEach(col, id: \.self) { i in
@@ -116,16 +119,31 @@ struct ShelfView: View {
                             }
                         }
                     }
-                    .frame(width: 300, alignment: .topLeading)
+                    .frame(width: 300, height: columnHeight, alignment: .topLeading)
                 }
             }
             .padding(.bottom, 6)
         }
+        .frame(height: columnHeight + 6)
     }
+
+    /// Every column is exactly `rows` song rows of 48 pt with 4 pt gaps, even when the last one is short.
+    private var columnHeight: CGFloat { CGFloat(rows ?? 0) * 48 + CGFloat(max(0, (rows ?? 0) - 1)) * 4 }
 
     private func playHandler(_ index: Int) -> (() -> Void)? {
         guard let songs = songTracks else { return nil }
         return { Task { await player.play(tracks: songs, startingAt: index) } }
+    }
+}
+
+extension View {
+    /// Material band behind the status bar so scrolled content never collides with the clock/battery text.
+    func statusBarBackdrop() -> some View {
+        overlay(alignment: .top) {
+            Color.clear.frame(height: 0)
+                .background(.ultraThinMaterial, ignoresSafeAreaEdges: .top)
+                .allowsHitTesting(false)
+        }
     }
 }
 
