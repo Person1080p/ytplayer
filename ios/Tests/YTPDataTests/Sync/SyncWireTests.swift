@@ -1,0 +1,100 @@
+import Foundation
+import Testing
+import YTPCore
+@testable import YTPData
+
+@Suite("Sync wire format, addresses, helpers")
+struct SyncWireTests {
+    @Test func decodesTheContractExamplesTolerantly() throws {
+        let info = try JSONDecoder().decode(SyncInfo.self, from: Fixture.data("sync/info.json"))
+        #expect(info.protocolVersion == 1 && info.seq == 1234 && info.cache?.uploads == true && info.cache?.maxUploadBytes == 209_715_200)
+        let page = try JSONDecoder().decode(ChangesPage.self, from: Fixture.data("sync/changes_page.json"))
+        #expect(page.next == 41 && page.hasMore && page.changes.count == 3)
+        #expect(page.changes[0].key == "local\u{1F}dQw4w9WgXcQ")
+        #expect(EntityCodec.validate(page.changes[0]) == nil)
+        #expect(EntityCodec.validate(page.changes[1]) == "unknown entity")   // skipped, cursor still moves
+        #expect(EntityCodec.validate(page.changes[2]) == nil)               // explicit nulls decode
+    }
+
+    @Test func encodesPushWithExplicitNullData() throws {
+        let c = SyncChange(entity: "liked", key: "local\u{1F}abcdefghijk", deleted: true, changedAt: 1_764_590_002_000)
+        let v = try JSONValue.parse(JSONEncoder().encode(PushRequest(deviceId: "dev", changes: [c])))
+        #expect(v["deviceId"]?.stringValue == "dev")
+        let ch = try #require(v["changes"]?[0])
+        #expect(ch["data"] == .null && ch["deleted"]?.boolValue == true && ch["seq"] == nil)
+        #expect(ch["key"]?.stringValue == "local\u{1F}abcdefghijk")
+    }
+
+    @Test func validationRejectsBadRows() {
+        func liked(status: String = "matched", key: String = "local\u{1F}abcdefghijk", vid: String? = "abcdefghijk") -> SyncChange {
+            SyncChange(entity: "liked", key: key, deleted: false, changedAt: 1, data: .object([
+                "provider": "local", "providerId": "abcdefghijk", "title": "t", "artist": "a", "status": .string(status),
+                "addedAt": 1, "videoId": vid.map { .string($0) } ?? .null]))
+        }
+        #expect(EntityCodec.validate(liked()) == nil)
+        #expect(EntityCodec.validate(liked(status: "weird")) != nil)
+        #expect(EntityCodec.validate(liked(key: "local\u{1F}other")) != nil)
+        #expect(EntityCodec.validate(liked(vid: "bad id!")) != nil)
+        let pl = SyncChange(entity: "playlist", key: "NOTHEX", deleted: false, changedAt: 1, data: .object(["uid": "NOTHEX", "name": "x", "createdAt": 1, "updatedAt": 1, "items": [], "tracks": []]))
+        #expect(EntityCodec.validate(pl) != nil)
+        let st = SyncChange(entity: "setting", key: "plex.token", deleted: false, changedAt: 1, data: .object(["value": "x"]))
+        #expect(EntityCodec.validate(st) != nil)
+    }
+
+    @Test func normalizesAddresses() {
+        #expect(ServerAddress.normalize("192.168.1.10:8080") == "http://192.168.1.10:8080")
+        #expect(ServerAddress.normalize("  HTTPS://NAS.Tail.TS.NET/ ") == "https://nas.tail.ts.net")
+        #expect(ServerAddress.normalize("http://nas:8080/api/") == "http://nas:8080")
+        #expect(ServerAddress.normalize("https://box.example.com/ytp/api") == "https://box.example.com/ytp")
+        #expect(ServerAddress.normalize("ftp://x") == nil)
+        #expect(ServerAddress.normalize("") == nil)
+    }
+
+    @Test func atsPolicy() {
+        for h in ["192.168.1.2", "nas.local", "nas", "[fd00::1]", "fd00::1"] { #expect(ATSPolicy.allowsPlainHTTP(host: h), "\(h)") }
+        #expect(!ATSPolicy.allowsPlainHTTP(host: "nas.home.arpa"))
+        #expect(ATSPolicy.blocks("http://nas.home.arpa:8080"))
+        #expect(!ATSPolicy.blocks("https://nas.home.arpa"))
+        #expect(!ATSPolicy.blocks("http://192.168.1.2:8080"))
+    }
+
+    @Test func secureTransport() {
+        #expect(SyncTransportSecurity.isProtected("https://x.example.com"))
+        #expect(SyncTransportSecurity.isProtected("http://100.64.0.1:8080") && SyncTransportSecurity.isProtected("http://100.127.255.1"))
+        #expect(!SyncTransportSecurity.isProtected("http://100.128.0.1") && !SyncTransportSecurity.isProtected("http://192.168.1.2"))
+        #expect(SyncTransportSecurity.isProtected("http://nas.tail1234.ts.net:8080"))
+    }
+
+    @Test func streamingSHA256MatchesDigest() throws {
+        for n in [0, 1, 55, 56, 63, 64, 65, 1000, 3_000_000] {
+            let data = Data((0..<n).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+            var s = StreamingSHA256()
+            var off = 0
+            while off < n { let e = min(off + 777, n); s.update(data.subdata(in: off..<e)); off = e }
+            #expect(Digest.hex(s.finish()) == Digest.hex(Digest.sha256(data)), "n=\(n)")
+        }
+    }
+
+    @Test func canonicalJSONSortsKeys() {
+        let v: JSONValue = ["b": 1, "a": ["z": "x", "y": true], "c": nil]
+        #expect(CanonicalJSON.string(v) == #"{"a":{"y":true,"z":"x"},"b":1,"c":null}"#)
+    }
+
+    @Test func resumableChunkedDownload() async throws {
+        let server = try FakeSyncServer()
+        let data = Data((0..<(20 * 1024 * 1024)).map { UInt8(truncatingIfNeeded: $0) })
+        server.cacheFiles["abcdefghijk"] = ("A [abcdefghijk].mp3", data, 1)
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("xfer-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let t = HTTPCacheTransfer(http: server, directory: dir)
+        let client = SyncClient(http: server, deviceId: "d", token: nil)
+        let req = try client.cacheDownloadRequest(base: "http://x", videoId: "abcdefghijk")
+        // A partial file from an earlier attempt is resumed, not restarted.
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let part = dir.appendingPathComponent("dl-abcdefghijk-\(data.count).part")
+        try data.prefix(9 * 1024 * 1024).write(to: part)
+        let out = try await t.download(req, expectedBytes: Int64(data.count))
+        #expect(try Data(contentsOf: out) == data)
+        #expect(server.downloads.count == 2)   // bytes 9..17 MiB, 17..20 MiB
+    }
+}

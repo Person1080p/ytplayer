@@ -1046,7 +1046,7 @@ fn range_start(range: Option<&HeaderValue>) -> u64 {
 }
 
 /// Serve a local file with Range support. None if it can't be read.
-async fn serve_file(path: std::path::PathBuf, range: Option<HeaderValue>) -> Option<Response> {
+pub(crate) async fn serve_file(path: std::path::PathBuf, range: Option<HeaderValue>) -> Option<Response> {
     let mut req = Request::builder().uri("/");
     if let Some(r) = range {
         req = req.header(header::RANGE, r);

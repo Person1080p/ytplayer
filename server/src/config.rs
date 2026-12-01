@@ -29,6 +29,10 @@ pub struct Config {
     /// Settings → YouTube Music then sends the user there to sign in, instead of to Google.
     pub signin_browser_url: Option<String>,
     pub tailscale: TailscaleConfig,
+    /// Accept audio uploads from the iPhone app (`YTP_SYNC_UPLOADS`, on unless `0`/`false`).
+    pub sync_uploads: bool,
+    /// Largest the audio cache directory may grow to through uploads (`YTP_SYNC_CACHE_MAX_GB`, 50).
+    pub sync_cache_max_bytes: u64,
 }
 
 fn env(key: &str) -> Option<String> {
@@ -50,6 +54,11 @@ impl Config {
             ytdlp_path: env("YTDLP_PATH").map(PathBuf::from),
             bin_dir: env("YTP_BIN_DIR").map(PathBuf::from).unwrap_or_else(|| data_dir.join("bin")),
             signin_browser_url: env("YTP_SIGNIN_BROWSER_URL"),
+            sync_uploads: !matches!(env("YTP_SYNC_UPLOADS").as_deref(), Some("0" | "false")),
+            sync_cache_max_bytes: (env("YTP_SYNC_CACHE_MAX_GB").and_then(|v| v.parse::<f64>().ok()).filter(|g| *g > 0.0).unwrap_or(50.0)
+                * 1024.0
+                * 1024.0
+                * 1024.0) as u64,
             tailscale: TailscaleConfig {
                 // Builds with the embedded node use it unless told otherwise (TS_EMBEDDED=0).
                 embedded: env("TS_EMBEDDED")

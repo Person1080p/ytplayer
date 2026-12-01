@@ -70,6 +70,7 @@ async fn main() -> anyhow::Result<()> {
     services::importers::spawn_lastfm_sync(state.clone());
     services::spotify::spawn_export_watcher(state.clone());
     services::cache::spawn_purge_loop(state.db.clone());
+    services::sync::spawn_prune_loop(state.db.clone());
     state.audio_cache.load().await;
     state.audio_cache.spawn_purge_loop();
 

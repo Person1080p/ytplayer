@@ -55,7 +55,7 @@ pub struct Status {
 #[serde(rename_all = "camelCase")]
 pub struct Version {
     commit: Option<String>,
-    commit_short: Option<String>,
+    pub(crate) commit_short: Option<String>,
     /// Built with uncommitted changes.
     dirty: bool,
     /// Unix time of the build.
@@ -65,7 +65,7 @@ pub struct Version {
 /// The commit and build time: from the image when it says (`YTP_GIT_COMMIT` in the environment, a
 /// `built-at` file next to the binary; the Docker image sets them in its last, cheap step, so the
 /// compile step stays cached when only the web app changed), else from the compile.
-fn version() -> Version {
+pub(crate) fn version() -> Version {
     let runtime = std::env::var("YTP_GIT_COMMIT").ok().map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
     let commit = runtime.clone().or_else(|| option_env!("YTP_GIT_COMMIT").filter(|c| !c.is_empty()).map(String::from));
     let built_file = std::env::current_exe()

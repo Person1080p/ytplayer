@@ -57,6 +57,16 @@ pub struct Meta {
     pub thumbnail: Option<String>,
 }
 
+/// A finished copy, as listed for sync.
+#[derive(serde::Serialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheFileInfo {
+    pub video_id: String,
+    pub name: String,
+    pub bytes: u64,
+    pub mtime: i64,
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Stats {
@@ -82,6 +92,9 @@ pub struct AudioCache {
     /// or expired in between.
     started: Mutex<HashMap<String, (bool, Instant)>>,
     transcode: Semaphore,
+    /// Uploads from the app: one at a time, and a count per UTC day (day number, uploads).
+    upload_slot: Semaphore,
+    uploads_today: Mutex<(u64, u32)>,
 }
 
 /// A copy being assembled from proxied byte ranges.
@@ -147,6 +160,8 @@ impl AudioCache {
             parts: Mutex::new(HashMap::new()),
             started: Mutex::new(HashMap::new()),
             transcode: Semaphore::new(2),
+            upload_slot: Semaphore::new(1),
+            uploads_today: Mutex::new((0, 0)),
         }
     }
 
@@ -342,7 +357,28 @@ impl AudioCache {
     async fn finish(&self, part: &Arc<Part>, ffmpeg: &Path) {
         let vid = &part.video_id;
         let _permit = self.transcode.acquire().await;
-        let tags = self.tags(vid, &part.meta).await;
+        match self.transcode_into_cache(ffmpeg, vid, &part.path, &part.meta, false).await {
+            Ok(out) => {
+                let stem = out.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                match self.ttl() {
+                    Some(ttl) => tracing::info!("audio cache: saved \"{stem}.mp3\" for {} h", ttl.as_secs() / 3600),
+                    None => tracing::info!("audio cache: saved \"{stem}.mp3\" (kept forever)"),
+                }
+            }
+            Err(e) => tracing::warn!("audio cache: {vid}: {e:#}"),
+        }
+        let _ = tokio::fs::remove_file(&part.path).await;
+        let mut parts = self.parts.lock().unwrap_or_else(|p| p.into_inner());
+        if parts.get(vid).is_some_and(|p| Arc::ptr_eq(p, part)) {
+            parts.remove(vid);
+        }
+    }
+
+    /// Transcode `src` into the tagged MP3 copy of `vid` and register it. `file_only`: ffmpeg may
+    /// only open local files (for sources that came from a client). The caller holds a transcode
+    /// permit and removes `src`.
+    async fn transcode_into_cache(&self, ffmpeg: &Path, vid: &str, src: &Path, meta: &Meta, file_only: bool) -> anyhow::Result<PathBuf> {
+        let tags = self.tags(vid, meta).await;
         let stem = file_stem(vid, &tags);
         let out = self.dir.join(format!("{stem}.mp3"));
         let tmp = self.dir.join(format!("{stem}.mp3.tmp"));
@@ -352,7 +388,11 @@ impl AudioCache {
         };
 
         let mut cmd = Command::new(ffmpeg);
-        cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"]).arg(&part.path);
+        cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]);
+        if file_only {
+            cmd.args(["-protocol_whitelist", "file"]);
+        }
+        cmd.arg("-i").arg(src);
         if let Some((path, _)) = &cover {
             cmd.arg("-i").arg(path);
         }
@@ -376,32 +416,103 @@ impl AudioCache {
         if let Some((path, _)) = &cover {
             let _ = tokio::fs::remove_file(path).await;
         }
-        match result {
+        let res = match result {
             Ok(Ok(o)) if o.status.success() => match tokio::fs::rename(&tmp, &out).await {
                 Ok(()) => {
                     // An older copy under another name (the song was renamed) is left for the
                     // purge loop, in case a play that started from it is still seeking.
-                    self.files.lock().unwrap_or_else(|p| p.into_inner()).insert(vid.clone(), out);
-                    match self.ttl() {
-                        Some(ttl) => tracing::info!("audio cache: saved \"{stem}.mp3\" for {} h", ttl.as_secs() / 3600),
-                        None => tracing::info!("audio cache: saved \"{stem}.mp3\" (kept forever)"),
-                    }
+                    self.files.lock().unwrap_or_else(|p| p.into_inner()).insert(vid.to_string(), out.clone());
+                    Ok(out)
                 }
-                Err(e) => tracing::warn!("audio cache: saving {vid}: {e}"),
+                Err(e) => Err(anyhow::anyhow!("saving: {e}")),
             },
             Ok(Ok(o)) => {
                 let err = String::from_utf8_lossy(&o.stderr);
-                tracing::warn!("audio cache: ffmpeg failed for {vid}: {}", err.trim().chars().take(300).collect::<String>());
+                Err(anyhow::anyhow!("ffmpeg failed: {}", err.trim().chars().take(300).collect::<String>()))
             }
-            Ok(Err(e)) => tracing::warn!("audio cache: running ffmpeg: {e}"),
-            Err(_) => tracing::warn!("audio cache: ffmpeg timed out for {vid}"),
-        }
+            Ok(Err(e)) => Err(anyhow::anyhow!("running ffmpeg: {e}")),
+            Err(_) => Err(anyhow::anyhow!("ffmpeg timed out")),
+        };
         let _ = tokio::fs::remove_file(&tmp).await;
-        let _ = tokio::fs::remove_file(&part.path).await;
-        let mut parts = self.parts.lock().unwrap_or_else(|p| p.into_inner());
-        if parts.get(vid).is_some_and(|p| Arc::ptr_eq(p, part)) {
-            parts.remove(vid);
+        res
+    }
+
+    // ---- sync (routes/sync.rs) ---------------------------------------------------------
+
+    /// Fresh copies (what new plays would use) with their size and modification time (unix s).
+    pub fn list_fresh(&self) -> Vec<CacheFileInfo> {
+        let entries: Vec<(String, PathBuf)> =
+            self.files.lock().unwrap_or_else(|p| p.into_inner()).iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut out: Vec<CacheFileInfo> = entries
+            .into_iter()
+            .filter(|(id, _)| self.fresh(id))
+            .filter_map(|(video_id, path)| {
+                let m = std::fs::metadata(&path).ok()?;
+                let mtime = m.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs() as i64;
+                let name = path.file_name()?.to_string_lossy().into_owned();
+                Some(CacheFileInfo { video_id, name, bytes: m.len(), mtime })
+            })
+            .collect();
+        out.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.video_id.cmp(&b.video_id)));
+        out
+    }
+
+    /// The fresh copy of a track, only ever from the in-memory index (never from a client's path).
+    pub fn fresh_file(&self, video_id: &str) -> Option<PathBuf> {
+        if !is_video_id(video_id) || !self.fresh(video_id) {
+            return None;
         }
+        self.file(video_id)
+    }
+
+    /// Bytes of everything in the cache directory (finished copies and partial files).
+    pub fn total_bytes(&self) -> u64 {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else { return 0 };
+        entries.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
+    }
+
+    /// The directory copies live in (upload part files are written here too).
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Transcode an uploaded file (`src`, any ffmpeg-readable audio) into the cache like a copy
+    /// made from a play. Returns the file and its size.
+    pub async fn ingest_upload(&self, video_id: &str, src: &Path, meta: Meta) -> anyhow::Result<(PathBuf, u64)> {
+        anyhow::ensure!(is_video_id(video_id), "invalid video id");
+        let ffmpeg = self.ffmpeg.clone().ok_or_else(|| anyhow::anyhow!("ffmpeg not found"))?;
+        let _permit = self.transcode.acquire().await?;
+        let out = self.transcode_into_cache(&ffmpeg, video_id, src, &meta, true).await?;
+        let bytes = tokio::fs::metadata(&out).await?.len();
+        Ok((out, bytes))
+    }
+
+    /// Whether a fresh copy exists (the upload route answers "exists" then).
+    pub fn has_fresh(&self, video_id: &str) -> bool {
+        self.fresh(video_id)
+    }
+
+    pub fn cache_enabled(&self) -> bool {
+        self.enabled()
+    }
+
+    /// Take the single upload slot (None: one is already running).
+    pub fn try_upload_slot(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        self.upload_slot.try_acquire().ok()
+    }
+
+    /// Count an upload against today's limit (UTC); false once `max` were made.
+    pub fn count_upload(&self, max: u32) -> bool {
+        let day = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() / 86400).unwrap_or(0);
+        let mut u = self.uploads_today.lock().unwrap_or_else(|p| p.into_inner());
+        if u.0 != day {
+            *u = (day, 0);
+        }
+        if u.1 >= max {
+            return false;
+        }
+        u.1 += 1;
+        true
     }
 
     /// The song's tags: YouTube Music's listing when the track is known, else what yt-dlp said.
@@ -560,7 +671,7 @@ fn legacy_id(name: &str) -> Option<&str> {
     name.strip_suffix(".mp3").filter(|id| is_video_id(id))
 }
 
-fn is_video_id(s: &str) -> bool {
+pub(crate) fn is_video_id(s: &str) -> bool {
     (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 

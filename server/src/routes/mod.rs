@@ -7,6 +7,7 @@ pub mod profile;
 pub mod queue;
 pub mod settings;
 pub mod stream;
+pub mod sync;
 
 use std::{convert::Infallible, time::Duration};
 
@@ -141,6 +142,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/profile", get(profile::get).put(profile::set))
         .route("/profile/fresh/reset", post(profile::reset_fresh))
         .route("/events", get(events))
+        .merge(sync::routes())
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .route("/auth/login", post(login))
         .route("/auth/check", get(auth_check))

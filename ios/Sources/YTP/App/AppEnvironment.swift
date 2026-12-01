@@ -1,0 +1,100 @@
+#if os(iOS)
+import Foundation
+import YTPCore
+import YTPYouTube
+import YTPData
+import YTPPlayback
+
+/// Composition root: builds the whole object graph once, in dependency order
+/// DataStore → YouTubeStack → AudioCacheStore → DataServices → FolderAccessManager → PlayerEngine.
+/// Agents fill in the concrete classes; the wiring here only changes through the architect.
+@MainActor
+final class AppEnvironment {
+    static let shared = AppEnvironment()
+
+    let paths: AppPaths
+    let changes = ChangeBroadcaster()
+    let secrets: any SecretStore
+    let http: any HTTPTransport
+    let store: DataStore
+    let youtube: YouTubeStack
+    let audioCache: AudioCacheStore
+    let data: DataServices
+    let folder: FolderAccessManager
+    let player: PlayerEngine
+    let model: AppModel
+    /// Server sync (docs/SYNC.md): reachability, two-way sync, credentials, cache sync.
+    let sync: SyncService
+    let syncNetwork = SyncNetwork()
+
+    private var started = false
+
+    private init() {
+        let paths = AppPaths(base: AppPaths.defaultBase())
+        self.paths = paths
+        let secrets = KeychainSecretStore()
+        self.secrets = secrets
+        let http = URLSessionTransport()
+        self.http = http
+        let clock = SystemClock()
+        let random = SystemRandom()
+        let model = AppModel()
+        self.model = model
+        let notifier = ToastRelay(model: model)
+
+        let store: DataStore
+        do {
+            store = try DataStore(url: paths.database, clock: clock)
+        } catch {
+            Log.warn("database open failed, using an in-memory store: \(error)")
+            store = try! DataStore(url: nil, clock: clock)   // in-memory open cannot fail short of OOM
+        }
+        self.store = store
+
+        youtube = YouTubeStack(http: http, settings: store.settings, secrets: secrets, cache: store.responseCache,
+                               clock: clock, random: random, changes: changes, notifier: notifier)
+        audioCache = AudioCacheStore(directory: paths.audioCache, settings: store.settings, clock: clock)
+        data = DataServices(store: store, youtube: youtube.api, youtubeAuth: youtube.auth, audioCache: audioCache,
+                            http: http, secrets: secrets, clock: clock, random: random, changes: changes, notifier: notifier)
+        folder = FolderAccessManager(index: data.folder, settings: store.settings, artDirectory: paths.folderArt, changes: changes)
+        let resolver = PlaybackSourceResolver(planner: data.planner, libraries: data.librarySources, folder: folder,
+                                              cache: audioCache,
+                                              // Every stream resolve, whichever resolver answers it, goes through the
+                                              // YouTube governor and its resolve cache (docs/YOUTUBE-BUDGET.md).
+                                              youtube: youtube.governed(YtDlpComposition.streams(youtube, settings: store.settings)),
+                                              deferred: data.deferred,
+                                              missing: data.missing)
+        player = PlayerEngine(queue: data.queue, resolver: resolver, reporter: data.reporter, settings: data.settings,
+                              library: data.library, cache: audioCache, notifier: notifier, changes: changes)
+        let inbox = paths.audioCache.appendingPathComponent(".sync-inbox", isDirectory: true)
+        BackgroundCacheTransfer.shared.configure(inbox: inbox)
+        sync = SyncService(store: store, settings: store.settings, secrets: secrets, http: http, clock: clock, random: random,
+                           changes: changes, cache: audioCache, transfer: BackgroundCacheTransfer.shared, network: syncNetwork,
+                           inboxDirectory: inbox)
+    }
+
+    /// Launch sequence (spec-ui 1.8): restore queue paused, profile, liked ids, status; catch-up jobs.
+    func start() {
+        guard !started else { return }
+        started = true
+        player.start()
+        model.attach(environment: self)
+        let sync = self.sync
+        syncNetwork.start { Task { await sync.trigger(.network) } }
+        Task { await sync.start() }
+        Task {
+            await data.imports.failInterruptedJobs()
+            await audioCache.purge()
+            await data.reporter.retryPending()
+        }
+    }
+}
+
+/// Bridges non-UI toasts to the main-actor `AppModel`.
+struct ToastRelay: UserNotifying {
+    let model: AppModel
+    func toast(_ message: String) {
+        Task { @MainActor in model.showToast(message) }
+    }
+}
+#endif

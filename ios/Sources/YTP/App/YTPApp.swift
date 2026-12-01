@@ -1,0 +1,31 @@
+#if os(iOS)
+import SwiftUI
+
+@main
+struct YTPApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some Scene {
+        WindowGroup {
+            RootView()
+                .environment(AppEnvironment.shared.model)
+                .environment(AppEnvironment.shared.player)
+                .preferredColorScheme(.dark)
+                .tint(Theme.accent)
+                .onOpenURL { AppEnvironment.shared.model.handle(url: $0) }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .active:
+                Task { await BackgroundJobs.foreground() }
+                Task { await AppEnvironment.shared.sync.setForeground(true); await AppEnvironment.shared.sync.trigger(.resume) }
+            case .background:
+                BackgroundJobs.scheduleAll()
+                Task { await AppEnvironment.shared.sync.setForeground(false) }
+            default: break
+            }
+        }
+    }
+}
+#endif

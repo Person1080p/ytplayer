@@ -1,0 +1,202 @@
+#if os(iOS)
+import AVFoundation
+import Foundation
+import YTPCore
+import YTPPlayback
+
+/// The default backend: one `AVQueuePlayer` holding at most two items (current + pre-inserted next). Gapless, and it
+/// keeps advancing while the app is in the background (spec-playback 1.4).
+@MainActor
+final class QueuePlayerBackend: PlaybackBackend {
+    var onEvent: ((BackendEvent) -> Void)?
+    let player = AVQueuePlayer()
+    private var current: ItemWatcher?
+    /// Generation of the current item; nil between a gapless advance and the engine adopting it.
+    private var currentGeneration: Int?
+    private var preloaded: PreparedItem?
+    private var pendingStart: Double?
+    private var wantsPlay = false
+    private var timer: Timer?
+    private var endObserver: NSObjectProtocol?
+    private let chaser = SeekChaser()
+    private weak var reportedDownloaded: PreparedItem?
+
+    init() {
+        player.automaticallyWaitsToMinimizeStalling = true
+        player.actionAtItemEnd = .advance
+        chaser.onCompleted = { [weak self] t in
+            guard let self, let g = self.currentGeneration else { return }
+            self.onEvent?(.seekCompleted(generation: g, target: t))
+        }
+        endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: nil,
+                                                             queue: .main) { [weak self] note in
+            let ended = note.object.map { ObjectIdentifier($0 as AnyObject) }
+            MainActor.assumeIsolated { self?.itemEnded(ended) }
+        }
+        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.poll() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    /// Stops polling and observing (the engine keeps its backends for the app's lifetime; this is for rebuilds).
+    func shutdown() {
+        stop()
+        timer?.invalidate()
+        timer = nil
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        endObserver = nil
+    }
+
+    var currentTime: Double? {
+        guard let cur = current, player.currentItem === cur.prepared.item else { return nil }
+        let t = player.currentTime().seconds
+        return t.isFinite ? t : nil
+    }
+
+    var preloadedUID: String? { preloaded?.uid }
+
+    func load(_ item: PreparedItem, generation: Int, autoplay: Bool, startAt: Double, fadeSeconds: Double) {
+        if let old = current?.prepared, old !== item { old.release() }
+        chaser.reset()
+        player.removeAllItems()
+        player.insert(item.item, after: nil)
+        if let pre = preloaded, pre !== item {
+            if player.canInsert(pre.item, after: item.item) { player.insert(pre.item, after: item.item) }
+        } else if preloaded === item {
+            preloaded = nil
+        }
+        current = ItemWatcher(prepared: item, generation: generation)
+        currentGeneration = generation
+        pendingStart = startAt > 0.5 ? startAt : nil
+        wantsPlay = autoplay
+        if autoplay && pendingStart == nil { player.play() } else { player.pause() }
+        poll()
+    }
+
+    func preload(_ item: PreparedItem) {
+        if let old = preloaded, old !== item {
+            player.remove(old.item)
+            old.release()
+        }
+        preloaded = item
+        if let cur = current?.prepared.item, player.items().contains(cur), player.canInsert(item.item, after: cur) {
+            player.insert(item.item, after: cur)
+        }
+    }
+
+    func takePreloaded(uid: String) -> PreparedItem? {
+        guard let pre = preloaded, pre.uid == uid, pre.item.status != .failed else { return nil }
+        preloaded = nil
+        player.remove(pre.item)
+        return pre
+    }
+
+    func cancelPreload() {
+        guard let pre = preloaded else { return }
+        preloaded = nil
+        player.remove(pre.item)
+        pre.release()
+    }
+
+    func adoptPreloaded(uid: String, generation: Int) -> PreparedItem? {
+        guard let cur = current, cur.prepared.uid == uid, currentGeneration == nil else { return nil }
+        current = ItemWatcher(prepared: cur.prepared, generation: generation)
+        currentGeneration = generation
+        poll()
+        return cur.prepared
+    }
+
+    func play() {
+        wantsPlay = true
+        if let cur = current?.prepared.item, player.currentItem == nil {
+            // The last item ended and was removed: play it again from the start.
+            player.insert(cur, after: nil)
+            cur.seek(to: .zero, completionHandler: nil)
+        }
+        if pendingStart == nil { player.play() }
+    }
+
+    func pause() {
+        wantsPlay = false
+        player.pause()
+    }
+
+    func seek(to seconds: Double) {
+        guard let item = current?.prepared.item else { return }
+        if item.status != .readyToPlay {
+            pendingStart = seconds
+            return
+        }
+        chaser.seek(item, to: seconds)
+    }
+
+    func restartCurrent() {
+        guard let cur = current?.prepared.item else { return }
+        if player.currentItem !== cur {
+            player.removeAllItems()
+            player.insert(cur, after: nil)
+        }
+        chaser.reset()
+        cur.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: nil)
+        wantsPlay = true
+        player.play()
+    }
+
+    func stop() {
+        player.pause()
+        player.removeAllItems()
+        current?.prepared.release()
+        preloaded?.release()
+        current = nil
+        currentGeneration = nil
+        preloaded = nil
+        pendingStart = nil
+        wantsPlay = false
+        chaser.reset()
+    }
+
+    // MARK: internals
+
+    private func itemEnded(_ id: ObjectIdentifier?) {
+        guard let cur = current, let g = currentGeneration, id == ObjectIdentifier(cur.prepared.item) else { return }
+        var advanced: String?
+        if let pre = preloaded, pre.item.status != .failed, player.items().contains(pre.item) {
+            advanced = pre.uid
+            cur.prepared.release()
+            current = ItemWatcher(prepared: pre, generation: -1)
+            currentGeneration = nil
+            preloaded = nil
+        }
+        onEvent?(.ended(generation: g, advancedTo: advanced))
+    }
+
+    private func poll() {
+        guard let cur = current else { return }
+        let isCurrent = player.currentItem === cur.prepared.item
+        if let start = pendingStart, cur.prepared.item.status == .readyToPlay {
+            pendingStart = nil
+            let item = cur.prepared.item
+            item.seek(to: CMTime(seconds: start, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.current?.prepared.item === item else { return }
+                        // A seek made before the item was ready ends here: unpin the engine's seek target.
+                        if let g = self.currentGeneration { self.onEvent?(.seekCompleted(generation: g, target: start)) }
+                        if self.wantsPlay { self.player.play() }
+                    }
+                }
+            }
+        }
+        guard let g = currentGeneration, g == cur.generation else { return }
+        for e in cur.poll(player: player, isCurrent: isCurrent, suppressTime: pendingStart != nil) { onEvent?(e) }
+        if let pre = preloaded, reportedDownloaded !== pre, pre.item.status == .readyToPlay {
+            if let d = pre.checkedDuration(), let last = ItemWatcher.buffered(pre.item).last, last.upperBound >= d - 1 {
+                reportedDownloaded = pre
+                onEvent?(.preloadDownloaded(uid: pre.uid))
+            }
+        }
+    }
+}
+#endif

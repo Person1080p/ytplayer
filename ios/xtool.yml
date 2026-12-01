@@ -1,0 +1,6 @@
+version: 1
+bundleID: com.ytp.music
+product: YTP
+infoPath: Info.plist
+entitlementsPath: App.entitlements
+iconPath: Resources/AppIcon.png

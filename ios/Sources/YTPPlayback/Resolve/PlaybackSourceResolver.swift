@@ -1,0 +1,195 @@
+import Foundation
+import YTPCore
+
+/// What the engine should load for a queue item.
+public enum PlayableSource: Hashable, Sendable {
+    /// A fresh cached m4a (source `cache`).
+    case cachedFile(URL, kbps: Int?)
+    /// A music-folder file (source `local`).
+    case localFile(URL, item: LibraryItem)
+    /// Plex / Jellyfin URL.
+    case library(LibraryStream, item: LibraryItem)
+    /// YouTube stream (played through the caching resource loader).
+    case youtube(ResolvedAudio)
+
+    public var audioSource: AudioSource {
+        switch self {
+        case .cachedFile: return .cache
+        case .localFile: return .local
+        case .library(_, let item): return item.source.audioSource
+        case .youtube: return .youtube
+        }
+    }
+
+    /// Stream bitrate for the badge and the stall feedback (nil when unknown).
+    public var kbps: Int? {
+        switch self {
+        case .cachedFile(_, let kbps): return kbps
+        case .localFile: return nil
+        case .library(let stream, _): return stream.kbps
+        case .youtube(let r): return r.kbps
+        }
+    }
+
+    public var isLive: Bool {
+        if case .youtube(let r) = self { return r.isLive }
+        return false
+    }
+
+    /// Whether the whole file is local (fully "buffered" for the seek bar and the preload trigger).
+    public var isLocal: Bool {
+        switch self {
+        case .cachedFile, .localFile: return true
+        case .library, .youtube: return false
+        }
+    }
+}
+
+/// Per-load options of the source walk.
+public struct SourceWalkOptions: Hashable, Sendable {
+    /// Recovery options for the YouTube resolver.
+    public var resolve: ResolveOptions
+    /// A music-folder file failed to play this session: the next source plays it (`skipLocal`).
+    public var skipLocal: Bool
+    /// The cached copy failed to play: go to YouTube itself.
+    public var skipCache: Bool
+
+    public init(resolve: ResolveOptions = .default, skipLocal: Bool = false, skipCache: Bool = false) {
+        self.resolve = resolve; self.skipLocal = skipLocal; self.skipCache = skipCache
+    }
+    public static let `default` = SourceWalkOptions()
+}
+
+/// Walks `SourcePlanning.plan` for a track (spec-server 8.3 + spec-playback 3.1.2/4.2): own library first,
+/// libraries by priority, music folder, then the cache and YouTube at the `youtube` position;
+/// marks/clears missing and builds the not-found / rate-limited messages.
+public final class PlaybackSourceResolver: Sendable {
+    let planner: any SourcePlanning
+    let libraries: [any LibrarySource]
+    let folder: any FolderAccess
+    let cache: AudioCacheStore
+    let youtube: any YouTubeStreamResolver
+    let deferred: any DeferredResolving
+    let missing: any MissingAudioStore
+
+    public init(planner: any SourcePlanning, libraries: [any LibrarySource], folder: any FolderAccess, cache: AudioCacheStore,
+                youtube: any YouTubeStreamResolver, deferred: any DeferredResolving, missing: any MissingAudioStore) {
+        self.planner = planner; self.libraries = libraries; self.folder = folder; self.cache = cache
+        self.youtube = youtube; self.deferred = deferred; self.missing = missing
+    }
+
+    public static let noSourceMessage = "No audio source is on. Turn one on in Settings → Audio sources."
+    public static let pickCopySuffix = ". Pick a copy with ⋯ → Change audio source."
+
+    enum Tried {
+        case played(PlayableSource)
+        case notThere
+        case failed(YTPError)
+    }
+
+    public func resolve(_ track: Track, budgetKbps: Int?, options: ResolveOptions = .default) async throws -> PlayableSource {
+        try await resolve(track, budgetKbps: budgetKbps, walk: SourceWalkOptions(resolve: options))
+    }
+
+    public func resolve(_ track: Track, budgetKbps: Int?, walk: SourceWalkOptions) async throws -> PlayableSource {
+        let id = track.videoId
+        let plan = await planner.plan(for: id)
+        var failure: YTPError?
+        for source in plan {
+            try Task.checkCancellation()
+            let tried: Tried
+            switch source {
+            case .youtube:
+                tried = await youtubeLeg(track, budgetKbps: budgetKbps, walk: walk)
+            case .plex, .jellyfin, .local:
+                if source == .local && walk.skipLocal { continue }
+                tried = await libraryLeg(source, track: track, budgetKbps: budgetKbps)
+            }
+            switch tried {
+            case .played(let s):
+                missing.clear(id)
+                return s
+            case .notThere:
+                continue
+            case .failed(let e):
+                if e == .cancelled { throw e }
+                failure = e
+            }
+        }
+        if let failure { throw failure }
+        let msg = planner.notFoundMessage(tried: plan)
+        if plan.isEmpty { throw YTPError.notConfigured(msg.isEmpty ? Self.noSourceMessage : msg) }
+        missing.mark(id, reason: msg)
+        throw YTPError.notFound(msg + Self.pickCopySuffix)
+    }
+
+    func libraryLeg(_ source: SourceId, track: Track, budgetKbps: Int?) async -> Tried {
+        guard let lib = libraries.first(where: { $0.id.sourceId == source }) else { return .notThere }
+        let item: LibraryItem?
+        do {
+            item = try await lib.findItem(for: track)
+        } catch {
+            if YTPError.wrap(error) == .cancelled { return .failed(.cancelled) }
+            Log.warn("\(source.rawValue) lookup failed for \(track.videoId): \(error)")
+            return .failed(unavailable(source, id: track.videoId))
+        }
+        guard let item else { return .notThere }
+        if item.source == .local {
+            guard let root = await folder.rootURL(), let rel = item.relativePath else { return .notThere }
+            let url = root.appendingPathComponent(rel)
+            guard FileManager.default.fileExists(atPath: url.path) else { return .failed(unavailable(source, id: track.videoId)) }
+            return .played(.localFile(url, item: item))
+        }
+        do {
+            let stream = try await lib.stream(for: item, budgetKbps: budgetKbps)
+            return .played(.library(stream, item: item))
+        } catch {
+            if YTPError.wrap(error) == .cancelled { return .failed(.cancelled) }
+            Log.warn("\(source.rawValue) stream failed for \(track.videoId): \(error)")
+            return .failed(unavailable(source, id: track.videoId))
+        }
+    }
+
+    /// A library has (or may have) the song but can't play it now.
+    func unavailable(_ source: SourceId, id: String) -> YTPError {
+        let label = source.notFoundLabel
+        if MediaID.ownLibrary(id)?.sourceId == source {
+            return .notConfigured("This song is only in \(label), which can't play it right now")
+        }
+        return .notConfigured("\(label.prefix(1).uppercased() + label.dropFirst()) can't play this song right now")
+    }
+
+    func youtubeLeg(_ track: Track, budgetKbps: Int?, walk: SourceWalkOptions) async -> Tried {
+        let video: String?
+        do {
+            video = try await deferred.youtubeVideoID(for: track.videoId)
+        } catch {
+            return .failed(YTPError.wrap(error))
+        }
+        guard let video else { return .notThere }
+        if !walk.skipCache, let file = await cache.freshFile(for: video, budgetKbps: budgetKbps) {
+            return .played(.cachedFile(file, kbps: 130))
+        }
+        do {
+            let r = try await youtube.resolve(videoId: video, level: AudioLevel.forBudget(budgetKbps), options: walk.resolve)
+            return .played(.youtube(r))
+        } catch {
+            let e = YTPError.wrap(error)
+            if case .videoGone(let m) = e { missing.mark(track.videoId, reason: m) }
+            return .failed(e)
+        }
+    }
+
+    /// Recovery / expired URL: drop the cached resolution and resolve again (optionally starting after a client).
+    public func reresolveYouTube(videoId: String, level: AudioLevel, startAfter: InnerTubeClientKind? = nil) async throws -> ResolvedAudio {
+        await youtube.invalidate(videoId: videoId)
+        return try await youtube.resolve(videoId: videoId, level: level,
+                                         options: ResolveOptions(startAfter: startAfter, bypassCache: true))
+    }
+
+    /// Source change (audio source sheet): forget cached resolutions for the song.
+    public func invalidate(videoId: String) async {
+        await youtube.invalidate(videoId: videoId)
+        if let v = try? await deferred.youtubeVideoID(for: videoId), v != videoId { await youtube.invalidate(videoId: v) }
+    }
+}

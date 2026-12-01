@@ -14,6 +14,7 @@ pub mod recommend;
 pub mod resolver;
 pub mod sources;
 pub mod spotify;
+pub mod sync;
 pub mod tailscale;
 pub mod ytauth;
 pub mod ytdlp;

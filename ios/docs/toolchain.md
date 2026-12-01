@@ -1,0 +1,155 @@
+# iOS toolchain on this machine (xtool + Swift)
+
+## Installed
+- Swift 6.4.3 (swiftly, ubuntu24.04 build): `swift --version` -> `Swift version 6.4.3 (swift-6.4.3-RELEASE)`. Compiles and runs a hello-world.
+  - Default toolchain set via swiftly. The old broken 6.4.0 is still installed (it was the ubuntu26.04 build needing GLIBC_2.43).
+  - Cause: swiftly auto-detected the platform as `ubuntu2604`. I edited `~/.local/share/swiftly/config.json` platform to `ubuntu2404` (backup: `config.json.bak`). Keep it that way for future `swiftly install`/`update`.
+  - Optional apt packages swiftly suggested (needs sudo, not available non-interactively): `sudo apt-get -y install libgcc-13-dev libstdc++-13-dev`. Not needed for plain swift, but may be needed for linking host tools, so install them if a build complains about missing libstdc++/crtbegin.
+- xtool 1.24.0 (latest release, x86_64). `xtool --version` -> `xtool 1.24.0`.
+  - The AppImage cannot mount (no FUSE). It is extracted at `~/.local/share/xtool/squashfs-root/`; `~/.local/bin/xtool` is a symlink to its `AppRun` (a static binary). Original AppImage: `~/.local/share/xtool/xtool-1.24.0.AppImage`.
+  - Upgrading: download the new `xtool-x86_64.AppImage`, run `./xtool-x86_64.AppImage --appimage-extract`, and repoint the symlink.
+  - Optional: `sudo apt-get install libfuse2t64` would allow running the AppImage directly (unneeded now). usbmuxd is already installed (only needed for device install).
+- No sudo without a password prompt here, so no apt installs were done.
+
+## PATH
+```
+export PATH="$HOME/.local/share/swiftly/bin:$HOME/.local/bin:$PATH"
+```
+Both swiftly's `swift` and `xtool` must be on PATH (add to ~/.bashrc if not already).
+
+## Xcode / SDK (manual step for the user)
+- xtool 1.24.0 docs (Installation-Linux.md) say: download **Xcode 27.1** `Xcode.xip` and Swift **6.4**. The source has no hard version check in the SDK builder (it validates only that the file is a xar and contains an Xcode.app with Contents/Info.plist, version.plist, Developer), but only 27.1 is the documented/tested version.
+- Download page (Apple ID login required in a browser): https://developer.apple.com/download/all/?q=Xcode
+- Direct file URL pattern Apple uses (not verifiable without login, so check it in the browser): https://download.developer.apple.com/Developer_Tools/Xcode_27.1/Xcode_27.1.xip
+- The XIP is ~3-4 GB+. SDK build downloads helper tools from GitHub (xtool-org/darwin-tools-linux-llvm v1.1.0, xtool-org/OpenAppleMacros v1.4.1), so network is needed. ~97 GB free is enough.
+
+### Install the SDK (no Apple ID needed)
+`xtool sdk install` is purely local: it takes a path to Xcode.xip (or Xcode.app, or a prebuilt darwin.xtoolsdk), never calls the auth code, and is non-interactive:
+```
+xtool sdk install ~/Downloads/Xcode_27.1.xip          # full (keeps Xcode.app/Developer, updatable)
+xtool sdk install --slim ~/Downloads/Xcode_27.1.xip   # smaller, cannot be updated in place
+xtool sdk status
+swift sdk list     # should show: darwin
+```
+Do NOT use `xtool setup` (it runs `xtool auth` first, which prompts for an Apple login: API key or password). `xtool setup` = `xtool auth && xtool sdk`. Skipping it avoids login entirely.
+`xtool sdk build <xip> <outdir>` can build a reusable `darwin.xtoolsdk` instead.
+
+## Login: when is it needed?
+Only for: signing with a real identity (`xtool dev build --sign`, `xtool dev`/`run` install to device), `xtool install/uninstall/launch`, and `xtool ds`. Not needed for SDK install nor for `xtool dev build [--ipa]`. `xtool new` runs setup (and so asks for login) by default; use `xtool new --skip-setup <name>`.
+
+## Creating a project
+```
+xtool new --skip-setup YTP        # scaffold: Package.swift, xtool.yml, Sources/YTP/{YTPApp,ContentView}.swift, .gitignore
+```
+Name must match [A-Za-z_][A-Za-z0-9_-]*. One `.library` product = the app (SwiftUI `@main App`). Package.swift uses `// swift-tools-version: 6.0`, `platforms: [.iOS(.v17), .macOS(.v14)]`.
+
+### Deployment target
+Taken from Package.swift `platforms: [.iOS(...)]` (default 13.0 if absent) -> written to Info.plist `MinimumOSVersion` and the builder package platform. No xtool.yml key.
+
+### SwiftPM dependencies
+Ordinary `dependencies:` in Package.swift; xtool resolves the graph, builds with the Darwin SDK, packs SwiftPM resource bundles (`Pkg_Target.bundle`) into the .app, copies dynamic library products to `Frameworks/`, embeds binary-target dynamic frameworks (static ones are linked, not embedded). Macro targets are skipped as host-only. Keep dependencies pure-Swift/cross-compilable for iOS (no Xcode-only features).
+
+## xtool.yml reference (schema v1, from PackSchema.swift)
+```yaml
+version: 1                 # required, only 1 is valid
+bundleID: com.example.YTP  # one of bundleID / orgID is required (bundleID wins)
+# orgID: com.example       # product bundle id = "<orgID>.<product>"
+product: YTP               # which library product is the app (optional if only one)
+infoPath: Info.plist       # partial plist merged over the generated Info.plist
+entitlementsPath: App.entitlements
+iconPath: Resources/AppIcon.png   # must be .png (1024x1024 ideally); sets CFBundleIconFile
+resources:                 # files copied to the root of the .app
+  - Resources/foo.plist
+extensions:                # app extensions (optional)
+  - product: Widget
+    infoPath: Widget-Info.plist
+    bundleID: ...          # optional
+    entitlementsPath: ...  # optional
+    resources: []          # optional
+skipLSP: false             # don't auto-create LSP support file
+```
+There are NO yml keys for display name, background modes, scenes, or deployment target. They all go in the Info.plist file via `infoPath`.
+
+Generated Info.plist defaults: CFBundleVersion "1", CFBundleShortVersionString "1.0.0", MinimumOSVersion, CFBundleIdentifier, CFBundleName/Executable/DisplayName = product name, UIDeviceFamily [1,2], `UILaunchScreen` {}, supported orientations portrait; for apps xtool also forces UIRequiredDeviceCapabilities [arm64], LSRequiresIPhoneOS, CFBundleSupportedPlatforms. The custom plist replaces top-level keys (documented example overrides UISupportedInterfaceOrientations and adds CFBundleDisplayName). To bump version set CFBundleVersion / CFBundleShortVersionString there.
+
+### Example Info.plist for YTP (audio + CarPlay)
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleDisplayName</key><string>YTP</string>
+  <key>UIBackgroundModes</key><array><string>audio</string></array>
+  <key>UIApplicationSceneManifest</key>
+  <dict>
+    <key>UIApplicationSupportsMultipleScenes</key><true/>
+    <key>UISceneConfigurations</key>
+    <dict>
+      <key>UIWindowSceneSessionRoleApplication</key>
+      <array><dict>
+        <key>UISceneConfigurationName</key><string>Default</string>
+        <key>UISceneDelegateClassName</key><string>$(PRODUCT_MODULE_NAME).PhoneSceneDelegate</string>
+      </dict></array>
+      <key>CPTemplateApplicationSceneSessionRoleApplication</key>
+      <array><dict>
+        <key>UISceneConfigurationName</key><string>CarPlay</string>
+        <key>UISceneDelegateClassName</key><string>YTP.CarPlaySceneDelegate</string>
+      </dict></array>
+    </dict>
+  </dict>
+</dict></plist>
+```
+Caveat: xtool does NOT expand Xcode build variables like `$(PRODUCT_MODULE_NAME)`, so write literal module-qualified class names (module = product/target name, e.g. `YTP.CarPlaySceneDelegate`) and use `@objc(Name)` if desired. If using SwiftUI `WindowGroup`, you can drop the UIWindowSceneSessionRoleApplication entry and handle only the CarPlay role via `UIApplicationDelegateAdaptor`'s `application(_:configurationForConnecting:options:)`, which is more robust.
+
+## Entitlements (supported)
+`entitlementsPath: App.entitlements` (per app and per extension). Example:
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>com.apple.developer.carplay-audio</key><true/>
+</dict></plist>
+```
+`UIBackgroundModes` audio is an Info.plist key, not an entitlement (see above). On build, if any product has entitlements, xtool ad-hoc signs the bundle with them (`Signer ... identity: .adhoc`), so the entitlement is embedded in the binary's signature. Caveats from xtool docs: entitlements needing special Apple approval (CarPlay is one) will not be provisioned by Apple through xtool's own signing; for our flow KravaSign re-signs, so what matters is that the entitlement exists in the signed binary and that the provisioning/signing service used by KravaSign allows it. Apple only grants `com.apple.developer.carplay-audio` to approved paid accounts via a profile, so a sideloaded free-account signature may strip or reject it (that is a signing limit, not an xtool one).
+
+## Producing an unsigned .ipa (no Apple ID)
+```
+cd <project>
+xtool dev build --ipa -c release
+```
+- Without `--sign`, xtool never touches auth; it builds with SwiftPM (triple arm64-apple-ios), packs `xtool/<Product>.app`, and (if entitlementsPath is set) ad-hoc signs it, then zips `Payload/<Product>.app` into `xtool/<Product>.ipa`. With no entitlements it is totally unsigned. Either way KravaSign can re-sign it.
+- `--sign` is the only option that requires `xtool auth` login; do not use it.
+- Output location: `./xtool/<Product>.ipa` (and `./xtool/<Product>.app`). Inspect `xtool/<Product>.app/Info.plist` to confirm merges.
+- Equivalent manual route: `xtool dev build -c release` then `mkdir Payload && cp -r xtool/YTP.app Payload/ && zip -r YTP.ipa Payload`.
+- Other options: `--triple` (custom target triple), `xtool dev generate-xcode-project`.
+
+## What the user must do manually
+1. Download Xcode 27.1 `Xcode.xip` from developer.apple.com (login in browser; ~3-4 GB+).
+2. Run: `export PATH="$HOME/.local/share/swiftly/bin:$HOME/.local/bin:$PATH"; xtool sdk install /path/to/Xcode_27.1.xip` (do not run `xtool setup`), then `swift sdk list`.
+3. Optional: `sudo apt-get -y install libgcc-13-dev libstdc++-13-dev libfuse2t64`.
+4. Later: `xtool dev build --ipa -c release`, sideload with KravaSign.
+Caveats: Linux builds cannot use Apple-only frameworks that need Xcode tooling (asset catalogs/storyboards are not compiled; use SwiftPM resources and SwiftUI/UIKit code only). CarPlay entitlement approval is an Apple account matter.
+
+## Ubuntu 25.10 fixes (applied 2026-11-30)
+
+- Ubuntu 25.10 only ships libxml2.so.16, but swift-build, swift-sdk and lld need libxml2.so.2. Ubuntu 24.04's libxml2.so.2.9.14, libicuuc.so.74 and libicudata.so.74 were copied into `~/.local/share/swiftly/toolchains/6.4.3/usr/lib/swift/linux/`, with RUNPATH set to `$ORIGIN`. The same three files are symlinked from `usr/lib/`, because lld's RUNPATH is `$ORIGIN/../lib`.
+- If the toolchain is reinstalled, redo both steps.
+- After any toolchain change, `rm -rf .build xtool` in the project. Otherwise a stale cached build description keeps reporting `Could not parse output of ld.lld -version_details as JSON`.
+- Verified: a sample `xtool new` project builds with `xtool dev build --ipa` to an arm64 Payload/*.app IPA.
+- libsqlite3-dev is installed, so `/usr/include/sqlite3.h` exists for Linux tests.
+
+## Final IPA with embedded yt-dlp (ROUND2 item 2)
+
+One command builds the sideloadable IPA:
+```
+./scripts/package-ipa.sh            # xtool dev build --ipa -c release, then repack → xtool/YTP.ipa
+./scripts/package-ipa.sh --no-build # repack an existing plain xtool/YTP.ipa again
+./scripts/ytdlp-check.sh [ids…]     # run the packed Python payload on Linux against real YouTube
+```
+`./scripts/check.sh --ios` uses it. A plain `xtool dev build --ipa` still produces a working app, just without yt-dlp: the resolver then uses only the InnerTube ladder.
+
+- **Pinned inputs**, downloaded once into `.build-vendor/` (gitignored by `.build-*/`) and checked against SHA-256 in the script: BeeWare `Python-3.13-iOS-support.b18` (CPython 3.13 Python.xcframework + stdlib), the yt-dlp `2026.11.23` pure-Python zipapp (`yt-dlp` release asset), and `certifi 2026.11.20` (CA bundle; iOS CPython has no trust store). To bump one, change its version and checksum in `scripts/package-ipa.sh`.
+- **Why a repack and not a SwiftPM binaryTarget**: CPython on iOS needs more than a framework. It needs the stdlib copied into the app, and every C extension module turned into its own `.framework` with a `.fwork` stub, which Xcode does in a build phase (`Python.xcframework/build/utils.sh`). `scripts/repack_ipa.py` does the same steps without Xcode: it adds `Frameworks/Python.framework`, adds `Frameworks/<module>.framework` ×50 (with Info.plist and the `.origin` back-reference), and writes `python/lib/python3.13` (trimmed stdlib) and `python/app` (driver `Python/app/ytp_ytdlp.py`, `yt_dlp`, `certifi`). All Python is compiled to sourceless `.pyc` by the host `python3`, which **must be 3.13**, because the bytecode magic must match the embedded 3.13.x. The zip is deterministic (sorted entries, fixed timestamps, unchecked-hash pycs).
+- **No linking**: the app `dlopen`s `Frameworks/Python.framework/Python` and `dlsym`s ~18 C API functions (`Sources/YTP/YtDlp/PythonRuntime.swift`). Package.swift has no Python target and needs no headers. The app binary already has `LC_RPATH @executable_path/Frameworks`, which the extension modules' `@rpath/Python.framework/Python` needs.
+- **Signing**: nothing is signed by the repack. The app's ad-hoc `_CodeSignature` from xtool is stale after it, and KravaSign re-signs the app and every nested framework.
+- **Size** (2026-12-01): the xtool IPA is 11.0 MB; the repacked IPA is 19.5 MB, about 52 MB installed. Python.framework is 5.3 MB, the extension modules 15 MB (`_ssl`/`_hashlib` statically link OpenSSL), the stdlib 11 MB, and yt_dlp 13 MB.
+- **Runtime**: Python starts lazily on the first YouTube resolve, on one dedicated thread (16 MiB stack). yt-dlp's state lives in `Application Support/YTP/yt-dlp/` (`cache/`, `cookies.txt`, `update/<tag>/` + `update/current`). Settings → yt-dlp → "Update yt-dlp" downloads the latest release's `yt-dlp` zipapp, checks it against `SHA2-256SUMS`, and extracts it there. It is used from the next launch, and a broken update falls back to the bundled copy.

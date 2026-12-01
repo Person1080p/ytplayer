@@ -1,0 +1,137 @@
+#if os(iOS)
+import AVFoundation
+import Foundation
+import YTPCore
+import YTPPlayback
+
+/// What the engine needs from an audio backend. Every event carries the generation of the item it is about.
+@MainActor
+protocol PlaybackBackend: AnyObject {
+    var onEvent: ((BackendEvent) -> Void)? { get set }
+    /// The current item's time, nil when nothing is loaded.
+    var currentTime: Double? { get }
+    var preloadedUID: String? { get }
+
+    func load(_ item: PreparedItem, generation: Int, autoplay: Bool, startAt: Double, fadeSeconds: Double)
+    func preload(_ item: PreparedItem)
+    /// Hands out the prepared next item for a regular load (no gapless advance happened).
+    func takePreloaded(uid: String) -> PreparedItem?
+    func cancelPreload()
+    func adoptPreloaded(uid: String, generation: Int) -> PreparedItem?
+    func play()
+    func pause()
+    func seek(to seconds: Double)
+    func restartCurrent()
+    func stop()
+}
+
+/// Watches one AVPlayer + item pair by polling (4 Hz) and turns changes into `BackendEvent`s. Polling avoids KVO
+/// callbacks on arbitrary threads and catches stalls the system reports late.
+@MainActor
+final class ItemWatcher {
+    let generation: Int
+    let prepared: PreparedItem
+    private var lastStatus: AVPlayerItem.Status = .unknown
+    private var lastControl: AVPlayer.TimeControlStatus?
+    private var reportedReady = false
+    private var reportedFailure = false
+
+    init(prepared: PreparedItem, generation: Int) {
+        self.prepared = prepared
+        self.generation = generation
+    }
+
+    /// Events for this poll. `isCurrent`: the player's current item is this one.
+    func poll(player: AVPlayer, isCurrent: Bool, suppressTime: Bool) -> [BackendEvent] {
+        let item = prepared.item
+        var out: [BackendEvent] = []
+        if item.status != lastStatus {
+            lastStatus = item.status
+            switch item.status {
+            case .readyToPlay where !reportedReady:
+                reportedReady = true
+                out.append(.readyToPlay(generation: generation, duration: prepared.checkedDuration()))
+            case .failed where !reportedFailure:
+                reportedFailure = true
+                out.append(.failed(generation: generation, message: item.error?.localizedDescription ?? "The song couldn't play"))
+            default:
+                break
+            }
+        }
+        guard isCurrent else { return out }
+        if player.timeControlStatus != lastControl {
+            lastControl = player.timeControlStatus
+            switch player.timeControlStatus {
+            case .playing: out.append(.playing(generation: generation))
+            case .paused: out.append(.paused(generation: generation))
+            case .waitingToPlayAtSpecifiedRate:
+                if player.reasonForWaitingToPlay == .toMinimizeStalls || player.reasonForWaitingToPlay == .evaluatingBufferingRate {
+                    out.append(.waiting(generation: generation))
+                }
+            @unknown default: break
+            }
+        }
+        if !suppressTime {
+            let t = item.currentTime().seconds
+            if t.isFinite {
+                out.append(.time(generation: generation, position: max(0, t), buffered: Self.buffered(item)))
+            }
+        }
+        return out
+    }
+
+    /// Forget the last reported control status, so the next poll reports it again (after adopting an item).
+    func resetControl() { lastControl = nil }
+
+    func markFailedReported() { reportedFailure = true }
+
+    static func buffered(_ item: AVPlayerItem) -> [ClosedRange<Double>] {
+        item.loadedTimeRanges.compactMap { v in
+            let r = v.timeRangeValue
+            let a = r.start.seconds, b = (r.start + r.duration).seconds
+            guard a.isFinite, b.isFinite, b >= a else { return nil }
+            return a...b
+        }
+    }
+}
+
+/// Chases seeks: while one is running only the latest target is kept and sought next (rapid scrubbing).
+@MainActor
+final class SeekChaser {
+    private var running = false
+    private var next: Double?
+    /// Bumped by `reset` (a new item): completions of seeks on the old item are ignored.
+    private var epoch = 0
+    var onCompleted: ((Double) -> Void)?
+
+    func seek(_ item: AVPlayerItem, to t: Double) {
+        if running {
+            next = t
+            return
+        }
+        running = true
+        let started = epoch
+        let target = CMTime(seconds: t, preferredTimescale: 600)
+        item.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] _ in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.epoch == started else { return }
+                    self.running = false
+                    if let n = self.next, let item {
+                        self.next = nil
+                        self.seek(item, to: n)
+                    } else {
+                        self.onCompleted?(t)
+                    }
+                }
+            }
+        }
+    }
+
+    func reset() {
+        epoch += 1
+        running = false
+        next = nil
+    }
+}
+#endif

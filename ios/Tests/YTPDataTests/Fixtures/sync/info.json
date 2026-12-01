@@ -1,0 +1,7 @@
+{
+  "protocol": 1, "serverId": "9f1c2b7e0d4a4c55a1e3f0b2c6d7e8f9", "seq": 1234, "minSeq": 0, "serverTimeMs": 1764590000123,
+  "accessTokenConfigured": true,
+  "settingsKeys": ["prefs.scrobble","prefs.report_youtube","prefs.love_on_lastfm","prefs.lastfm_sync_mode","prefs.import_pace","prefs.sources","prefs.deezer","deezer.user_id"],
+  "cache": { "available": true, "hours": 3, "files": 12, "bytes": 81234567, "uploads": true, "maxUploadBytes": 209715200 },
+  "version": { "commit": "d8530fd" }
+}

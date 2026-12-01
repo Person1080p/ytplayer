@@ -1,0 +1,93 @@
+#if os(iOS)
+import Foundation
+import MediaPlayer
+import UIKit
+import YTPCore
+
+/// `MPNowPlayingInfoCenter` (spec-playback 1.10): pushed on track selection, play/pause, seeks and duration changes,
+/// never every tick (iOS extrapolates from elapsed + rate). Elapsed time is the seek target while seeking, clamped to
+/// `[0, duration]`. Artwork loads asynchronously; the old artwork stays until the new one arrives (none for a new
+/// track without a thumbnail). Shared by the lock screen, Control Center and CarPlay.
+@MainActor
+final class NowPlayingCenter {
+    private struct Pushed: Equatable {
+        var uid: String?
+        var playing: Bool
+        /// Rate 1 vs 0: the lock screen / CarPlay clock only runs while this is true, so a load or stall ending
+        /// must be pushed too (otherwise elapsed time stays frozen at the spot it had while buffering).
+        var rolling: Bool
+        var duration: Int
+        var isLive: Bool
+        var index: Int
+        var count: Int
+    }
+
+    private var last: Pushed?
+    private var artwork: MPMediaItemArtwork?
+    private var artworkFor: String?
+    private var artworkTask: Task<Void, Never>?
+    var artworkURL: (String?) async -> URL? = { _ in nil }
+
+    /// Pushes when something the lock screen shows changed, or `force` (after a seek).
+    func update(track: Track?, snapshot: PlayerSnapshot, queue: Queue, force: Bool = false) {
+        let center = MPNowPlayingInfoCenter.default()
+        guard let track else {
+            if last != nil {
+                center.nowPlayingInfo = nil
+                center.playbackState = .stopped
+                last = nil
+                artwork = nil
+                artworkFor = nil
+            }
+            return
+        }
+        let duration = snapshot.duration > 0 ? snapshot.duration : Double(track.duration ?? 0)
+        let state = Pushed(uid: snapshot.currentUID, playing: snapshot.playing, rolling: snapshot.playing && !snapshot.buffering,
+                           duration: Int(duration.rounded()),
+                           isLive: snapshot.isLive, index: queue.index, count: queue.items.count)
+        guard force || state != last else { return }
+        let trackChanged = state.uid != last?.uid
+        last = state
+        if trackChanged, artworkFor != track.thumbnail {
+            artwork = nil
+            artworkFor = nil
+            loadArtwork(track)
+        }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: track.title,
+            MPMediaItemPropertyArtist: track.artist,
+            MPMediaItemPropertyAlbumTitle: track.album ?? "",
+            MPNowPlayingInfoPropertyPlaybackRate: snapshot.playing && !snapshot.buffering ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyPlaybackQueueIndex: queue.index,
+            MPNowPlayingInfoPropertyPlaybackQueueCount: queue.items.count,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+            MPNowPlayingInfoPropertyIsLiveStream: snapshot.isLive,
+        ]
+        if !snapshot.isLive {
+            info[MPMediaItemPropertyPlaybackDuration] = duration
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = min(max(0, snapshot.position), max(duration, 0))
+        }
+        if let artwork { info[MPMediaItemPropertyArtwork] = artwork }
+        center.nowPlayingInfo = info
+        center.playbackState = snapshot.playing ? .playing : .paused
+    }
+
+    private func loadArtwork(_ track: Track) {
+        artworkTask?.cancel()
+        guard let thumb = track.thumbnail else { return }
+        let resolve = artworkURL
+        artworkTask = Task { [weak self] in
+            guard let url = await resolve(thumb), let image = await ImageCache.shared.image(for: url), !Task.isCancelled else { return }
+            guard let self, self.last?.uid != nil else { return }
+            let art = MPMediaItemArtwork(boundsSize: CGSize(width: 544, height: 544)) { _ in image }
+            self.artwork = art
+            self.artworkFor = thumb
+            var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+            guard (info[MPMediaItemPropertyTitle] as? String) == track.title else { return }
+            info[MPMediaItemPropertyArtwork] = art
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        }
+    }
+}
+#endif

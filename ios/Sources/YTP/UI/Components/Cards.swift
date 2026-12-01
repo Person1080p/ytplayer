@@ -1,0 +1,155 @@
+#if os(iOS)
+import SwiftUI
+import YTPCore
+
+/// How a Home/Search/Artist item navigates (`itemLink`, spec-ui 1.3).
+func itemRoute(_ item: HomeItem) -> Route? {
+    if item.track != nil { return nil }
+    if item.kind == .artist {
+        if let id = item.browseId { return .artist(id: id) }
+        return .artistByName(item.title)
+    }
+    if let id = item.playlistId ?? item.browseId { return .collection(id: id, title: item.title) }
+    return nil
+}
+
+/// Card (spec-ui 3.4): cover, two-line title and subtitle. Songs play; everything else navigates.
+struct HomeCard: View {
+    let item: HomeItem
+    var width: CGFloat = 148
+    /// Overrides the default "start radio from that song".
+    var onPlay: (() -> Void)?
+    @Environment(PlayerEngine.self) private var player
+
+    var body: some View {
+        let isArtist = item.kind == .artist
+        if let route = itemRoute(item) {
+            NavigationLink(value: route) { card(isArtist) }.buttonStyle(.plain)
+        } else {
+            card(isArtist).pressMenu(track: item.track) {
+                if let onPlay { onPlay() } else if let t = item.track { Task { await player.playRadio(from: t) } }
+            }
+        }
+    }
+
+    private func card(_ isArtist: Bool) -> some View {
+        VStack(alignment: isArtist ? .center : .leading, spacing: 6) {
+            CoverView(src: item.thumbnail, size: width, round: isArtist, videoId: item.track?.videoId, radius: 8)
+            Text(item.title).font(.ytp(14, .semibold)).foregroundStyle(Theme.text).lineLimit(2)
+                .multilineTextAlignment(isArtist ? .center : .leading)
+            if !item.subtitle.isEmpty {
+                Text(item.subtitle).font(.ytp(12)).foregroundStyle(Theme.muted).lineLimit(2)
+                    .multilineTextAlignment(isArtist ? .center : .leading)
+            }
+        }
+        .frame(width: width, alignment: isArtist ? .center : .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Shelf: h2 + buttons + horizontal cards (spec-ui 3.4).
+struct ShelfView: View {
+    let title: String
+    let items: [HomeItem]
+    var moreRoute: Route?
+    @Environment(PlayerEngine.self) private var player
+
+    private var songTracks: [Track]? {
+        let tracks = items.compactMap(\.track)
+        return tracks.count == items.count && tracks.count > 1 ? tracks : nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                SectionTitle(title)
+                Spacer(minLength: 8)
+                if let songs = songTracks {
+                    Button { Task { await player.play(tracks: songs, startingAt: 0) } } label: {
+                        Label("Play all", systemImage: "play.fill").labelStyle(.titleAndIcon)
+                    }.buttonStyle(.pill(small: true))
+                }
+                if let moreRoute {
+                    NavigationLink(value: moreRoute) { Text("See all") }.buttonStyle(.pill(small: true))
+                }
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 14) {
+                    ForEach(Array(items.enumerated()), id: \.offset) { i, item in
+                        HomeCard(item: item, onPlay: playHandler(i))
+                    }
+                }
+                .padding(.bottom, 6)
+            }
+        }
+        .padding(.top, 8).padding(.bottom, 26)
+    }
+
+    private func playHandler(_ index: Int) -> (() -> Void)? {
+        guard let songs = songTracks else { return nil }
+        return { Task { await player.play(tracks: songs, startingAt: index) } }
+    }
+}
+
+struct CardGrid: View {
+    let items: [HomeItem]
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 14, alignment: .top)], alignment: .leading, spacing: 18) {
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in HomeCard(item: item, width: 140) }
+        }
+    }
+}
+
+/// Action buttons shared by Collection / Playlists / Library: Play, Shuffle, Queue all.
+struct PlayActions: View {
+    let tracks: [Track]
+    @Environment(PlayerEngine.self) private var player
+    var body: some View {
+        Button { Task { await player.play(tracks: tracks, startingAt: 0) } } label: {
+            Label("Play", systemImage: "play.fill")
+        }.buttonStyle(.pill(.primary)).disabled(tracks.isEmpty)
+        Button { Task { await player.play(tracks: tracks.shuffled(), startingAt: 0) } } label: {
+            Label("Shuffle", systemImage: "shuffle")
+        }.buttonStyle(.pill()).disabled(tracks.isEmpty)
+        Button {
+            Task { await player.enqueue(tracks, at: .end) }
+        } label: { Label("Queue all", systemImage: "list.bullet") }
+            .buttonStyle(.pill()).disabled(tracks.isEmpty)
+    }
+}
+
+/// Wrapping row of buttons.
+struct FlowLayout: Layout {
+    var spacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        arrange(width: proposal.width ?? .infinity, subviews: subviews).size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let result = arrange(width: bounds.width, subviews: subviews)
+        for (i, p) in result.points.enumerated() {
+            subviews[i].place(at: CGPoint(x: bounds.minX + p.x, y: bounds.minY + p.y), proposal: .unspecified)
+        }
+    }
+
+    private func arrange(width: CGFloat, subviews: Subviews) -> (size: CGSize, points: [CGPoint]) {
+        var x: CGFloat = 0, y: CGFloat = 0, rowH: CGFloat = 0, maxW: CGFloat = 0
+        var points: [CGPoint] = []
+        for sub in subviews {
+            let s = sub.sizeThatFits(.unspecified)
+            if x > 0, x + s.width > width { x = 0; y += rowH + spacing; rowH = 0 }
+            points.append(CGPoint(x: x, y: y))
+            x += s.width + spacing
+            rowH = max(rowH, s.height)
+            maxW = max(maxW, x - spacing)
+        }
+        return (CGSize(width: maxW, height: y + rowH), points)
+    }
+}
+
+struct FlowRow<Content: View>: View {
+    @ViewBuilder let content: Content
+    var body: some View { FlowLayout { content }.frame(maxWidth: .infinity, alignment: .leading) }
+}
+#endif

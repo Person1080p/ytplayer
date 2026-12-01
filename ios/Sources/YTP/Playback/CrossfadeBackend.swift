@@ -1,0 +1,246 @@
+#if os(iOS)
+import AVFoundation
+import Foundation
+import YTPCore
+import YTPPlayback
+
+/// Opt-in crossfade (1-12 s, spec-playback 1.4): two `AVPlayer`s, equal-power fades every 50 ms, the next song
+/// preloaded paused in the spare player, and the "only the active player (or the one fading out) may play" guard
+/// (iOS resumed a preloaded spare by itself after interruptions, commit b4f7cfd). The engine uses it only in the
+/// foreground; in the background it goes back to the gapless queue backend.
+@MainActor
+final class CrossfadeBackend: PlaybackBackend {
+    var onEvent: ((BackendEvent) -> Void)?
+    private let players = [AVPlayer(), AVPlayer()]
+    private var active = 0
+    private var current: ItemWatcher?
+    private var spareItem: PreparedItem?
+    private var pendingStart: Double?
+    private var wantsPlay = false
+    private var timer: Timer?
+    private var fadeTimer: Timer?
+    private var fade: (old: Int, oldItem: PreparedItem?, start: Date?, seconds: Double)?
+    private var endObserver: NSObjectProtocol?
+    private let chaser = SeekChaser()
+
+    init() {
+        for p in players {
+            p.automaticallyWaitsToMinimizeStalling = true
+            p.actionAtItemEnd = .pause
+        }
+        chaser.onCompleted = { [weak self] t in
+            guard let self, let g = self.current?.generation else { return }
+            self.onEvent?(.seekCompleted(generation: g, target: t))
+        }
+        endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: nil,
+                                                             queue: .main) { [weak self] note in
+            let ended = note.object.map { ObjectIdentifier($0 as AnyObject) }
+            MainActor.assumeIsolated { self?.itemEnded(ended) }
+        }
+        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.poll() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    func shutdown() {
+        stop()
+        timer?.invalidate()
+        timer = nil
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        endObserver = nil
+    }
+
+    private var player: AVPlayer { players[active] }
+    private var spare: AVPlayer { players[1 - active] }
+
+    var currentTime: Double? {
+        guard let cur = current, player.currentItem === cur.prepared.item else { return nil }
+        let t = player.currentTime().seconds
+        return t.isFinite ? t : nil
+    }
+
+    var preloadedUID: String? { spareItem?.uid }
+
+    func load(_ item: PreparedItem, generation: Int, autoplay: Bool, startAt: Double, fadeSeconds: Double) {
+        chaser.reset()
+        let canFade = fadeSeconds > 0 && autoplay && player.timeControlStatus == .playing && current != nil
+        if !canFade { endFade() }
+        let old = current?.prepared
+        let oldIndex = active
+        if spare.currentItem === item.item {
+            active = 1 - active
+        } else if canFade {
+            spare.replaceCurrentItem(with: item.item)
+            active = 1 - active
+        } else {
+            player.replaceCurrentItem(with: item.item)
+        }
+        if spareItem === item { spareItem = nil }
+        current = ItemWatcher(prepared: item, generation: generation)
+        pendingStart = startAt > 0.5 ? startAt : nil
+        wantsPlay = autoplay
+        if canFade {
+            player.volume = 0
+            fade = (oldIndex, old, nil, fadeSeconds)
+            startFadeTimer()
+        } else {
+            player.volume = 1
+            if oldIndex != active {
+                players[oldIndex].pause()
+                players[oldIndex].replaceCurrentItem(with: nil)
+            }
+            if let old, old !== item { old.release() }
+        }
+        if autoplay && pendingStart == nil { player.play() } else { player.pause() }
+        poll()
+    }
+
+    func preload(_ item: PreparedItem) {
+        guard fade == nil else { return }
+        if let old = spareItem, old !== item { old.release() }
+        spareItem = item
+        spare.pause()
+        spare.volume = 1
+        spare.replaceCurrentItem(with: item.item)
+    }
+
+    func takePreloaded(uid: String) -> PreparedItem? {
+        guard let s = spareItem, s.uid == uid, s.item.status != .failed else { return nil }
+        // Stays in the spare player: `load` swaps players for an instant start.
+        return s
+    }
+
+    func cancelPreload() {
+        guard let s = spareItem else { return }
+        spareItem = nil
+        if spare.currentItem === s.item && fade == nil { spare.replaceCurrentItem(with: nil) }
+        s.release()
+    }
+
+    func adoptPreloaded(uid: String, generation: Int) -> PreparedItem? { nil }
+
+    func play() {
+        wantsPlay = true
+        if let cur = current?.prepared, cur.isAtEnd {
+            cur.item.seek(to: .zero, completionHandler: nil)
+        }
+        if pendingStart == nil { player.play() }
+    }
+
+    func pause() {
+        wantsPlay = false
+        endFade()
+        for p in players { p.pause() }
+    }
+
+    func seek(to seconds: Double) {
+        endFade()
+        guard let item = current?.prepared.item else { return }
+        if item.status != .readyToPlay {
+            pendingStart = seconds
+            return
+        }
+        chaser.seek(item, to: seconds)
+    }
+
+    func restartCurrent() {
+        guard let item = current?.prepared.item else { return }
+        endFade()
+        chaser.reset()
+        item.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: nil)
+        wantsPlay = true
+        player.play()
+    }
+
+    func stop() {
+        endFade()
+        for p in players {
+            p.pause()
+            p.replaceCurrentItem(with: nil)
+        }
+        current?.prepared.release()
+        spareItem?.release()
+        current = nil
+        spareItem = nil
+        pendingStart = nil
+        wantsPlay = false
+    }
+
+    // MARK: fade
+
+    private func startFadeTimer() {
+        fadeTimer?.invalidate()
+        let t = Timer(timeInterval: CrossfadeCurve.stepInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.fadeStep() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        fadeTimer = t
+    }
+
+    private func fadeStep() {
+        guard var f = fade else { return }
+        if f.start == nil {
+            // The clock starts once the new song is actually playing, so a slow start doesn't cut the old one short.
+            guard player.timeControlStatus == .playing, player.currentTime().seconds > 0 else { return }
+            f.start = Date()
+            fade = f
+        }
+        let t = CrossfadeCurve.progress(start: f.start, now: Date(), seconds: f.seconds)
+        let g = CrossfadeCurve.gains(progress: t)
+        player.volume = Float(g.incoming)
+        let old = players[f.old]
+        old.volume = Float(g.outgoing)
+        let oldEnded: Bool = {
+            guard let item = old.currentItem else { return true }
+            if let p = f.oldItem, p.item === item { return p.isAtEnd }
+            return item.duration.seconds.isFinite && item.currentTime() >= item.duration
+        }()
+        if t >= 1 || oldEnded { endFade() }
+    }
+
+    private func endFade() {
+        fadeTimer?.invalidate()
+        fadeTimer = nil
+        guard let f = fade else { return }
+        fade = nil
+        let old = players[f.old]
+        old.pause()
+        old.volume = 1
+        if f.old != active { old.replaceCurrentItem(with: nil) }
+        player.volume = 1
+        f.oldItem?.release()
+    }
+
+    // MARK: polling
+
+    private func itemEnded(_ id: ObjectIdentifier?) {
+        guard let cur = current, id == ObjectIdentifier(cur.prepared.item) else { return }
+        onEvent?(.ended(generation: cur.generation, advancedTo: nil))
+    }
+
+    private func poll() {
+        // Guard: only the active player, or the one fading out, may play.
+        let inactive = 1 - active
+        if fade?.old != inactive, players[inactive].timeControlStatus != .paused { players[inactive].pause() }
+        guard let cur = current else { return }
+        if let start = pendingStart, cur.prepared.item.status == .readyToPlay {
+            pendingStart = nil
+            let item = cur.prepared.item
+            item.seek(to: CMTime(seconds: start, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.current?.prepared.item === item else { return }
+                        // A seek made before the item was ready ends here: unpin the engine's seek target.
+                        if let g = self.current?.generation { self.onEvent?(.seekCompleted(generation: g, target: start)) }
+                        if self.wantsPlay { self.player.play() }
+                    }
+                }
+            }
+        }
+        let isCurrent = player.currentItem === cur.prepared.item
+        for e in cur.poll(player: player, isCurrent: isCurrent, suppressTime: pendingStart != nil) { onEvent?(e) }
+    }
+}
+#endif

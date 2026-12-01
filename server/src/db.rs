@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::models::{now, Track};
 
-const SCHEMA: &str = r#"
+pub(crate) const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
@@ -213,6 +213,11 @@ impl Db {
             "UPDATE import_jobs SET status='failed', error='server restarted', finished_at=?1 WHERE status='running'",
             params![now()],
         )?;
+        // Change tracking for sync with the iPhone app (additive; see services/sync). One transaction: if it fails,
+        // nothing of it is left and the web app runs as before (only the sync routes answer errors).
+        if let Err(e) = crate::services::sync::migrate(&conn) {
+            tracing::error!("sync: setting up change tracking failed, sync with the app is off: {e}");
+        }
         Ok(Self { conn: Arc::new(Mutex::new(conn)) })
     }
 

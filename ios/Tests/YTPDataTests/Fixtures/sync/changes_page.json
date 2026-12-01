@@ -1,0 +1,16 @@
+{
+  "since": 0, "next": 41, "hasMore": true, "minSeq": 0, "serverTimeMs": 1764590000123,
+  "changes": [
+    { "seq": 41, "entity": "liked", "key": "local\u001fdQw4w9WgXcQ", "deleted": false,
+      "changedAt": 1764590000123, "origin": "",
+      "data": { "provider": "local", "providerId": "dQw4w9WgXcQ", "title": "Never Gonna Give You Up",
+                "artist": "Rick Astley", "album": "Whenever You Need Somebody", "duration": 213,
+                "videoId": "dQw4w9WgXcQ", "status": "matched", "addedAt": 1764590000,
+                "track": { "videoId": "dQw4w9WgXcQ", "title": "Never Gonna Give You Up", "artist": "Rick Astley",
+                           "album": "Whenever You Need Somebody", "duration": 213,
+                           "thumbnail": "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj" } } },
+    { "seq": 42, "entity": "future", "key": "x", "deleted": false, "changedAt": 5, "origin": null, "data": {"anything": [1]} },
+    { "seq": 43, "entity": "linked", "key": "PL1", "deleted": false, "changedAt": 6, "origin": null,
+      "data": { "id": "PL1", "title": "T", "subtitle": null, "thumbnail": null, "addedAt": 3 } }
+  ]
+}

@@ -1,0 +1,250 @@
+"""Repacks xtool's IPA with an embedded CPython + yt-dlp. Called by scripts/package-ipa.sh.
+
+What Xcode's "install_python" build phase does for a BeeWare/CPython iOS app (Python.xcframework/build/utils.sh),
+reproduced without Xcode:
+
+  YTP.app/Frameworks/Python.framework/{Python,Info.plist}       libpython (install name @rpath/Python.framework/Python;
+                                                                the app binary already has @executable_path/Frameworks)
+  YTP.app/python/lib/python3.13/...                             trimmed stdlib, compiled to sourceless .pyc
+  YTP.app/python/lib/python3.13/lib-dynload/<mod>.fwork         text file pointing at the framework below
+  YTP.app/Frameworks/<mod>.framework/{<mod>,<mod>.origin,Info.plist}   each extension module as a framework
+  YTP.app/python/app/ytp_ytdlp.py                               the driver (source)
+  YTP.app/python/app/{yt_dlp,certifi}/                          sourceless .pyc + data files
+
+The .pyc files are compiled by the host python3, which must be 3.13 (same bytecode magic as the embedded 3.13.x).
+Nothing is code-signed here: KravaSign re-signs the app and every nested framework.
+
+Deterministic output: sorted zip entries, fixed timestamps, fixed permissions, unchecked-hash pycs.
+"""
+
+import argparse
+import compileall
+import json
+import os
+import plistlib
+import py_compile
+import re
+import shutil
+import stat
+import sys
+import zipfile
+
+FIXED_TIME = (2020, 1, 1, 0, 0, 0)
+PYVER = 'python3.13'
+
+STDLIB_EXCLUDE_DIRS = {
+    'test', 'idlelib', 'tkinter', 'turtledemo', 'ensurepip', 'pydoc_data', 'venv', 'unittest', 'curses',
+    '__phello__', 'site-packages', '__pycache__', 'config-3.13-iphoneos',
+}
+STDLIB_EXCLUDE_FILES = {'turtle.py', '__hello__.py', 'antigravity.py', 'this.py'}
+DYNLOAD_EXCLUDE_PREFIXES = ('_test', '_ctypes_test', 'xxlimited', 'xxsubtype', '_xxtestfuzz', '_interp')
+
+
+def log(msg):
+    print(f'repack: {msg}', flush=True)
+
+
+def copytree(src, dst, exclude_dirs=(), exclude_files=()):
+    for root, dirs, files in os.walk(src):
+        dirs[:] = sorted(d for d in dirs if d not in exclude_dirs)
+        rel = os.path.relpath(root, src)
+        out = os.path.join(dst, rel) if rel != '.' else dst
+        os.makedirs(out, exist_ok=True)
+        for f in sorted(files):
+            if f in exclude_files or f.startswith('libpython'):
+                continue
+            s = os.path.join(root, f)
+            if os.path.islink(s):
+                continue
+            shutil.copyfile(s, os.path.join(out, f))
+
+
+def compile_sourceless(directory, app_root):
+    """Compiles every .py under `directory` to a sibling .pyc (legacy layout) and deletes the source."""
+    ok = compileall.compile_dir(
+        directory, quiet=2, legacy=True, optimize=0, workers=1,
+        invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
+        stripdir=app_root, prependdir='/YTP.app',
+    )
+    if not ok:
+        # A few stdlib files are deliberately invalid for the running version (e.g. lib2to3 test data); those are
+        # in excluded dirs. Anything else failing is a real problem.
+        raise SystemExit(f'compileall failed under {directory}')
+    for root, _, files in os.walk(directory):
+        for f in files:
+            if f.endswith('.py'):
+                os.remove(os.path.join(root, f))
+
+
+def framework_plist(template, executable, bundle_id):
+    with open(template, 'rb') as fh:
+        p = plistlib.load(fh)
+    p['CFBundleExecutable'] = executable
+    p['CFBundleIdentifier'] = bundle_id
+    p['CFBundlePackageType'] = 'FMWK'
+    p['CFBundleName'] = executable
+    return plistlib.dumps(p, fmt=plistlib.FMT_XML, sort_keys=True)
+
+
+def install_dynload(app, dynload_dir, template, bundle_id):
+    """utils.sh install_dylib: each .so becomes Frameworks/<module>.framework/<module> + a .fwork stub."""
+    count = 0
+    for f in sorted(os.listdir(dynload_dir)):
+        if not f.endswith('.so'):
+            continue
+        module = f.split('.')[0]
+        full = os.path.join(dynload_dir, f)
+        if module.startswith(DYNLOAD_EXCLUDE_PREFIXES):
+            os.remove(full)
+            xcp = os.path.join(dynload_dir, module + '.xcprivacy')
+            if os.path.exists(xcp):
+                os.remove(xcp)
+            continue
+        fw_rel = f'Frameworks/{module}.framework'
+        fw = os.path.join(app, fw_rel)
+        os.makedirs(fw, exist_ok=True)
+        with open(os.path.join(fw, 'Info.plist'), 'wb') as fh:
+            fh.write(framework_plist(template, module, f'{bundle_id}.{module}'.replace('_', '-')))
+        shutil.move(full, os.path.join(fw, module))
+        rel_so = os.path.relpath(full, app)
+        fwork = full[:-3] + '.fwork'
+        with open(fwork, 'w') as fh:
+            fh.write(f'{fw_rel}/{module}\n')
+        with open(os.path.join(fw, module + '.origin'), 'w') as fh:
+            fh.write(rel_so[:-3] + '.fwork\n')
+        xcp = os.path.join(dynload_dir, module + '.xcprivacy')
+        if os.path.exists(xcp):
+            shutil.move(xcp, os.path.join(fw, 'PrivacyInfo.xcprivacy'))
+        count += 1
+    return count
+
+
+def extract_package(archive, package, dest):
+    """Extracts `package/` from a zip (yt-dlp's zipapp tolerates the shebang prefix; wheels are plain zips)."""
+    n = 0
+    with zipfile.ZipFile(archive) as z:
+        for name in sorted(z.namelist()):
+            if not name.startswith(package + '/') or name.endswith('/'):
+                continue
+            if '..' in name.split('/') or name.startswith('/'):
+                raise SystemExit(f'unsafe path in {archive}: {name}')
+            out = os.path.join(dest, name)
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            with z.open(name) as src, open(out, 'wb') as dst:
+                shutil.copyfileobj(src, dst)
+            n += 1
+    if not n:
+        raise SystemExit(f'{package}/ not found in {archive}')
+    return n
+
+
+def is_macho(path):
+    with open(path, 'rb') as fh:
+        return fh.read(4) in (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe')
+
+
+def write_ipa(stage, out):
+    entries = []
+    for root, dirs, files in os.walk(stage):
+        dirs.sort()
+        for d in dirs:
+            entries.append(os.path.join(root, d))
+        for f in sorted(files):
+            entries.append(os.path.join(root, f))
+    entries.sort(key=lambda p: os.path.relpath(p, stage))
+    tmp = out + '.tmp'
+    with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for p in entries:
+            rel = os.path.relpath(p, stage)
+            if os.path.isdir(p):
+                info = zipfile.ZipInfo(rel + '/', FIXED_TIME)
+                info.external_attr = (stat.S_IFDIR | 0o755) << 16
+                z.writestr(info, b'')
+                continue
+            info = zipfile.ZipInfo(rel, FIXED_TIME)
+            mode = 0o755 if (os.stat(p).st_mode & 0o111 or is_macho(p)) else 0o644
+            info.external_attr = (stat.S_IFREG | mode) << 16
+            info.compress_type = zipfile.ZIP_DEFLATED
+            with open(p, 'rb') as fh:
+                z.writestr(info, fh.read(), compresslevel=9)
+    os.replace(tmp, out)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--ipa', required=True)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--stage', required=True)
+    ap.add_argument('--xcframework', required=True)
+    ap.add_argument('--ytdlp', required=True)
+    ap.add_argument('--certifi', required=True)
+    ap.add_argument('--app-src', required=True)
+    ap.add_argument('--bundle-id', required=True)
+    a = ap.parse_args()
+
+    if sys.version_info[:2] != (3, 13):
+        raise SystemExit(f'host python must be 3.13 to compile bytecode for the embedded 3.13 (got {sys.version.split()[0]})')
+
+    before = os.path.getsize(a.ipa)
+    shutil.rmtree(a.stage, ignore_errors=True)
+    os.makedirs(a.stage)
+    with zipfile.ZipFile(a.ipa) as z:
+        names = z.namelist()
+        if any(n.startswith('Payload/YTP.app/Frameworks/Python.framework/') for n in names):
+            raise SystemExit(f'{a.ipa} is already repacked; rebuild it with xtool first')
+        z.extractall(a.stage)
+    apps = [d for d in os.listdir(os.path.join(a.stage, 'Payload')) if d.endswith('.app')]
+    if len(apps) != 1:
+        raise SystemExit(f'expected one .app in Payload, got {apps}')
+    app = os.path.join(a.stage, 'Payload', apps[0])
+
+    xc = a.xcframework
+    slice_dir = os.path.join(xc, 'ios-arm64')
+    template = os.path.join(xc, 'build', 'iOS-dylib-Info-template.plist')
+
+    # 1. Python.framework (binary + Info.plist; headers stay out of the app).
+    fw = os.path.join(app, 'Frameworks', 'Python.framework')
+    os.makedirs(fw)
+    shutil.copyfile(os.path.join(slice_dir, 'Python.framework', 'Python'), os.path.join(fw, 'Python'))
+    shutil.copyfile(os.path.join(slice_dir, 'Python.framework', 'Info.plist'), os.path.join(fw, 'Info.plist'))
+
+    # 2. stdlib: shared part + the arm64 device slice (sysconfigdata, lib-dynload).
+    lib = os.path.join(app, 'python', 'lib')
+    copytree(os.path.join(xc, 'lib'), lib, STDLIB_EXCLUDE_DIRS, STDLIB_EXCLUDE_FILES)
+    copytree(os.path.join(slice_dir, 'lib-arm64'), lib, STDLIB_EXCLUDE_DIRS, STDLIB_EXCLUDE_FILES)
+    stdlib = os.path.join(lib, PYVER)
+    if not os.path.isdir(os.path.join(stdlib, 'lib-dynload')):
+        raise SystemExit('lib-dynload missing from the xcframework slice')
+
+    # 3. Extension modules → frameworks.
+    n = install_dynload(app, os.path.join(stdlib, 'lib-dynload'), template, a.bundle_id)
+    log(f'{n} extension modules packaged as frameworks')
+
+    # 4. App code: driver (source), yt-dlp and certifi.
+    site = os.path.join(app, 'python', 'app')
+    copytree(a.app_src, site, {'__pycache__'})
+    log(f'yt_dlp: {extract_package(a.ytdlp, "yt_dlp", site)} files; certifi: {extract_package(a.certifi, "certifi", site)} files')
+
+    # Versions for Settings (read without starting Python).
+    with open(os.path.join(site, 'yt_dlp', 'version.py')) as fh:
+        ytv = re.search(r"__version__\s*=\s*'([^']+)'", fh.read()).group(1)
+    with open(os.path.join(fw, 'Info.plist'), 'rb') as fh:
+        pyv = plistlib.load(fh).get('CFBundleShortVersionString')
+    with open(os.path.join(site, 'ytp_versions.json'), 'w') as fh:
+        json.dump({'yt_dlp': ytv, 'python': pyv}, fh, sort_keys=True)
+    log(f'yt-dlp {ytv}, Python {pyv}')
+
+    # 5. Bytecode.
+    compile_sourceless(stdlib, app)
+    compile_sourceless(os.path.join(site, 'yt_dlp'), app)
+    compile_sourceless(os.path.join(site, 'certifi'), app)
+
+    # 6. Zip.
+    write_ipa(a.stage, a.out)
+    after = os.path.getsize(a.out)
+    size = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(app) for f in fs)
+    log(f'{a.out}: {before / 1e6:.1f} MB → {after / 1e6:.1f} MB (installed app {size / 1e6:.1f} MB)')
+
+
+if __name__ == '__main__':
+    main()

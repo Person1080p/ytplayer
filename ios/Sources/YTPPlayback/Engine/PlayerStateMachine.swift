@@ -1,0 +1,723 @@
+import Foundation
+import YTPCore
+
+/// Events the platform audio backend (AVQueuePlayer / two AVPlayers in the app) reports, tagged with the
+/// load generation so stale callbacks are ignored (spec-playback 1.11 #10).
+public enum BackendEvent: Hashable, Sendable {
+    /// The source walk found what plays (badge, kbps, livestream).
+    case sourceResolved(generation: Int, source: AudioSource, kbps: Int?, isLive: Bool, isLocal: Bool)
+    /// Resolving or opening the source failed before any audio (not found, rate limited, network …).
+    case loadFailed(generation: Int, error: YTPError)
+    case readyToPlay(generation: Int, duration: Double?)
+    case playing(generation: Int)
+    case paused(generation: Int)
+    case waiting(generation: Int)
+    case time(generation: Int, position: Double, buffered: [ClosedRange<Double>])
+    /// A seek finished (the chased target, so an older seek's completion doesn't unpin a newer one).
+    case seekCompleted(generation: Int, target: Double)
+    /// The item played to its end. `advancedTo`: uid of the pre-inserted next item the backend already moved to (gapless).
+    case ended(generation: Int, advancedTo: String?)
+    /// The player item failed mid-way (expired URL, dropped connection, unplayable file).
+    case failed(generation: Int, message: String)
+    /// The pre-inserted next item finished downloading (no need to redo it when the budget changes).
+    case preloadDownloaded(uid: String)
+}
+
+/// One load the engine carries out: resolve the source walk, build the item, hand it to the backend.
+public struct LoadRequest: Hashable, Sendable {
+    public var track: Track
+    public var uid: String
+    public var generation: Int
+    public var autoplay: Bool
+    /// Seconds to start at (recoveries and reloads resume at the same spot).
+    public var startAt: Double
+    /// > 0: crossfade into this track over that many seconds.
+    public var fadeSeconds: Double
+    /// 0 = a fresh load; 1 = recovery step 0 (re-resolve, same position); 2 = step 1 (next client / download first).
+    public var recovery: Int
+    public var skipLocal: Bool
+    public var skipCache: Bool
+}
+
+/// Decisions the state machine asks the engine to carry out.
+public enum PlayerAction: Hashable, Sendable {
+    case load(LoadRequest)
+    case play
+    /// Pause every player (the spare too).
+    case pause
+    case seek(Double)
+    /// Repeat one: play the current item again from 0.
+    case restartCurrent
+    /// Drop all items (queue empty).
+    case stopAudio
+    /// Change the queue index through `QueueService`; the new queue comes back through `queueChanged`.
+    case setIndex(Int)
+    case toast(String)
+    case report(PlaybackEvent)
+    /// Prepare (resolve + pre-insert) the next item. `key` embeds the quality budget.
+    case preload(Track, uid: String, key: String)
+    case cancelPreload
+    /// The backend moved on to the pre-inserted item: tag it with the new generation.
+    case adoptPreloaded(uid: String, generation: Int)
+    /// Resolve the next track's stream early (8 s after the current one started), without loading it.
+    case warm(Track)
+    /// A stall mid-song: feed the quality controller.
+    case stalled(streamKbps: Int?)
+}
+
+/// The pure player logic of spec-playback 1 (states, loadToken, recoveries 0..2, failedInARow cap 3, quiet 4 s,
+/// stall watchdog 2 s/5 s, seekTarget pinning, 4 s previous rule, end of queue, repeat, preload/warm triggers,
+/// crossfade start, report cadence), testable on Linux with scripted `BackendEvent`s.
+public struct PlayerStateMachine: Sendable {
+    public static let quietWindow: TimeInterval = 4
+    public static let stallMidSong: TimeInterval = 2
+    public static let stallAtStart: TimeInterval = 5
+    public static let previousRestartAfter: Double = 4
+    public static let maxFailedInARow = 3
+    public static let maxRecoveries = 2
+    public static let preloadWindow: Double = 30
+    public static let warmDelay: TimeInterval = 8
+    public static let failuresResetAfter: Double = 30
+    public static let endOfQueueToast = "End of queue"
+    public static let stoppedToast = "Several songs in a row couldn't play, so playback stopped. YouTube may be limiting requests from this device for a while."
+    public static func skippingToast(_ title: String) -> String { "Couldn't play “\(title)”, skipping" }
+
+    public private(set) var snapshot = PlayerSnapshot()
+    public private(set) var generation = 0
+    public private(set) var queue = Queue()
+
+    /// Queue item uid whose audio is in the player (nil: nothing loaded; the next play loads).
+    public private(set) var loadedUID: String?
+    public private(set) var recoveries = 0
+    public private(set) var failedInARow = 0
+    public private(set) var seekTarget: Double?
+    public private(set) var session: ListeningSession?
+    public private(set) var crossfadeSeconds: Double = 0
+    /// uid + key of the prepared next item.
+    public private(set) var preloaded: (uid: String, key: String)?
+    public private(set) var skipLocal: Set<String> = []
+
+    var budget: Int?
+    var track: Track?
+    var quietUntil = Date.distantPast
+    var realPosition: Double = 0
+    var watchTime: Double = -1
+    var watchSince = Date.distantPast
+    var audioSince: Date?
+    var loadStartedAt: Date?
+    var warmed = false
+    var sourceIsLocal = false
+    var preloadDownloaded = false
+    var crossfadeStartedFor: Int?
+    var pendingStart: Double = 0
+    var skipCacheFor: String?
+    /// A queue index change the machine asked for: follow when the queue with this uid current arrives.
+    var pending: (uid: String, autoplay: Bool, fade: Double)?
+    let random: any RandomSource
+
+    public init(random: any RandomSource = SystemRandom()) {
+        self.random = random
+    }
+
+    // MARK: settings
+
+    public mutating func setQuality(budget: Int?, netKbps: Int?, now: Date) -> [PlayerAction] {
+        self.budget = budget
+        snapshot.qualityBudget = budget
+        snapshot.netKbps = netKbps
+        return preloadCheck(now: now)
+    }
+
+    public mutating func setCrossfade(_ seconds: Double) {
+        crossfadeSeconds = min(max(seconds, 0), 12)
+    }
+
+    // MARK: queue
+
+    /// The queue changed (local mutation result or `.queue` broadcast). `play`: the user asked to play what is now
+    /// current (list tap, jump, radio, play now).
+    public mutating func queueChanged(_ q: Queue, play: Bool = false, now: Date) -> [PlayerAction] {
+        let oldProfile = queue.profile
+        let hadQueue = queue.version > 0 || !queue.items.isEmpty
+        queue = q
+        var actions: [PlayerAction] = []
+        var autoplayOverride: Bool?
+        var fade: Double = 0
+        if let p = pending {
+            if q.current?.uid == p.uid {
+                pending = nil
+                autoplayOverride = p.autoplay
+                fade = p.fade
+            } else if q.items.contains(where: { $0.uid == p.uid }) && !play {
+                // An intermediate queue (autofill, art update) from before our index change: wait for it.
+                actions += reconcilePreload(now: now)
+                return actions
+            } else {
+                pending = nil
+            }
+        }
+        guard let cur = q.current else {
+            actions += endSession()
+            if loadedUID != nil || track != nil { actions += [.stopAudio] }
+            if preloaded != nil { actions.append(.cancelPreload) }
+            goIdle()
+            return actions
+        }
+        let profileSwitched = hadQueue && q.profile != oldProfile
+        if cur.uid != loadedUID && cur.uid != snapshot.currentUID || (loadedUID != nil && cur.uid != loadedUID) || profileSwitched {
+            var autoplay = autoplayOverride ?? (play || snapshot.playing)
+            if play { autoplay = true; failedInARow = 0 }
+            if profileSwitched && !play {
+                autoplay = false
+                actions.append(.pause)
+            }
+            actions += endSession()
+            if autoplay {
+                actions += beginSession(cur.track)
+                actions += beginLoad(cur, autoplay: true, startAt: 0, fade: fade, recovery: 0, now: now)
+            } else {
+                if loadedUID != nil { actions.append(.stopAudio) }
+                showLazy(cur, now: now)
+            }
+        } else if play {
+            actions += userPlay(now: now)
+        } else if loadedUID == nil, cur.uid == snapshot.currentUID {
+            track = cur.track
+        }
+        actions += reconcilePreload(now: now)
+        return actions
+    }
+
+    /// The engine's `setIndex` failed: forget the pending follow.
+    public mutating func indexChangeFailed() {
+        pending = nil
+    }
+
+    /// Launch: the saved spot of the restored (paused, not loaded) current item. The first play starts there.
+    /// Ignored when the item changed, something is already loaded, or the spot is near either end.
+    public mutating func restorePosition(_ position: Double, uid: String) {
+        guard loadedUID == nil, snapshot.currentUID == uid, !snapshot.playing, position.isFinite, position >= 1 else { return }
+        let d = snapshot.duration
+        if d > 0, position > d - 5 { return }
+        pendingStart = position
+        realPosition = position
+        snapshot.position = position
+    }
+
+    // MARK: user actions
+
+    public mutating func userPlay(now: Date) -> [PlayerAction] {
+        guard let cur = queue.current else { return [] }
+        failedInARow = 0
+        if cur.uid != loadedUID || snapshot.phase == .failed {
+            var actions = endSession()
+            actions += beginSession(cur.track)
+            actions += beginLoad(cur, autoplay: true, startAt: pendingStart, fade: 0, recovery: 0, now: now)
+            return actions
+        }
+        snapshot.playing = true
+        resetWatch(now)
+        return [.play]
+    }
+
+    public mutating func userPause() -> [PlayerAction] {
+        snapshot.playing = false
+        if snapshot.phase == .playing || snapshot.phase == .stalled { snapshot.phase = .paused }
+        snapshot.buffering = false
+        watchTime = -1
+        return [.pause]
+    }
+
+    public mutating func userToggle(now: Date) -> [PlayerAction] {
+        snapshot.playing ? userPause() : userPlay(now: now)
+    }
+
+    /// The next button (`toastAtEnd`: the in-app button says "End of queue"; remote commands and auto-advance don't).
+    public mutating func userNext(toastAtEnd: Bool = true, now: Date) -> [PlayerAction] {
+        failedInARow = 0
+        return next(auto: !toastAtEnd, toastAtEnd: toastAtEnd, fade: 0, now: now)
+    }
+
+    /// 4 s rule: restart when past 4 s or at the first item, else the previous item.
+    public mutating func userPrevious(now: Date) -> [PlayerAction] {
+        let pos = seekTarget ?? (loadedUID == nil ? snapshot.position : realPosition)
+        if pos > Self.previousRestartAfter || queue.index == 0 || queue.items.count < 2 {
+            return userSeek(to: 0, now: now)
+        }
+        failedInARow = 0
+        let target = queue.index - 1
+        guard queue.items.indices.contains(target) else { return userSeek(to: 0, now: now) }
+        pending = (queue.items[target].uid, true, 0)
+        return [.setIndex(target)]
+    }
+
+    public mutating func userSeek(to seconds: Double, now: Date) -> [PlayerAction] {
+        guard seconds.isFinite, queue.current != nil, !snapshot.isLive else { return [] }
+        let d = snapshot.duration
+        let to = max(0, d > 0 ? min(seconds, d - 0.5) : seconds)
+        quiet(now)
+        snapshot.position = to
+        guard loadedUID != nil else {
+            pendingStart = to
+            return []
+        }
+        seekTarget = to
+        resetWatch(now)
+        return [.seek(to)]
+    }
+
+    /// The source of a song changed (audio source sheet): reload it at the same spot if it's the one playing.
+    public mutating func reloadSource(videoId: String, now: Date) -> [PlayerAction] {
+        var actions: [PlayerAction] = []
+        skipLocal.remove(videoId)
+        if let p = preloaded, queue.items.first(where: { $0.uid == p.uid })?.track.videoId == videoId {
+            preloaded = nil
+            actions.append(.cancelPreload)
+        }
+        guard let cur = queue.current, cur.track.videoId == videoId, loadedUID == cur.uid else { return actions }
+        actions += beginLoad(cur, autoplay: snapshot.playing, startAt: realPosition, fade: 0, recovery: 0, now: now)
+        return actions
+    }
+
+    /// AVAudioSession media services were reset: rebuild and reload at the same position.
+    public mutating func mediaServicesReset(now: Date) -> [PlayerAction] {
+        preloaded = nil
+        guard let cur = queue.current, loadedUID == cur.uid else { return [] }
+        return beginLoad(cur, autoplay: snapshot.playing, startAt: realPosition, fade: 0, recovery: 0, now: now)
+    }
+
+    // MARK: backend events
+
+    public mutating func handle(_ event: BackendEvent, now: Date) -> [PlayerAction] {
+        switch event {
+        case .preloadDownloaded(let uid):
+            if preloaded?.uid == uid { preloadDownloaded = true }
+            return []
+        case .sourceResolved(let g, let source, let kbps, let isLive, let isLocal):
+            guard g == generation else { return [] }
+            snapshot.source = source
+            snapshot.streamKbps = kbps ?? QualityController.typicalKbps(source, budget: budget)
+            snapshot.isLive = isLive
+            sourceIsLocal = isLocal
+            if isLive { snapshot.duration = 0 }
+            return []
+        case .loadFailed(let g, let error):
+            guard g == generation else { return [] }
+            return loadFailed(error, now: now)
+        case .readyToPlay(let g, let duration):
+            guard g == generation else { return [] }
+            if let d = duration, d.isFinite, d > 0, !snapshot.isLive { snapshot.duration = d }
+            audioSince = now
+            if snapshot.phase == .loading {
+                if snapshot.playing {
+                    snapshot.buffering = true
+                } else {
+                    snapshot.phase = .paused
+                    snapshot.buffering = false
+                }
+            }
+            return preloadCheck(now: now)
+        case .playing(let g):
+            guard g == generation else { return [] }
+            snapshot.phase = .playing
+            snapshot.playing = true
+            snapshot.buffering = false
+            if audioSince == nil { audioSince = now }
+            var actions: [PlayerAction] = []
+            if var s = session, let e = s.start(now: now, position: realPosition, duration: snapshot.duration, source: snapshot.source) {
+                session = s
+                actions.append(.report(e))
+            }
+            return actions
+        case .paused(let g):
+            guard g == generation, snapshot.phase != .loading else { return [] }
+            snapshot.playing = false
+            snapshot.buffering = false
+            snapshot.phase = .paused
+            watchTime = -1
+            return []
+        case .waiting(let g):
+            guard g == generation, snapshot.playing else { return [] }
+            snapshot.buffering = true
+            if snapshot.phase == .playing { snapshot.phase = .stalled }
+            return []
+        case .time(let g, let position, let buffered):
+            guard g == generation, position.isFinite else { return [] }
+            return time(position: position, buffered: buffered, now: now)
+        case .seekCompleted(let g, let target):
+            guard g == generation else { return [] }
+            if let t = seekTarget, abs(t - target) < 0.001 {
+                seekTarget = nil
+                realPosition = target
+                snapshot.position = target
+            }
+            return []
+        case .ended(let g, let advancedTo):
+            guard g == generation else { return [] }
+            return ended(advancedTo: advancedTo, now: now)
+        case .failed(let g, let message):
+            guard g == generation else { return [] }
+            Log.info("player: item failed: \(message)")
+            return itemFailed(now: now)
+        }
+    }
+
+    /// Called every ~500 ms with the backend's current time (nil when nothing is loaded): the stall watchdog and
+    /// the next-track warm-up.
+    public mutating func tick(now: Date, position: Double?) -> [PlayerAction] {
+        var actions: [PlayerAction] = []
+        if !warmed, loadedUID != nil, let started = loadStartedAt, now.timeIntervalSince(started) >= Self.warmDelay {
+            warmed = true
+            if let n = nextCandidate(), preloaded?.uid != n.uid { actions.append(.warm(n.track)) }
+        }
+        guard let position, loadedUID != nil, snapshot.playing,
+              snapshot.phase == .playing || snapshot.phase == .stalled || snapshot.phase == .loading
+        else {
+            watchTime = -1
+            return actions
+        }
+        if position != watchTime {
+            if watchTime >= 0, snapshot.phase == .stalled, position > watchTime {
+                snapshot.phase = .playing
+                snapshot.buffering = false
+            }
+            watchTime = position
+            watchSince = now
+            return actions
+        }
+        if now < quietUntil { return actions }
+        let started = position >= 1
+        var since = watchSince
+        if !started {
+            guard let arrived = audioSince else { return actions }
+            since = max(since, arrived)
+        }
+        if now.timeIntervalSince(since) > (started ? Self.stallMidSong : Self.stallAtStart) {
+            watchSince = now
+            snapshot.buffering = true
+            if snapshot.phase == .playing { snapshot.phase = .stalled }
+            actions.append(.stalled(streamKbps: snapshot.streamKbps))
+        }
+        return actions
+    }
+
+    // MARK: internals
+
+    mutating func time(position: Double, buffered: [ClosedRange<Double>], now: Date) -> [PlayerAction] {
+        realPosition = position
+        snapshot.position = seekTarget ?? position
+        snapshot.buffered = buffered
+        if position >= Self.failuresResetAfter { failedInARow = 0 }
+        var actions: [PlayerAction] = []
+        if snapshot.phase == .playing, var s = session,
+           let e = s.progress(now: now, position: position, duration: snapshot.duration, source: snapshot.source) {
+            session = s
+            actions.append(.report(e))
+        }
+        actions += preloadCheck(now: now)
+        actions += crossfadeCheck(now: now)
+        return actions
+    }
+
+    mutating func ended(advancedTo: String?, now: Date) -> [PlayerAction] {
+        failedInARow = 0
+        var actions = endSession(position: snapshot.duration > 0 ? snapshot.duration : realPosition)
+        guard let cur = queue.current, cur.uid == loadedUID else { return actions }
+        if queue.repeatMode == .one {
+            actions += beginSession(cur.track)
+            seekTarget = nil
+            realPosition = 0
+            snapshot.position = 0
+            quiet(now)
+            resetWatch(now)
+            actions.append(.restartCurrent)
+            return actions
+        }
+        guard let target = nextIndex() else {
+            // End of queue: stop at the end; the next play starts the song again.
+            snapshot.playing = false
+            snapshot.buffering = false
+            snapshot.phase = .paused
+            snapshot.position = snapshot.duration
+            loadedUID = nil
+            pendingStart = 0
+            actions.append(.pause)
+            return actions
+        }
+        let item = queue.items[target]
+        if item.uid == cur.uid {
+            actions += beginSession(cur.track)
+            seekTarget = nil
+            realPosition = 0
+            snapshot.position = 0
+            actions.append(.restartCurrent)
+            return actions
+        }
+        if let adv = advancedTo, adv == item.uid {
+            // Gapless: the backend already plays the pre-inserted item.
+            generation += 1
+            resetForNewItem(item, now: now)
+            snapshot.phase = .playing
+            snapshot.playing = true
+            snapshot.buffering = false
+            preloaded = nil
+            preloadDownloaded = false
+            pending = (item.uid, true, 0)
+            actions += beginSession(item.track)
+            actions.append(.adoptPreloaded(uid: item.uid, generation: generation))
+            actions.append(.setIndex(target))
+            return actions
+        }
+        pending = (item.uid, true, 0)
+        actions.append(.setIndex(target))
+        return actions
+    }
+
+    mutating func next(auto: Bool, toastAtEnd: Bool, fade: Double, now: Date) -> [PlayerAction] {
+        guard let target = nextIndex() else {
+            var actions: [PlayerAction] = []
+            if toastAtEnd { actions.append(.toast(Self.endOfQueueToast)) }
+            snapshot.playing = false
+            snapshot.buffering = false
+            if snapshot.phase != .idle && snapshot.phase != .failed { snapshot.phase = .paused }
+            actions.append(.pause)
+            return actions
+        }
+        let item = queue.items[target]
+        if item.uid == queue.current?.uid {
+            var actions = endSession()
+            actions += beginSession(item.track)
+            if loadedUID == item.uid {
+                seekTarget = nil
+                realPosition = 0
+                snapshot.position = 0
+                snapshot.playing = true
+                actions.append(.restartCurrent)
+            } else {
+                actions += beginLoad(item, autoplay: true, startAt: 0, fade: 0, recovery: 0, now: now)
+            }
+            return actions
+        }
+        pending = (item.uid, true, fade)
+        return [.setIndex(target)]
+    }
+
+    /// Index of the item after the current one (repeat all wraps), nil at the end.
+    func nextIndex() -> Int? {
+        guard !queue.items.isEmpty else { return nil }
+        if queue.items.indices.contains(queue.index + 1) { return queue.index + 1 }
+        if queue.repeatMode == .all { return 0 }
+        return nil
+    }
+
+    /// What to prepare next: never with repeat one, never the current item itself.
+    func nextCandidate() -> QueueItem? {
+        guard queue.repeatMode != .one, let i = nextIndex(), let cur = queue.current else { return nil }
+        let item = queue.items[i]
+        return item.uid == cur.uid ? nil : item
+    }
+
+    mutating func itemFailed(now: Date) -> [PlayerAction] {
+        guard let cur = queue.current, cur.uid == loadedUID else { return [] }
+        guard snapshot.playing else {
+            // A paused player whose copy failed stays quiet (and never skips); the next play reloads.
+            loadedUID = nil
+            pendingStart = realPosition
+            snapshot.phase = .paused
+            snapshot.buffering = false
+            return []
+        }
+        if snapshot.source == .local {
+            skipLocal.insert(cur.track.videoId)
+            return beginLoad(cur, autoplay: true, startAt: 0, fade: 0, recovery: recoveries, now: now, keepRecoveries: true)
+        }
+        if snapshot.source == .cache, skipCacheFor != cur.track.videoId {
+            skipCacheFor = cur.track.videoId
+            return beginLoad(cur, autoplay: true, startAt: realPosition, fade: 0, recovery: recoveries, now: now, keepRecoveries: true)
+        }
+        if recoveries < Self.maxRecoveries {
+            recoveries += 1
+            return beginLoad(cur, autoplay: true, startAt: realPosition, fade: 0, recovery: recoveries, now: now, keepRecoveries: true)
+        }
+        return giveUp(cur, now: now)
+    }
+
+    mutating func loadFailed(_ error: YTPError, now: Date) -> [PlayerAction] {
+        guard error != .cancelled, let cur = queue.current, cur.uid == loadedUID else { return [] }
+        if case .notConfigured(let m) = error, m.hasPrefix("No audio source is on") {
+            stopAfterFailure()
+            return [.pause, .toast(m)]
+        }
+        guard snapshot.playing else {
+            loadedUID = nil
+            snapshot.phase = .paused
+            snapshot.buffering = false
+            return []
+        }
+        switch error {
+        case .network, .http, .urlRejected, .unavailable, .decoding:
+            if recoveries < Self.maxRecoveries {
+                recoveries += 1
+                return beginLoad(cur, autoplay: true, startAt: realPosition, fade: 0, recovery: recoveries, now: now, keepRecoveries: true)
+            }
+        default:
+            break
+        }
+        return giveUp(cur, now: now)
+    }
+
+    mutating func giveUp(_ cur: QueueItem, now: Date) -> [PlayerAction] {
+        failedInARow += 1
+        if failedInARow >= Self.maxFailedInARow {
+            failedInARow = 0
+            stopAfterFailure()
+            return [.pause, .toast(Self.stoppedToast)]
+        }
+        var actions: [PlayerAction] = [.toast(Self.skippingToast(cur.track.title))]
+        actions += endSession()
+        let n = next(auto: true, toastAtEnd: false, fade: 0, now: now)
+        if nextIndex() == nil { stopAfterFailure() }
+        actions += n
+        return actions
+    }
+
+    mutating func stopAfterFailure() {
+        snapshot.playing = false
+        snapshot.buffering = false
+        snapshot.phase = .failed
+        loadedUID = nil
+        pendingStart = realPosition
+    }
+
+    mutating func preloadCheck(now: Date) -> [PlayerAction] {
+        guard let cur = queue.current, cur.uid == loadedUID, let n = nextCandidate() else { return [] }
+        let d = snapshot.duration
+        guard d > 0, !snapshot.isLive else { return [] }
+        let fullyLoaded = sourceIsLocal || (snapshot.buffered.last.map { $0.upperBound >= d - 1 } ?? false)
+        let nearEnd = d - realPosition < Self.preloadWindow + crossfadeSeconds
+        guard fullyLoaded || nearEnd else { return [] }
+        let key = "\(n.uid)|\(budget.map(String.init) ?? "-")"
+        if let p = preloaded, p.uid == n.uid {
+            if p.key == key || preloadDownloaded { return [] }
+        }
+        preloaded = (n.uid, key)
+        preloadDownloaded = false
+        return [.preload(n.track, uid: n.uid, key: key)]
+    }
+
+    /// The next item changed (queue edit): drop a stale preload, maybe prepare the new one.
+    mutating func reconcilePreload(now: Date) -> [PlayerAction] {
+        var actions: [PlayerAction] = []
+        if let p = preloaded, p.uid != nextCandidate()?.uid {
+            preloaded = nil
+            preloadDownloaded = false
+            actions.append(.cancelPreload)
+        }
+        actions += preloadCheck(now: now)
+        return actions
+    }
+
+    mutating func crossfadeCheck(now: Date) -> [PlayerAction] {
+        guard crossfadeSeconds > 0, snapshot.phase == .playing, crossfadeStartedFor != generation, pending == nil,
+              queue.repeatMode != .one, queue.items.indices.contains(queue.index + 1), seekTarget == nil
+        else { return [] }
+        let d = snapshot.duration
+        guard d >= crossfadeSeconds * 2 + 5 else { return [] }
+        let remaining = d - realPosition
+        guard remaining <= crossfadeSeconds, remaining > 0.2 else { return [] }
+        crossfadeStartedFor = generation
+        return next(auto: true, toastAtEnd: false, fade: remaining, now: now)
+    }
+
+    mutating func beginLoad(_ item: QueueItem, autoplay: Bool, startAt: Double, fade: Double, recovery: Int, now: Date,
+                            keepRecoveries: Bool = false) -> [PlayerAction] {
+        generation += 1
+        let sameItem = loadedUID == item.uid
+        resetForNewItem(item, now: now, keepRecoveries: keepRecoveries)
+        if !sameItem { skipCacheFor = nil }
+        snapshot.phase = .loading
+        snapshot.playing = autoplay
+        snapshot.buffering = true
+        snapshot.position = startAt
+        realPosition = startAt
+        snapshot.source = nil
+        snapshot.streamKbps = nil
+        snapshot.isLive = false
+        snapshot.buffered = []
+        pendingStart = 0
+        if preloaded?.uid == item.uid { preloaded = nil; preloadDownloaded = false }
+        let req = LoadRequest(track: item.track, uid: item.uid, generation: generation, autoplay: autoplay, startAt: startAt,
+                              fadeSeconds: fade, recovery: recovery, skipLocal: skipLocal.contains(item.track.videoId),
+                              skipCache: skipCacheFor == item.track.videoId)
+        return [.load(req)]
+    }
+
+    mutating func resetForNewItem(_ item: QueueItem, now: Date, keepRecoveries: Bool = false) {
+        if !keepRecoveries { recoveries = 0 }
+        loadedUID = item.uid
+        track = item.track
+        seekTarget = nil
+        crossfadeStartedFor = nil
+        sourceIsLocal = false
+        audioSince = nil
+        loadStartedAt = now
+        warmed = false
+        watchTime = -1
+        quiet(now)
+        snapshot.currentUID = item.uid
+        snapshot.duration = item.track.duration.map(Double.init) ?? 0
+        snapshot.position = 0
+        realPosition = 0
+    }
+
+    /// The current item is shown paused without loading anything (launch, queue edits while paused).
+    mutating func showLazy(_ item: QueueItem, now: Date) {
+        loadedUID = nil
+        track = item.track
+        seekTarget = nil
+        pendingStart = 0
+        realPosition = 0
+        snapshot.phase = .paused
+        snapshot.playing = false
+        snapshot.buffering = false
+        snapshot.position = 0
+        snapshot.duration = item.track.duration.map(Double.init) ?? 0
+        snapshot.source = nil
+        snapshot.streamKbps = nil
+        snapshot.buffered = []
+        snapshot.isLive = false
+        snapshot.currentUID = item.uid
+    }
+
+    mutating func goIdle() {
+        generation += 1
+        loadedUID = nil
+        track = nil
+        preloaded = nil
+        preloadDownloaded = false
+        seekTarget = nil
+        pending = nil
+        realPosition = 0
+        pendingStart = 0
+        snapshot = PlayerSnapshot(qualityBudget: snapshot.qualityBudget, netKbps: snapshot.netKbps)
+    }
+
+    mutating func beginSession(_ track: Track) -> [PlayerAction] {
+        let actions = endSession()
+        session = ListeningSession(id: random.sessionID(), track: track)
+        return actions
+    }
+
+    mutating func endSession(position: Double? = nil) -> [PlayerAction] {
+        guard let s = session else { return [] }
+        session = nil
+        return [.report(s.end(position: position ?? realPosition, duration: snapshot.duration, source: snapshot.source))]
+    }
+
+    mutating func quiet(_ now: Date) { quietUntil = now.addingTimeInterval(Self.quietWindow) }
+
+    mutating func resetWatch(_ now: Date) {
+        watchTime = -1
+        watchSince = now
+    }
+}
