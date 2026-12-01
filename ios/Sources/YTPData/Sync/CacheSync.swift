@@ -30,6 +30,19 @@ public enum CachePlanner {
         return nil
     }
 
+    /// "Downloaded N of M songs": the songs this phone aims to hold (newest first, the greedy prefix within the cap; every
+    /// listed song with No limit) and how many of those are already on the phone (pinned or a play copy).
+    public static func progress(listing: [CacheListing.File], local: [LocalCacheFile], capBytes: Int64?) -> CacheDownloadProgress {
+        let have = Set(local.map(\.videoId))
+        var p = CacheDownloadProgress(serverFiles: listing.count)
+        for f in listing.sorted(by: { $0.mtime > $1.mtime }) {
+            if let cap = capBytes, p.targetBytes + f.bytes > cap { break }
+            p.targetFiles += 1; p.targetBytes += f.bytes
+            if have.contains(f.videoId) { p.haveFiles += 1; p.haveBytes += f.bytes }
+        }
+        return p
+    }
+
     public struct UploadRecord: Sendable { public var status: String; public var attempts: Int }
 
     /// Root `.m4a` play copies the server lacks, newest first. Pinned (server-originated) files are never candidates.
@@ -87,6 +100,43 @@ public enum CachePlanner {
     }
 }
 
+/// Download progress of the server's cached songs, for Settings → Server & sync → Offline songs.
+public struct CacheDownloadProgress: Sendable, Equatable {
+    public var serverFiles = 0
+    public var targetFiles = 0
+    public var targetBytes: Int64 = 0
+    public var haveFiles = 0
+    public var haveBytes: Int64 = 0
+    /// Downloads are paused because the phone is below `ServerSettings.freeSpaceFloorBytes`.
+    public var pausedForSpace = false
+    public var downloading = false
+    public init(serverFiles: Int = 0, targetFiles: Int = 0, targetBytes: Int64 = 0, haveFiles: Int = 0, haveBytes: Int64 = 0,
+                pausedForSpace: Bool = false, downloading: Bool = false) {
+        self.serverFiles = serverFiles; self.targetFiles = targetFiles; self.targetBytes = targetBytes
+        self.haveFiles = haveFiles; self.haveBytes = haveBytes; self.pausedForSpace = pausedForSpace; self.downloading = downloading
+    }
+}
+
+/// Free space on the volume that holds the audio cache (nil = unknown, never blocks).
+public protocol FreeSpaceProviding: Sendable {
+    func availableBytes() -> Int64?
+}
+
+/// `volumeAvailableCapacityForImportantUsage` on Apple platforms (what iOS would free up for a user-requested
+/// download), the plain available capacity elsewhere.
+public struct SystemFreeSpace: FreeSpaceProviding {
+    public let directory: URL
+    public init(directory: URL = URL(fileURLWithPath: NSHomeDirectory())) { self.directory = directory }
+    public func availableBytes() -> Int64? {
+        #if canImport(Darwin)
+        if let v = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage {
+            return v
+        }
+        #endif
+        return (try? directory.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity).flatMap { $0 }.map(Int64.init)
+    }
+}
+
 /// Executes cache sync after a data sync run.
 struct CacheSync: Sendable {
     let db: SQLiteDatabase
@@ -99,12 +149,19 @@ struct CacheSync: Sendable {
     let clock: any Clock
     let changes: ChangeBroadcaster
     let tracks: any TrackStore
+    var freeSpace: any FreeSpaceProviding = SystemFreeSpace()
+    /// Called as soon as the listing is in, so Settings can show "N of M" while downloads run.
+    var onListing: @Sendable (CacheListing) async -> Void = { _ in }
 
     static let maxDownloadsPerRun = 50
 
     struct Outcome: Sendable {
         var listing: CacheListing?
         var uploadsBlocked: String?
+        /// The per-run download limit was hit with more to fetch: the service runs again right away.
+        var moreToDownload = false
+        /// Stopped at the free-space floor; nil = downloads didn't run this time.
+        var lowSpace: Bool?
     }
 
     /// `allowStart`: false in background refreshes (no new transfers).
@@ -114,10 +171,15 @@ struct CacheSync: Sendable {
         guard info.cache?.available ?? true else { outcome.uploadsBlocked = "ffmpeg isn't available on the server"; return outcome }
         guard let listing = try? await client.cacheListing(base: base) else { return outcome }
         outcome.listing = listing
+        await onListing(listing)
         if !listing.uploads { outcome.uploadsBlocked = Self.uploadReason(listing, info) }
         guard allowStart, wantDown || wantUp else { return outcome }
         guard await network.isUnmetered else { return outcome }
-        if wantDown { await download(base: base, listing: listing) }
+        if wantDown {
+            let r = await download(base: base, listing: listing)
+            outcome.moreToDownload = r.more
+            outcome.lowSpace = r.lowSpace
+        }
         if wantUp, listing.uploads { outcome.uploadsBlocked = await upload(base: base, listing: listing) }
         return outcome
     }
@@ -130,16 +192,23 @@ struct CacheSync: Sendable {
 
     // MARK: Download
 
-    func download(base: String, listing: CacheListing) async {
+    /// Newest first within the cap (all of them with No limit), at most `maxDownloadsPerRun`, Wi-Fi only, and never
+    /// below the free-space floor.
+    func download(base: String, listing: CacheListing) async -> (more: Bool, lowSpace: Bool) {
         let local = await cache.syncInventory()
-        let cap = settings.cacheCapBytes
+        let cap = settings.cacheCapBytes ?? Int64.max
         let desired = CachePlanner.desiredDownloads(listing: listing.files, local: local, capBytes: cap)
         let desiredIds = Set(desired.map(\.videoId))
         var pinned = local.filter(\.pinned)
         var done = 0
         for file in desired {
-            if done >= Self.maxDownloadsPerRun || Task.isCancelled { break }
+            if done >= Self.maxDownloadsPerRun { return (true, false) }
+            if Task.isCancelled { break }
             guard await network.isUnmetered else { break }
+            if let free = freeSpace.availableBytes(), free - file.bytes < ServerSettings.freeSpaceFloorBytes {
+                Log.info("cache download paused: \(free) bytes free")
+                return (false, true)
+            }
             guard let evict = CachePlanner.evictions(pinned: pinned, desired: desiredIds, incoming: file.bytes, capBytes: cap) else { break }
             if !evict.isEmpty {
                 await cache.removePinned(Set(evict.map(\.videoId)))
@@ -159,6 +228,7 @@ struct CacheSync: Sendable {
                 Log.warn("cache download of \(file.videoId) failed: \(YTPError.wrap(error).message)")
             }
         }
+        return (false, false)
     }
 
     /// Size and magic bytes must match before a file is adopted (also used for background-session inbox files).

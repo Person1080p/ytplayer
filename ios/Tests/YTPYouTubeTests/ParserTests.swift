@@ -203,6 +203,14 @@ private func row(_ title: String, _ sub: String, _ nav: JSONValue, _ vid: String
         #expect(!more.isEmpty)
     }
 
+    @Test func homeSongMixesIsAListShelf() throws {
+        let shelves = InnerTubeParsers.parseShelves(try fixture("home.json"))
+        let mixes = try #require(shelves.first { $0.title == "Song mixes" })
+        #expect(mixes.items.count == 20 && mixes.rows == 4)
+        #expect(mixes.items.allSatisfy { $0.kind == .song && !$0.title.isEmpty && $0.track?.videoId.count == 11 && $0.videoId == $0.track?.videoId })
+        #expect(shelves.first { $0.title == "This year in music" }?.rows == nil)
+    }
+
     /// Real anonymous page-3 continuation (browse with `continuation`, `continuationContents.sectionListContinuation`), captured live.
     @Test func fixtureHomeContinuationLive() throws {
         let v = try fixture("home_continuation_live.json")

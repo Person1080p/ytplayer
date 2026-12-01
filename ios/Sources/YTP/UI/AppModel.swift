@@ -38,6 +38,8 @@ final class AppModel {
     var paths: [Tab: [Route]] = [:]
     var toast: String?
     var nowPlayingOpen = false
+    /// Live open fraction (0...1) while a finger is dragging Now Playing; nil when not dragging.
+    var nowPlayingDrag: Double?
     var sheet: AppSheet?
     var likedIDs: Set<String> = []
     var missing: Set<String> = []

@@ -14,7 +14,9 @@ public enum PageParsers {
                 if let r = c["musicResponsiveListItemRenderer"], let t = RowParsers.parseResponsive(r) { return RowParsers.homeItem(song: t) }
                 return nil
             }
-            return items.isEmpty ? nil : Shelf(title: title.isEmpty ? "For you" : title, items: items)
+            let rows = s["numItemsPerColumn"]?.stringValue.flatMap { Int($0) } ?? s["numItemsPerColumn"]?.intValue
+            let listStyle = !items.isEmpty && items.allSatisfy { $0.track != nil } && contents.contains { $0["musicResponsiveListItemRenderer"] != nil }
+            return items.isEmpty ? nil : Shelf(title: title.isEmpty ? "For you" : title, items: items, rows: listStyle ? max(rows ?? 4, 1) : nil)
         }
     }
 

@@ -6,6 +6,9 @@ import YTPCore
 struct MiniPlayerBar: View {
     @Environment(PlayerEngine.self) private var player
     @Environment(AppModel.self) private var model
+    private enum DragMode { case undecided, vertical, horizontal }
+    @State private var dragMode = DragMode.undecided
+    private var screenHeight: Double { Double(UIScreen.main.bounds.height) }
 
     var body: some View {
         if let item = player.queue.current {
@@ -34,17 +37,37 @@ struct MiniPlayerBar: View {
             .clipShape(RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.line, lineWidth: 1))
             .contentShape(Rectangle())
-            .onTapGesture { model.nowPlayingOpen = true }
+            .onTapGesture { withAnimation(.spring(response: 0.38, dampingFraction: 0.88)) { model.nowPlayingOpen = true } }
             .simultaneousGesture(
-                DragGesture(minimumDistance: 24).onEnded { v in
-                    let dx = v.translation.width, dy = v.translation.height
-                    if abs(dy) > abs(dx) { if dy < -30 { model.nowPlayingOpen = true } }
-                    else if dx < -50 { player.next() } else if dx > 50 { player.previous() }
-                }
+                DragGesture(minimumDistance: 8)
+                    .onChanged { v in
+                        if dragMode == .undecided {
+                            dragMode = NowPlayingDrag.isVertical(dx: v.translation.width, dy: v.translation.height) ? .vertical : .horizontal
+                        }
+                        if dragMode == .vertical {
+                            model.nowPlayingDrag = NowPlayingDrag.progress(startOpen: false, translationY: v.translation.height, height: screenHeight)
+                        }
+                    }
+                    .onEnded { v in
+                        let mode = dragMode
+                        dragMode = .undecided
+                        if mode == .vertical {
+                            let p = NowPlayingDrag.progress(startOpen: false, translationY: v.translation.height, height: screenHeight)
+                            let open = NowPlayingDrag.shouldOpen(progress: p, startOpen: false, velocityY: v.velocity.height)
+                            withAnimation(.interpolatingSpring(stiffness: 220, damping: 28)) {
+                                model.nowPlayingOpen = open
+                                model.nowPlayingDrag = nil
+                            }
+                        } else if mode == .horizontal {
+                            let dx = v.translation.width
+                            if dx < -50 { player.next() } else if dx > 50 { player.previous() }
+                        }
+                    }
             )
             .padding(.horizontal, 6).padding(.bottom, 4)
             .accessibilityElement(children: .contain)
             .accessibilityHint("Opens Now Playing")
+            .accessibilityAction(named: "Open Now Playing") { model.nowPlayingOpen = true }
         }
     }
 

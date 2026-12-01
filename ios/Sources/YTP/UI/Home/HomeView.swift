@@ -31,14 +31,14 @@ final class HomeModel {
             let feed = try await music.home(refresh: refresh)
             let mixes = await personal
             guard gen == generation else { return }
-            shelves = feed.shelves
+            shelves = feed.shelves.renderable
             continuation = feed.continuation
-            discover = mixes
+            discover = mixes.renderable
         } catch {
             let mixes = await personal
             guard gen == generation else { return }
             if let f = LoadFailure.from(error) { failure = f }
-            discover = mixes
+            discover = mixes.renderable
             if refresh == false { shelves = [] }
         }
         if gen == generation {
@@ -56,8 +56,10 @@ final class HomeModel {
             let feed = try await AppEnvironment.shared.data.music.homeMore(token: token)
             guard gen == generation else { return }
             // An empty page ends the feed.
-            if feed.shelves.isEmpty { continuation = nil } else {
-                shelves += feed.shelves
+            let page = feed.shelves.renderable
+            if page.isEmpty && feed.shelves.isEmpty { continuation = nil } else {
+                shelves += page
+                // A page whose shelves were all unrenderable still moves on to the next token (never loops: the token changes).
                 continuation = feed.continuation
             }
         } catch {
@@ -70,6 +72,9 @@ final class HomeModel {
     /// `loadingMore` must NOT be part of it: `.task(id:)` cancels its task when the id changes, so flipping it at the
     /// start of `loadMore` cancelled the very request that had just started, and the next page never arrived.
     var pagingKey: String { "\(shelves.count)-\(continuation ?? "end")-\(loading)-\(moreFailed)" }
+
+    /// Index of the shelf that, once on screen, asks for the next page: about 3 shelves before the end.
+    var prefetchIndex: Int { max(0, shelves.count - 3) }
 
     func loadMoreIfNeeded() async {
         guard !moreFailed else { return } // a failure waits for the retry row, never loops
@@ -90,6 +95,16 @@ final class HomeModel {
     }
 }
 
+extension Array where Element == Shelf {
+    /// Shelves worth drawing: items without a title are dropped, and a shelf left with no items disappears entirely.
+    var renderable: [Shelf] {
+        compactMap { shelf in
+            let items = shelf.items.filter { !$0.title.trimmingCharacters(in: .whitespaces).isEmpty }
+            return items.isEmpty ? nil : Shelf(title: shelf.title, items: items, rows: shelf.rows)
+        }
+    }
+}
+
 /// Home, "Listen now" (spec-ui 4.1).
 struct HomeView: View {
     @Environment(AppModel.self) private var model
@@ -105,17 +120,18 @@ struct HomeView: View {
                 }
                 if tokenProblem { tokenNote.padding(.bottom, 12) }
                 ForEach(Array(home.discover.enumerated()), id: \.offset) { _, shelf in
-                    ShelfView(title: shelf.title, items: shelf.items)
+                    ShelfView(title: shelf.title, items: shelf.items, rows: shelf.rows)
                 }
                 if !home.folderTracks.isEmpty {
                     ShelfView(title: "From your music folder", items: home.folderTracks.map { HomeItem.song($0) })
                 }
                 states
                 ForEach(Array(home.shelves.enumerated()), id: \.offset) { i, shelf in
-                    ShelfView(title: shelf.title, items: shelf.items)
-                        .task(id: i >= home.shelves.count - 1 ? home.pagingKey : "") {
-                            // Last shelf is on screen (lazy stack): the user is near the bottom. Re-runs when loading settles.
-                            if i >= home.shelves.count - 1 { await home.loadMoreIfNeeded() }
+                    ShelfView(title: shelf.title, items: shelf.items, rows: shelf.rows)
+                        .task(id: i == home.prefetchIndex ? home.pagingKey : "") {
+                            // About 3 shelves from the end is on screen (lazy stack): prefetch the next page.
+                            // Re-runs when a page lands (the key changes), never when loadingMore flips.
+                            if i == home.prefetchIndex { await home.loadMoreIfNeeded() }
                         }
                 }
                 footer
@@ -179,7 +195,7 @@ struct HomeView: View {
     }
 
     @ViewBuilder private var footer: some View {
-        if home.loadingMore { Spinner() }
+        if home.loadingMore { Spinner().frame(maxWidth: .infinity, minHeight: 44) }
         if home.moreFailed {
             HStack(spacing: 4) {
                 Text("Couldn't load more.").foregroundStyle(Theme.muted)

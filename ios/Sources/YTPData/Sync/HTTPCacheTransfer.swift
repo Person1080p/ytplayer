@@ -10,10 +10,29 @@ public protocol CacheTransferring: Sendable {
     func upload(_ request: HTTPRequest, file: URL) async throws -> HTTPResponse
 }
 
-/// Wi-Fi / Low Data Mode gate for cache transfers.
+/// What iOS says about the app's Local Network permission for one host (TN3179). There's no API to read it; the app
+/// learns it by opening a short TCP connection (`NWConnection`), which also brings up the permission prompt.
+public enum LocalNetworkAccess: Sendable, Equatable {
+    /// The connection got through (or was refused by the host, which also means packets left the phone).
+    case granted
+    /// The connection is waiting with the path's unsatisfied reason `localNetworkDenied` (or the Bonjour PolicyDenied
+    /// error): the user said no, or the prompt is still on screen.
+    case denied
+    /// No answer in time, or not applicable (not a local address, Linux, tests).
+    case unknown
+}
+
+/// Wi-Fi / Low Data Mode gate for cache transfers, and the Local Network permission check for the server probe.
 public protocol NetworkConditions: Sendable {
     /// Wi-Fi or wired, and not constrained (Low Data Mode).
     var isUnmetered: Bool { get async }
+    /// Opens a short TCP connection to `host:port` (a local network address) so iOS shows its Local Network prompt,
+    /// and reports what it saw within a few seconds.
+    func checkLocalNetwork(host: String, port: Int) async -> LocalNetworkAccess
+}
+
+extension NetworkConditions {
+    public func checkLocalNetwork(host: String, port: Int) async -> LocalNetworkAccess { .unknown }
 }
 
 public struct AlwaysUnmetered: NetworkConditions {

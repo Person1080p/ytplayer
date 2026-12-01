@@ -30,7 +30,7 @@ final class AppEnvironment {
     private var started = false
 
     private init() {
-        let paths = AppPaths(base: AppPaths.defaultBase())
+        let paths = AppPaths.standard()
         self.paths = paths
         let secrets = KeychainSecretStore()
         self.secrets = secrets
@@ -53,10 +53,11 @@ final class AppEnvironment {
 
         youtube = YouTubeStack(http: http, settings: store.settings, secrets: secrets, cache: store.responseCache,
                                clock: clock, random: random, changes: changes, notifier: notifier)
-        audioCache = AudioCacheStore(directory: paths.audioCache, settings: store.settings, clock: clock)
+        audioCache = AudioCacheStore(directory: paths.audioCache, legacyDirectory: paths.legacyAudioCache, settings: store.settings, clock: clock)
         data = DataServices(store: store, youtube: youtube.api, youtubeAuth: youtube.auth, audioCache: audioCache,
                             http: http, secrets: secrets, clock: clock, random: random, changes: changes, notifier: notifier)
-        folder = FolderAccessManager(index: data.folder, settings: store.settings, artDirectory: paths.folderArt, changes: changes)
+        folder = FolderAccessManager(index: data.folder, settings: store.settings, artDirectory: paths.folderArt, changes: changes,
+                                   documents: paths.documents)
         let resolver = PlaybackSourceResolver(planner: data.planner, libraries: data.librarySources, folder: folder,
                                               cache: audioCache,
                                               // Every stream resolve, whichever resolver answers it, goes through the
@@ -66,7 +67,7 @@ final class AppEnvironment {
                                               missing: data.missing)
         player = PlayerEngine(queue: data.queue, resolver: resolver, reporter: data.reporter, settings: data.settings,
                               library: data.library, cache: audioCache, notifier: notifier, changes: changes)
-        let inbox = paths.audioCache.appendingPathComponent(".sync-inbox", isDirectory: true)
+        let inbox = paths.syncInbox
         BackgroundCacheTransfer.shared.configure(inbox: inbox)
         sync = SyncService(store: store, settings: store.settings, secrets: secrets, http: http, clock: clock, random: random,
                            changes: changes, cache: audioCache, transfer: BackgroundCacheTransfer.shared, network: syncNetwork,

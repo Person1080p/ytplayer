@@ -29,7 +29,7 @@ struct PinnedCacheTests {
         let dir = tempDir()
         let store = AudioCacheStore(directory: dir, settings: MemoryKV([SettingsKey.audioCacheHours: "0"]), clock: clock)
         let url = try await store.adoptPinned(videoId: "dQw4w9WgXcQ", from: download(dir), fileName: "A - T [dQw4w9WgXcQ].mp3")
-        #expect(url.deletingLastPathComponent().lastPathComponent == "pinned")
+        #expect(url.deletingLastPathComponent().lastPathComponent == "Synced")
         #expect(await store.freshFile(for: "dQw4w9WgXcQ", budgetKbps: nil) == url)
         let isFresh = await store.isFresh("dQw4w9WgXcQ")
         let ids = await store.freshVideoIDs()

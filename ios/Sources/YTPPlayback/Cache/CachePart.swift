@@ -96,7 +96,12 @@ public enum CacheNaming {
     }
 
     /// Folder (inside the cache directory) of songs downloaded from the server (server cache sync, docs/SYNC.md 7).
-    public static let pinnedDirectoryName = "pinned"
+    public static let pinnedDirectoryName = "Synced"
+    /// The same folder before the cache moved to Documents; migrated on first launch.
+    public static let legacyPinnedDirectoryName = "pinned"
+    /// Hidden folders inside the cache (dot names do not show in Files).
+    public static let partsDirectoryName = ".parts"
+    public static let tempDirectoryName = ".tmp"
     /// Extension of server-style copies (`Artist - Title [videoId].mp3`).
     public static let serverExtension = "mp3"
 

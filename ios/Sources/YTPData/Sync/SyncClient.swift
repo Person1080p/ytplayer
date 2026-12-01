@@ -73,12 +73,13 @@ public struct SyncClient: Sendable {
     // E0
     public func authCheck(base: String, timeout: TimeInterval = 4) async throws -> AuthCheck {
         let r = try await send(HTTPRequest(url: try url(base, "/auth/check"), headers: headers(), timeout: timeout))
+        if r.status == 401 { throw SyncClientError.unauthorized }
         guard r.status == 200, (r.header("content-type") ?? "").lowercased().contains("json"),
               let v = try? JSONValue.parse(r.body), let req = v["required"]?.boolValue else { throw SyncClientError.notYTP }
         return AuthCheck(required: req, authenticated: v["authenticated"]?.boolValue ?? !req)
     }
 
-    // E1
+    // E1. A 404 means a server from before sync (its `/api` fallback answers 404 without checking the token).
     public func info(base: String) async throws -> SyncInfo {
         let r = try await send(HTTPRequest(url: try url(base, "/sync/info"), headers: headers(), timeout: 10))
         if r.status == 404 { throw SyncClientError.outdated }

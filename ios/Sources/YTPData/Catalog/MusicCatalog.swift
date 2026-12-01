@@ -47,7 +47,8 @@ public final class MusicCatalog: MusicService, Sendable {
 
     public func home(refresh: Bool) async throws -> HomeFeed {
         guard youtubeEnabled else { return HomeFeed(shelves: try await libraryHome(), continuation: nil) }
-        let feed = try await youtube.home(refresh: refresh)
+        var feed = try await youtube.home(refresh: refresh)
+        feed.shelves = feed.shelves.nonEmptyShelves
         upsertShelfTracks(feed)
         return feed
     }
@@ -55,7 +56,8 @@ public final class MusicCatalog: MusicService, Sendable {
     public func homeMore(token: String) async throws -> HomeFeed {
         guard token.contains("|"), token.utf8.count <= 8192 else { throw YTPError.badRequest("invalid token") }
         guard youtubeEnabled else { return HomeFeed() }
-        let feed = try await youtube.homeMore(token: token)
+        var feed = try await youtube.homeMore(token: token)
+        feed.shelves = feed.shelves.nonEmptyShelves
         upsertShelfTracks(feed)
         return feed
     }

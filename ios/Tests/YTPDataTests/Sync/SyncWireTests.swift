@@ -50,12 +50,54 @@ struct SyncWireTests {
         #expect(ServerAddress.normalize("") == nil)
     }
 
-    @Test func atsPolicy() {
-        for h in ["192.168.1.2", "nas.local", "nas", "[fd00::1]", "fd00::1"] { #expect(ATSPolicy.allowsPlainHTTP(host: h), "\(h)") }
-        #expect(!ATSPolicy.allowsPlainHTTP(host: "nas.home.arpa"))
-        #expect(ATSPolicy.blocks("http://nas.home.arpa:8080"))
-        #expect(!ATSPolicy.blocks("https://nas.home.arpa"))
-        #expect(!ATSPolicy.blocks("http://192.168.1.2:8080"))
+    @Test func normalizesTypedAddresses() {
+        // The user's NAS, as typed on the phone: scheme optional, whitespace and trailing slashes trimmed, port kept.
+        for typed in ["192.168.0.243:8090", " http://192.168.0.243:8090/ ", "HTTP://192.168.0.243:8090//", "192.168.0.243 :8090",
+                      "http://192.168.0.243:8090/api", "http://192.168.0.243:8090/?token=x#frag"] {
+            #expect(ServerAddress.normalize(typed) == "http://192.168.0.243:8090", "\(typed)")
+        }
+        #expect(ServerAddress.normalize("ytplay.local:8090") == "http://ytplay.local:8090")
+        #expect(ServerAddress.normalize("http://YTPlay.Local.:8090/") == "http://ytplay.local:8090")
+        #expect(ServerAddress.normalize("ytplay.local") == "http://ytplay.local")
+        #expect(ServerAddress.normalize("nas") == "http://nas")
+        #expect(ServerAddress.normalize("100.101.102.103:8080") == "http://100.101.102.103:8080")
+        #expect(ServerAddress.normalize("nas.tail1234.ts.net") == "https://nas.tail1234.ts.net")
+        #expect(ServerAddress.normalize("nas.tail1234.ts.net:8080") == "http://nas.tail1234.ts.net:8080")
+        #expect(ServerAddress.normalize("http://[fd00::1]:8080/") == "http://[fd00::1]:8080")
+        #expect(ServerAddress.normalize("http://nas:99999") == nil)
+        #expect(ServerAddress.normalize("http://na s,local") == nil)
+        #expect(ServerAddress.normalize("   ") == nil)
+        #expect(ServerAddress.port(of: "http://192.168.0.243:8090") == 8090)
+        #expect(ServerAddress.port(of: "https://nas.tail1234.ts.net") == 443)
+        #expect(ServerAddress.port(of: "http://nas") == 80)
+        #expect(ServerAddress.label(of: "http://192.168.0.243:8090") == "192.168.0.243:8090")
+    }
+
+    @Test func localNetworkAddresses() {
+        for h in ["192.168.0.243", "10.0.0.2", "172.16.5.1", "172.31.255.1", "169.254.1.1", "ytplay.local", "nas", "[fe80::1]", "fd00::1"] {
+            #expect(ServerAddress.isLocalNetwork(h), "\(h)")
+        }
+        for h in ["100.64.0.1", "172.32.0.1", "8.8.8.8", "nas.tail1234.ts.net", "example.com", "localhost", "2001:db8::1"] {
+            #expect(!ServerAddress.isLocalNetwork(h), "\(h)")
+        }
+        #expect(ServerAddress.needsLocalNetwork("http://192.168.0.243:8090"))
+        #expect(!ServerAddress.needsLocalNetwork("https://nas.tail1234.ts.net"))
+    }
+
+    @Test func statusCopy() {
+        typealias R = SyncStatus.Reachability
+        #expect(SyncStatusText.headline(.outdated, activeURL: nil, hasToken: true) == "Server reachable, but it needs the sync update.")
+        #expect(SyncStatusText.headline(.unauthorized, activeURL: nil, hasToken: false).hasPrefix("Access token missing or wrong"))
+        #expect(SyncStatusText.headline(.unauthorized, activeURL: nil, hasToken: false).contains("YTP_ACCESS_TOKEN"))
+        #expect(SyncStatusText.headline(.unauthorized, activeURL: nil, hasToken: true).hasPrefix("Access token missing or wrong"))
+        #expect(SyncStatusText.headline(.unreachable("timed out"), activeURL: nil, hasToken: false) == "Can't reach the server. Working offline.")
+        #expect(SyncStatusText.headline(.reachable, activeURL: "http://192.168.0.243:8090", hasToken: true) == "Connected via 192.168.0.243")
+        let denied = R.unreachable(ServerMonitor.localNetworkDenied)
+        #expect(SyncStatusText.isLocalNetworkDenied(denied) && !SyncStatusText.isLocalNetworkDenied(.unreachable("x")))
+        #expect(SyncStatusText.hint(denied, urls: ["http://192.168.0.243:8090"]) == SyncStatusText.localNetworkHint)
+        #expect(SyncStatusText.hint(.unreachable("x"), urls: ["http://192.168.0.243:8090"])?.hasPrefix(SyncStatusText.localNetworkHint) == true)
+        #expect(SyncStatusText.hint(.unreachable("x"), urls: ["https://nas.tail1234.ts.net"]) == nil)
+        #expect(SyncStatusText.hint(.outdated, urls: ["http://192.168.0.243:8090"]) == nil)
     }
 
     @Test func secureTransport() {

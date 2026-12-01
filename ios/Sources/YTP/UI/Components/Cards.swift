@@ -52,6 +52,8 @@ struct ShelfView: View {
     let title: String
     let items: [HomeItem]
     var moreRoute: Route?
+    /// Set for list-style shelves: songs as rows in a horizontally paged grid.
+    var rows: Int?
     @Environment(PlayerEngine.self) private var player
 
     private var songTracks: [Track]? {
@@ -73,16 +75,52 @@ struct ShelfView: View {
                     NavigationLink(value: moreRoute) { Text("See all") }.buttonStyle(.pill(small: true))
                 }
             }
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 14) {
-                    ForEach(Array(items.enumerated()), id: \.offset) { i, item in
-                        HomeCard(item: item, onPlay: playHandler(i))
+            if let rows, rows > 0, songTracks != nil {
+                songGrid(rows: rows)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(alignment: .top, spacing: 14) {
+                        ForEach(Array(items.enumerated()), id: \.offset) { i, item in
+                            HomeCard(item: item, onPlay: playHandler(i))
+                        }
                     }
+                    .padding(.bottom, 6)
                 }
-                .padding(.bottom, 6)
             }
         }
         .padding(.top, 8).padding(.bottom, 26)
+    }
+
+    /// Columns of `rows` song rows, one column a little narrower than the screen so the next one peeks in.
+    private func songGrid(rows: Int) -> some View {
+        let columns = stride(from: 0, to: items.count, by: rows).map { Array($0..<min($0 + rows, items.count)) }
+        return ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(alignment: .top, spacing: 16) {
+                ForEach(columns, id: \.first) { col in
+                    VStack(spacing: 4) {
+                        ForEach(col, id: \.self) { i in
+                            if let t = items[i].track {
+                                Button { playHandler(i)?() } label: {
+                                    HStack(spacing: 10) {
+                                        CoverView(src: t.thumbnail, size: 48, round: false, videoId: t.videoId, radius: 6)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(t.title).font(.ytp(14, .semibold)).foregroundStyle(Theme.text).lineLimit(1)
+                                            Text(t.artist).font(.ytp(12)).foregroundStyle(Theme.muted).lineLimit(1)
+                                        }
+                                        Spacer(minLength: 0)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .pressMenu(track: t) { playHandler(i)?() }
+                            }
+                        }
+                    }
+                    .frame(width: 300, alignment: .topLeading)
+                }
+            }
+            .padding(.bottom, 6)
+        }
     }
 
     private func playHandler(_ index: Int) -> (() -> Void)? {

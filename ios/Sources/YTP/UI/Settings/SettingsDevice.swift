@@ -7,7 +7,6 @@ import YTPCore
 
 struct FolderPanel: View {
     @Environment(AppModel.self) private var model
-    @State private var picking = false
     @State private var confirmRemove = false
     @State private var error: String?
 
@@ -15,35 +14,33 @@ struct FolderPanel: View {
         let f = model.status.folder
         let dot: StatusDot.Kind = f.error != nil || f.state == .permission || f.state == .repick ? .warn : f.state == .ready ? .ok : .off
         Panel("Music folder", dot: dot) {
-            MutedText("A folder of music on this iPhone: the app reads the files in it and all its subfolders (tags, length, cover art) and keeps the list here. Songs that match play straight from the files.")
+            MutedText("A folder of music on this iPhone or in iCloud Drive: the app reads the files in it and all its subfolders (tags, length, cover art) and keeps the list here. Songs that match play straight from the files. Or use the app's own folder: in Files, open On My iPhone, YTP Music, Music, and drop songs there.")
             if f.state != .none, let name = f.name {
                 let detail = f.scanning ? " · scanning… \(f.scanned) file\(f.scanned == 1 ? "" : "s") looked at so far"
                     : " · \(f.tracks) track\(f.tracks == 1 ? "" : "s")" + (f.lastScanAt.map { " · last scanned \(Format.ago($0, now: Int(Date().timeIntervalSince1970), shortDays: true))" } ?? "")
                 (Text(name).bold() + Text(detail)).font(.ytp(13)).foregroundStyle(Theme.text)
             }
             if let e = f.error ?? error { ErrorLine(e) }
+            let app = AppEnvironment.shared.folder.appFolderMode()
+            if app.active {
+                SwitchRow(label: "Also use the saved YouTube songs (the Cache folder) as local music", isOn: Binding(
+                    get: { app.includeCache },
+                    set: { v in useAppFolder(includeCache: v) }))
+            }
             FlowRow {
+                if f.state == .none || !app.active {
+                    Button("Use the app's folder") { useAppFolder(includeCache: false) }.buttonStyle(.pill(small: true))
+                }
                 switch f.state {
-                case .none: Button("Choose folder…") { picking = true }.buttonStyle(.pill(.primary))
-                case .repick: Button("Pick folder again…") { picking = true }.buttonStyle(.pill(.primary))
-                case .permission: Button("Allow access") { picking = true }.buttonStyle(.pill(.primary))
-                case .ready: Button("Choose another folder…") { picking = true }.buttonStyle(.pill())
+                case .none: Button("Choose folder…") { pickFolder() }.buttonStyle(.pill(.primary))
+                case .repick: Button("Pick folder again…") { pickFolder() }.buttonStyle(.pill(.primary))
+                case .permission: Button("Allow access") { pickFolder() }.buttonStyle(.pill(.primary))
+                case .ready: Button("Choose another folder…") { pickFolder() }.buttonStyle(.pill())
                 }
                 if f.state == .ready {
                     Button("Rescan now") { Task { await AppEnvironment.shared.folder.rescan() } }.buttonStyle(.pill(small: true)).disabled(f.scanning)
                 }
                 if f.state != .none { Button("Remove") { confirmRemove = true }.buttonStyle(.pill(small: true)) }
-            }
-        }
-        .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
-            switch result {
-            case .success(let url):
-                DocumentPicker.openFolder(url)
-                Task {
-                    do { try await AppEnvironment.shared.folder.pick(folder: url); error = nil } catch { self.error = LoadFailure.from(error)?.message }
-                    await model.refreshStatus()
-                }
-            case .failure(let e): error = LoadFailure.from(e)?.message
             }
         }
         .confirmationDialog("Stop using this folder on this device? Its song list and your picks here are removed (the files stay).",
@@ -58,7 +55,46 @@ struct FolderPanel: View {
             Button("Cancel", role: .cancel) {}
         }
     }
+
+    private func pickFolder() {
+        FolderPickerPresenter.shared.present { result in
+            switch result {
+            case .success(let url):
+                Task {
+                    do {
+                        try await AppEnvironment.shared.folder.pick(folder: url)
+                        error = nil
+                    } catch {
+                        report(error)
+                    }
+                    await model.refreshStatus()
+                }
+            case .failure(let e):
+                if e is CancellationError { return }
+                report(e)
+            }
+        }
+    }
+
+    private func useAppFolder(includeCache: Bool) {
+        Task {
+            do {
+                try await AppEnvironment.shared.folder.useAppFolder(includeCache: includeCache)
+                error = nil
+            } catch {
+                report(error)
+            }
+            await model.refreshStatus()
+        }
+    }
+
+    private func report(_ e: Error) {
+        let message = LoadFailure.from(e)?.message ?? e.localizedDescription
+        error = message
+        model.showToast("Couldn't use that folder: \(message)")
+    }
 }
+
 
 // MARK: - Playback (4.8.10)
 

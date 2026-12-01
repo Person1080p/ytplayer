@@ -1,6 +1,8 @@
 #if os(iOS)
 import Foundation
 import SwiftUI
+import UIKit
+import YTPCore
 import UniformTypeIdentifiers
 
 /// Helpers around `.fileImporter` (which wraps `UIDocumentPickerViewController`).
@@ -19,13 +21,58 @@ enum DocumentPicker {
         return PickedFile(name: url.lastPathComponent, data: data)
     }
 
-    /// Opens access to a picked folder. Access stays open for the life of the process, because the scanner and the
-    /// player read the files after the picker returns (the persistent grant is the bookmark the folder service saves).
-    static func openFolder(_ url: URL) {
-        _ = url.startAccessingSecurityScopedResource()
-    }
-
     static let importTypes: [UTType] = [.item]
     static let csvTypes: [UTType] = [.commaSeparatedText, .plainText, .data]
+}
+
+/// Presents the Files folder picker straight from UIKit (`forOpeningContentTypes: [.folder]`, `asCopy: false`).
+/// SwiftUI's `.fileImporter` is unreliable for this: with more than one `.fileImporter` in the same screen only one
+/// of them works, and "Open" then closes the sheet without calling back. The delegate is kept alive here, because a
+/// picker's delegate is weak and would otherwise be gone before the callback.
+@MainActor
+final class FolderPickerPresenter: NSObject, UIDocumentPickerDelegate {
+    static let shared = FolderPickerPresenter()
+    private var onPick: ((Result<URL, Error>) -> Void)?
+    private var picker: UIDocumentPickerViewController?
+
+    /// `completion` runs on the main actor with the security-scoped folder URL, or the reason nothing was picked.
+    func present(completion: @escaping @MainActor (Result<URL, Error>) -> Void) {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        picker.delegate = self
+        self.picker = picker
+        onPick = { result in MainActor.assumeIsolated { completion(result) } }
+        guard let top = Self.topViewController() else {
+            finish(.failure(YTPError.badRequest("The folder picker couldn't open. Try again.")))
+            return
+        }
+        top.present(picker, animated: true)
+    }
+
+    nonisolated func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        MainActor.assumeIsolated {
+            if let url = urls.first { finish(.success(url)) } else { finish(.failure(CancellationError())) }
+        }
+    }
+
+    nonisolated func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        MainActor.assumeIsolated { finish(.failure(CancellationError())) }
+    }
+
+    private func finish(_ result: Result<URL, Error>) {
+        let done = onPick
+        onPick = nil
+        picker = nil
+        done?(result)
+    }
+
+    private static func topViewController() -> UIViewController? {
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive } ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        var top = scene?.windows.first(where: \.isKeyWindow)?.rootViewController ?? scene?.windows.first?.rootViewController
+        while let next = top?.presentedViewController { top = next }
+        return top
+    }
 }
 #endif

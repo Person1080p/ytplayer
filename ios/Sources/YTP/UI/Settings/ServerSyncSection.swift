@@ -23,6 +23,9 @@ struct ServerSyncSection: View {
     @State private var inspection: ServerDBInspection?
     @State private var importError: String?
     @State private var confirmForget = false
+    @State private var probeNote: String?
+    @State private var progress: CacheDownloadProgress?
+    @State private var addressError: String?
 
     private var env: AppEnvironment { AppEnvironment.shared }
     private var kv: any KeyValueStore { env.store.settings }
@@ -39,12 +42,15 @@ struct ServerSyncSection: View {
     var body: some View {
         Panel("Server & sync", dot: dot) {
             MutedText("Optional. Connect your YTP server to sync your library, playlists, history and settings both ways. The app works on its own when the server isn't reachable. Streaming never goes through the server.")
-            TextField("Server address, e.g. http://192.168.1.10:8080", text: $url1).ytpField().keyboardType(.URL)
+            TextField("Server address, e.g. 192.168.1.10:8090 or ytplay.local:8090", text: $url1).ytpField().keyboardType(.URL)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
-            TextField("Other address (optional), e.g. your Tailscale https address", text: $url2).ytpField().keyboardType(.URL)
+            TextField("Other address (optional), e.g. your Tailscale address", text: $url2).ytpField().keyboardType(.URL)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
-            SecureField("Access token (optional)", text: $token).ytpField().textInputAutocapitalization(.never).autocorrectionDisabled()
+            MutedText("The app tries the first address, then the other one (handy away from home). http:// is added when you leave it out.", size: 12)
+            SecureField("Access token (YTP_ACCESS_TOKEN)", text: $token).ytpField().textInputAutocapitalization(.never).autocorrectionDisabled()
                 .onSubmit { save() }
+            MutedText("The access token is the value of YTP_ACCESS_TOKEN in the server's environment (docker-compose or the NAS app settings). Leave it empty if the server has none.", size: 12)
+            if let e = addressError { ErrorLine(e) }
             if !token.isEmpty, hasInsecureAddress {
                 Text("Your access token travels unencrypted on this network.").font(.ytp(12)).foregroundStyle(Theme.warn)
             }
@@ -53,6 +59,7 @@ struct ServerSyncSection: View {
                 Button("Sync now") { Task { status = await env.sync.syncNow() } }.buttonStyle(.pill(small: true)).disabled(status.reachability == .notConfigured)
                 Button("Forget server") { confirmForget = true }.buttonStyle(.pill(.danger, small: true)).disabled(server.urls.isEmpty)
             }
+            MutedText("Save connects right away. The first time, iOS asks to let YTP Music find devices on your local network: tap Allow.", size: 12)
             statusRow
             SwitchRow(label: "Sync with the server", isOn: Binding(get: { enabled }, set: { v in enabled = v; kv.set(SettingsKey.syncEnabled, bool: v); poke() }))
             if let e = status.lastError, !e.isEmpty { MutedText("Last problem: \(e)", size: 12) }
@@ -69,9 +76,16 @@ struct ServerSyncSection: View {
             HStack {
                 Text("Size limit").font(.ytp(15)).foregroundStyle(Theme.text)
                 Spacer()
-                Picker("Size limit", selection: Binding(get: { capMB }, set: { v in capMB = v; kv.set(SettingsKey.syncCacheCapMB, int: v) })) {
+                Picker("Size limit", selection: Binding(get: { capMB }, set: { v in capMB = v; kv.set(SettingsKey.syncCacheCapMB, int: v); poke() })) {
                     ForEach(ServerSettings.capChoicesMB, id: \.self) { Text(capLabel($0)).tag($0) }
                 }.pickerStyle(.menu).tint(Theme.accent)
+            }
+            if download, let p = progress, p.targetFiles > 0 {
+                Text(progressText(p) + (status.syncing && p.haveFiles < p.targetFiles && !p.pausedForSpace ? " · downloading…" : ""))
+                    .font(.ytp(13)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                if p.pausedForSpace {
+                    MutedText("Paused: this iPhone is low on space (downloads keep at least \(Format.bytes(ServerSettings.freeSpaceFloorBytes)) free). They continue on a later sync once there's room.", size: 12)
+                }
             }
             HStack {
                 Text("Downloaded: \(status.cache.pinnedFiles) song\(status.cache.pinnedFiles == 1 ? "" : "s"), \(Format.bytes(status.cache.pinnedBytes))")
@@ -129,29 +143,23 @@ struct ServerSyncSection: View {
                 Text(statusText).font(.ytp(14)).foregroundStyle(Theme.text).fixedSize(horizontal: false, vertical: true)
                 if status.syncing { Text("Syncing…").font(.ytp(12)).foregroundStyle(Theme.muted) }
                 else if let at = status.lastSyncAt { Text("Last sync \(Format.ago(at, now: Int(Date().timeIntervalSince1970)))" + (status.pending > 0 ? " · \(status.pending) waiting" : "")).font(.ytp(12)).foregroundStyle(Theme.muted) }
-                if let hint = localNetworkHint { Text(hint).font(.ytp(12)).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true) }
+                if let hint = SyncStatusText.hint(status.reachability, urls: server.urls) {
+                    Text(hint).font(.ytp(12)).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
+                }
+                if SyncStatusText.isLocalNetworkDenied(status.reachability) {
+                    Button("Open Settings") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                    }.buttonStyle(.pill(small: true)).padding(.top, 2)
+                }
+                if let note = probeNote, status.reachability != .checking, status.reachability != .notConfigured {
+                    Text(note).font(.ytp(11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                }
             }
         }
     }
 
     private var statusText: String {
-        switch status.reachability {
-        case .notConfigured: return "Not connected. The app works on its own."
-        case .checking: return "Checking…"
-        case .reachable: return "Connected via \(status.activeURL.flatMap(ServerAddress.host(of:)) ?? "server")"
-        case .unauthorized: return server.token == nil ? "This server needs its access token (YTP_ACCESS_TOKEN)." : "The access token is wrong."
-        case .outdated: return "Update the server to use sync."
-        case .blockedByATS: return "iOS only allows plain http to IP addresses, .local names and short host names. Use https (e.g. your Tailscale https address) or the server's IP."
-        case .wrongServer: return "These two addresses are different servers."
-        case .unreachable: return "Can't reach the server. Working offline."
-        }
-    }
-
-    private var localNetworkHint: String? {
-        if case .unreachable = status.reachability, server.urls.contains(where: { u in ServerAddress.host(of: u).map { ServerAddress.isIPv4($0) && ($0.hasPrefix("192.168.") || $0.hasPrefix("10.") || $0.hasPrefix("172.")) || $0.hasSuffix(".local") } ?? false }) {
-            return "Allow Local Network for YTP Music in iOS Settings → Privacy."
-        }
-        return nil
+        SyncStatusText.headline(status.reachability, activeURL: status.activeURL, hasToken: server.token != nil)
     }
 
     private var credentialNote: String? {
@@ -163,7 +171,15 @@ struct ServerSyncSection: View {
         }
     }
 
-    private func capLabel(_ mb: Int) -> String { mb >= 1000 ? "Up to \(mb / 1000) GB" : "Up to \(mb) MB" }
+    private func capLabel(_ mb: Int) -> String {
+        if mb == ServerSettings.unlimitedCapMB { return "No limit" }
+        return mb >= 1000 ? "Up to \(mb / 1000) GB" : "Up to \(mb) MB"
+    }
+
+    private func progressText(_ p: CacheDownloadProgress) -> String {
+        "Downloaded \(p.haveFiles) of \(p.targetFiles) song\(p.targetFiles == 1 ? "" : "s") (\(Format.bytes(p.haveBytes)) of \(Format.bytes(p.targetBytes)))"
+            + (p.targetFiles < p.serverFiles ? " · the server has \(p.serverFiles)" : "")
+    }
 
     // MARK: actions
 
@@ -178,17 +194,30 @@ struct ServerSyncSection: View {
             loaded = true
         }
         status = await env.sync.status()
+        await refreshDetails()
         for await c in env.changes.changes() {
-            if case .sync(let s) = c { status = s }
+            switch c {
+            case .sync(let s): status = s; await refreshDetails()
+            case .audioCache: await refreshDetails()
+            default: break
+            }
         }
+    }
+
+    private func refreshDetails() async {
+        probeNote = await env.sync.lastProbe()
+        progress = await env.sync.cacheProgress()
     }
 
     private func save() {
         let s = server
-        s.urls = [url1, url2].filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        let typed = [url1, url2].filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let bad = typed.filter { ServerAddress.normalize($0) == nil }
+        addressError = bad.isEmpty ? nil : "\"\(bad[0])\" isn't a server address. Use something like 192.168.1.10:8090 or http://ytplay.local:8090."
+        s.urls = typed
         s.token = token
         if !s.urls.isEmpty { enabled = true; kv.set(SettingsKey.syncEnabled, bool: true) }
-        url1 = s.urls.first ?? ""; url2 = s.urls.dropFirst().first ?? ""
+        if bad.isEmpty { url1 = s.urls.first ?? ""; url2 = s.urls.dropFirst().first ?? "" }   // show the normalized form
         poke()
     }
 

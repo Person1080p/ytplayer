@@ -73,7 +73,10 @@ struct SyncServerE2E {
         let (_, bad, _, _) = try makePhone(token: "definitely-wrong")
         #expect(await bad.syncNow().reachability == .unauthorized)
         let (_, good, _, _) = try makePhone(token: token)
-        #expect(await good.syncNow().reachability == .reachable)
+        let st = await good.syncNow()
+        #expect(st.reachability == .reachable)
+        #expect(SyncStatusText.headline(st.reachability, activeURL: st.activeURL, hasToken: true).hasPrefix("Connected via 127.0.0.1"))
+        #expect(await good.lastProbe()?.hasSuffix("auth/check HTTP 200, sync/info HTTP 200") == true)
         let info = try await SyncClient(http: URLSessionTransport(), deviceId: "e2edevice", token: token).info(base: base)
         #expect(info.protocolVersion == 1 && info.accessTokenConfigured)
     }

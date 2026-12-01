@@ -1,6 +1,16 @@
 import Foundation
 import YTPCore
 
+extension Array where Element == Shelf {
+    /// Drops untitled items and any shelf left with no items, so no screen ever draws an empty shelf.
+    var nonEmptyShelves: [Shelf] {
+        compactMap { shelf in
+            let items = shelf.items.filter { !$0.title.trimmingCharacters(in: .whitespaces).isEmpty }
+            return items.isEmpty ? nil : Shelf(title: shelf.title, items: items, rows: shelf.rows)
+        }
+    }
+}
+
 extension MusicCatalog {
     private static let trackColumns = "t.video_id, t.title, t.artist, t.album, t.duration, t.thumbnail"
 
@@ -41,7 +51,7 @@ extension MusicCatalog {
             let title = s == .local ? "From your music folder" : "From \(s.sourceId.displayName)"
             shelf(title, hub.randomTracks(s, 20))
         }
-        return shelves
+        return shelves.nonEmptyShelves
     }
 
     /// Personal shelves from local history and Last.fm (spec-server 6.7); cached 1 h per last-played song.
@@ -76,6 +86,7 @@ extension MusicCatalog {
             found = found.filter { seen.insert($0.videoId).inserted }
             if !found.isEmpty { shelves.append(Shelf(title: "Last.fm picks for you", items: found.map(HomeItem.song))) }
         }
+        shelves = shelves.nonEmptyShelves
         if let data = try? JSONEncoder().encode(shelves), let s = String(data: data, encoding: .utf8) {
             cache.put(key, value: s, expiresAt: clock.unixNow() + Self.discoverTTL)
             cache.put("\(base):latest", value: s, expiresAt: clock.unixNow() + Self.discoverMinAge)

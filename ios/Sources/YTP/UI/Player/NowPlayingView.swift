@@ -6,7 +6,7 @@ import YTPCore
 struct NowPlayingView: View {
     @Environment(PlayerEngine.self) private var player
     @Environment(AppModel.self) private var model
-    @State private var dragY: CGFloat = 0
+    @State private var dragIsVertical: Bool?
 
     var body: some View {
         ZStack {
@@ -18,9 +18,32 @@ struct NowPlayingView: View {
                 Color.clear.onAppear { model.nowPlayingOpen = false }
             }
         }
-        .offset(y: dragY)
         .preferredColorScheme(.dark)
-        .appSheets(whenNowPlaying: true)
+    }
+
+    /// Interactive drag-to-dismiss on the header and artwork only (the seek bar, controls and any scrolling
+    /// content are outside this region). Intent is decided in the first points; horizontal drags are ignored.
+    private var dismissDrag: some Gesture {
+        let h = Double(UIScreen.main.bounds.height)
+        return DragGesture(minimumDistance: 8)
+            .onChanged { v in
+                if dragIsVertical == nil {
+                    dragIsVertical = NowPlayingDrag.isVertical(dx: v.translation.width, dy: v.translation.height)
+                }
+                guard dragIsVertical == true else { return }
+                model.nowPlayingDrag = NowPlayingDrag.progress(startOpen: true, translationY: v.translation.height, height: h)
+            }
+            .onEnded { v in
+                let vertical = dragIsVertical == true
+                dragIsVertical = nil
+                guard vertical else { model.nowPlayingDrag = nil; return }
+                let p = NowPlayingDrag.progress(startOpen: true, translationY: v.translation.height, height: h)
+                let open = NowPlayingDrag.shouldOpen(progress: p, startOpen: true, velocityY: v.velocity.height)
+                withAnimation(.interpolatingSpring(stiffness: 220, damping: 28)) {
+                    model.nowPlayingOpen = open
+                    model.nowPlayingDrag = nil
+                }
+            }
     }
 
     private func backdrop(_ track: Track) -> some View {
@@ -45,14 +68,7 @@ struct NowPlayingView: View {
                 }
             }
             .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 12)
-                    .onChanged { dragY = max(0, $0.translation.height) }
-                    .onEnded { v in
-                        if v.translation.height > 120 { model.nowPlayingOpen = false }
-                        withAnimation(.easeOut(duration: 0.2)) { dragY = 0 }
-                    }
-            )
+            .gesture(dismissDrag)
             meta(track, snap).padding(.top, 14)
             SeekBar(position: snap.position, duration: snap.duration, buffered: snap.buffered) { player.seek(to: $0) }
                 .padding(.top, 10)
@@ -68,7 +84,7 @@ struct NowPlayingView: View {
 
     private func header(_ track: Track) -> some View {
         HStack {
-            Button { model.nowPlayingOpen = false } label: {
+            Button { withAnimation(.spring(response: 0.38, dampingFraction: 0.88)) { model.nowPlayingOpen = false } } label: {
                 Image(systemName: "chevron.down").font(.system(size: 22, weight: .semibold)).foregroundStyle(Theme.text)
                     .frame(width: 44, height: 44).contentShape(Rectangle())
             }

@@ -37,11 +37,77 @@ struct SyncMonitorCredCacheTests {
         #expect(await m.probe().state == .reachable)
         server.syncSupported = false
         #expect(await m.probe().state == .outdated)
+        // NSAllowsArbitraryLoads: plain http to any host name is attempted (no blockedByATS any more).
         (m, s) = monitor(server, urls: ["http://nas.home.arpa:8080"], token: "tok")
-        #expect(await m.probe().state == .blockedByATS)
-        #expect(server.requests.filter { $0.path.contains("nas.home") }.isEmpty)
+        server.syncSupported = true
+        #expect(await m.probe().state == .reachable)
         (m, s) = monitor(server, urls: [])
         #expect(await m.probe().state == .notConfigured)
+    }
+
+    @Test func oldServerIsOutdatedAndRecheckedSlowly() async throws {
+        // A server from before sync: /api/auth/check works, /api/sync/info is the /api 404 fallback.
+        let server = try FakeSyncServer(token: "tok")
+        server.syncSupported = false
+        let (m, s) = monitor(server, urls: ["http://192.168.0.243:8090"], token: "tok")
+        #expect(await m.probe().state == .outdated)
+        #expect(s.lastProbe == "192.168.0.243:8090: auth/check HTTP 200, sync/info HTTP 404")
+        #expect(await m.nextDelay() == 300)
+        #expect(await m.nextDelay() == 300)   // no retry storm
+        s.token = nil
+        #expect(await m.probe().state == .unauthorized)
+        #expect(await m.nextDelay() == 300)
+    }
+
+    @Test func statusMappingFromHTTPAnswers() async throws {
+        final class Canned: HTTPTransport, @unchecked Sendable {
+            let check: Int, info: Int, fail: Bool
+            init(check: Int = 200, info: Int = 200, fail: Bool = false) { self.check = check; self.info = info; self.fail = fail }
+            func send(_ r: HTTPRequest) async throws -> HTTPResponse {
+                if fail { throw YTPError.network("The request timed out.") }
+                let json = ["Content-Type": "application/json"]
+                if r.url.path.hasSuffix("auth/check") {
+                    return HTTPResponse(status: check, headers: check == 200 ? json : [:], body: Data(#"{"required":false,"authenticated":true}"#.utf8))
+                }
+                return HTTPResponse(status: info, headers: json, body: Data(#"{"error":"x"}"#.utf8))
+            }
+        }
+        func state(_ t: Canned) async -> SyncStatus.Reachability {
+            let s = ServerSettings(settings: InMemoryKV(), secrets: InMemorySecretStore())
+            s.urls = ["http://192.168.0.243:8090"]
+            return await ServerMonitor(settings: s, http: t, clock: SkewedClock(), random: SeededRandom(seed: 1)).probe().state
+        }
+        #expect(await state(Canned(info: 404)) == .outdated)
+        #expect(await state(Canned(info: 401)) == .unauthorized)
+        #expect(await state(Canned(check: 401)) == .unauthorized)
+        #expect(await state(Canned(fail: true)) == .unreachable("The request timed out."))
+        #expect(await state(Canned(check: 404)) == .unreachable("The answer wasn't from a YTP server"))
+        #expect(await state(Canned(info: 500)) == .unreachable("HTTP 500"))
+    }
+
+    @Test func localNetworkDenialIsDetectedForLANAddressesOnly() async throws {
+        let server = try FakeSyncServer()
+        server.reachable = false
+        let net = FakeNetwork()
+        net.access = .denied
+        let kv = InMemoryKV()
+        let s = ServerSettings(settings: kv, secrets: InMemorySecretStore())
+        s.urls = ["http://192.168.0.243:8090", "http://100.64.0.9:8080"]
+        let m = ServerMonitor(settings: s, http: server, clock: SkewedClock(), random: SeededRandom(seed: 1), network: net)
+        #expect(await m.probe().state == .unreachable(ServerMonitor.localNetworkDenied))
+        #expect(net.checks == ["192.168.0.243:8090"])   // the Tailscale address isn't on the local network
+        #expect(s.lastProbe?.contains("iOS Local Network: denied") == true)
+        // Access unknown (host down, no answer): plain "can't reach".
+        net.access = .unknown
+        #expect(await m.probe().state == .unreachable("offline"))
+        // Reachable: the check ran alongside but doesn't matter.
+        server.reachable = true
+        #expect(await m.probe().state == .reachable)
+        // Save fires the check (iOS prompt) for the LAN address right away.
+        let before = net.checks.count
+        await m.triggerLocalNetworkPrompt()
+        for _ in 0..<50 where net.checks.count == before { try await Task.sleep(nanoseconds: 10_000_000) }
+        #expect(net.checks.count == before + 1)
     }
 
     @Test func twoAddressesFallBackAndMustBeTheSameServer() async throws {
@@ -260,6 +326,59 @@ struct SyncMonitorCredCacheTests {
         let n = server.downloads.count
         await d.syncNow()
         #expect(server.downloads.count == n)
+    }
+
+    @Test func noLimitDownloadsEverythingAndShowsProgress() async throws {
+        let server = try FakeSyncServer(token: "tok")
+        // More than one run's batch, so the service chains runs until everything is on the phone.
+        let n = CacheSync.maxDownloadsPerRun + 7
+        for i in 0..<n {
+            let id = String(format: "song%07d", i)
+            server.cacheFiles[id] = ("X - \(i) [\(id)].mp3", mp3(2000), 1000 + i)
+        }
+        let d = try Device(server: server, url: "https://x.example.com", token: "tok")
+        d.kv.set("sync.cache_download", "1")
+        d.kv.set("sync.cache_cap_mb", "0")
+        #expect(d.settings.cacheUnlimited && d.settings.cacheCapBytes == nil)
+        await d.syncNow()
+        #expect(d.cache.pinnedIds.count == n)
+        let p = await d.sync.cacheProgress()
+        #expect(p == CacheDownloadProgress(serverFiles: n, targetFiles: n, targetBytes: Int64(n * 2000), haveFiles: n, haveBytes: Int64(n * 2000)))
+        #expect(await d.sync.status().cache.capBytes == 0)
+        // An existing cap value is kept as it is; an unknown one falls back to 2 GB.
+        d.kv.set("sync.cache_cap_mb", "5000")
+        #expect(d.settings.cacheCapMB == 5000 && !d.settings.cacheUnlimited)
+        d.kv.set("sync.cache_cap_mb", "123")
+        #expect(d.settings.cacheCapMB == 2000)
+    }
+
+    @Test func freeSpaceFloorPausesDownloadsAndTheyResume() async throws {
+        let server = try FakeSyncServer(token: "tok")
+        server.cacheFiles["aaaaaaaaaaa"] = ("X - A [aaaaaaaaaaa].mp3", mp3(600_000), 30)
+        server.cacheFiles["bbbbbbbbbbb"] = ("X - B [bbbbbbbbbbb].mp3", mp3(600_000), 20)
+        let d = try Device(server: server, url: "https://x.example.com", token: "tok")
+        d.kv.set("sync.cache_download", "1")
+        d.kv.set("sync.cache_cap_mb", "0")
+        d.disk.bytes = ServerSettings.freeSpaceFloorBytes + 100_000   // below the floor once a 600 kB song lands
+        await d.syncNow()
+        #expect(d.cache.pinnedIds.isEmpty && server.downloads.isEmpty)
+        var p = await d.sync.cacheProgress()
+        #expect(p?.pausedForSpace == true && p?.haveFiles == 0 && p?.targetFiles == 2)
+        d.disk.bytes = 50 * 1_073_741_824
+        await d.syncNow()
+        #expect(d.cache.pinnedIds == ["aaaaaaaaaaa", "bbbbbbbbbbb"])
+        p = await d.sync.cacheProgress()
+        #expect(p?.pausedForSpace == false && p?.haveFiles == 2)
+    }
+
+    @Test func progressCountsTheCapWindow() {
+        let listing = [CacheListing.File(videoId: "a", name: "a", bytes: 600, mtime: 3), CacheListing.File(videoId: "b", name: "b", bytes: 300, mtime: 2),
+                       CacheListing.File(videoId: "c", name: "c", bytes: 300, mtime: 1)]
+        let have = [local("b", 300, 1, pinned: true, ext: "mp3")]
+        var p = CachePlanner.progress(listing: listing, local: have, capBytes: 1000)
+        #expect(p.serverFiles == 3 && p.targetFiles == 2 && p.targetBytes == 900 && p.haveFiles == 1 && p.haveBytes == 300)
+        p = CachePlanner.progress(listing: listing, local: have, capBytes: nil)
+        #expect(p.targetFiles == 3 && p.targetBytes == 1200)
     }
 
     @Test func corruptDownloadsAreDiscarded() async throws {

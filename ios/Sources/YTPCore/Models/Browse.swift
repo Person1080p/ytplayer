@@ -34,7 +34,9 @@ public struct HomeItem: Codable, Hashable, Sendable {
 public struct Shelf: Codable, Hashable, Sendable {
     public var title: String
     public var items: [HomeItem]
-    public init(title: String, items: [HomeItem]) { self.title = title; self.items = items }
+    /// List-style shelf (YouTube's "Quick picks" / "Song mixes", `numItemsPerColumn`): songs in a paged grid with this many rows.
+    public var rows: Int?
+    public init(title: String, items: [HomeItem], rows: Int? = nil) { self.title = title; self.items = items; self.rows = rows }
 }
 
 public struct HomeFeed: Codable, Hashable, Sendable {

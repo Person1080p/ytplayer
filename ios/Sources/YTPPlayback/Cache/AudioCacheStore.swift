@@ -2,11 +2,14 @@ import Foundation
 import YTPCore
 
 /// The on-device audio cache (spec-playback 3.4): `Artist - Title [videoId].m4a` originals in
-/// `AppPaths.audioCache` (excluded from backup), `.part` sparse files with `CachePart` range tracking,
+/// `AppPaths.audioCache` (`Documents/Cache`, visible in Files, excluded from backup), songs synced from the server in
+/// its `Synced/` folder, `.part` sparse files with `CachePart` range tracking in the hidden `.parts/` folder,
 /// retention from `prefs.audio_cache_hours` (grace 30 min, parts 1 h idle), purge, 200 MiB guard,
 /// never purging the current/next item's file.
 public actor AudioCacheStore: AudioCacheService {
     let directory: URL
+    /// The pre-Documents location (`Application Support/YTP/audio-cache`); its files are moved into `directory` once.
+    let legacyDirectory: URL?
     let settings: any KeyValueStore
     let clock: any Clock
     private var protected: Set<String> = []
@@ -20,10 +23,13 @@ public actor AudioCacheStore: AudioCacheService {
     private var onChange: (@Sendable () -> Void)?
 
     /// Temporary buffers (cache off, lower quality, download-then-play) live here.
-    var tempDirectory: URL { directory.appendingPathComponent(".tmp", isDirectory: true) }
+    var tempDirectory: URL { directory.appendingPathComponent(CacheNaming.tempDirectoryName, isDirectory: true) }
+    /// Half-downloaded cache copies: hidden, so Files only ever shows finished songs.
+    var partsDirectory: URL { directory.appendingPathComponent(CacheNaming.partsDirectoryName, isDirectory: true) }
 
-    public init(directory: URL, settings: any KeyValueStore, clock: any Clock = SystemClock()) {
+    public init(directory: URL, legacyDirectory: URL? = nil, settings: any KeyValueStore, clock: any Clock = SystemClock()) {
         self.directory = directory
+        self.legacyDirectory = legacyDirectory
         self.settings = settings
         self.clock = clock
     }
@@ -39,12 +45,14 @@ public actor AudioCacheStore: AudioCacheService {
 
     public func stats() async -> AudioCacheStats {
         scanIfNeeded()
+        rescan()   // the user may have added or deleted files in Files
         let bytes = entries.values.reduce(Int64(0)) { $0 + $1.bytes }
         return AudioCacheStats(available: true, hours: retention.hours, files: entries.count, bytes: bytes)
     }
 
     public func freshVideoIDs() async -> Set<String> {
         scanIfNeeded()
+        pruneMissing()
         let r = retention
         let now = clock.now()
         return Set(entries.filter { r.isFresh(age: now.timeIntervalSince($0.value.modified)) }.keys).union(pinnedEntries.keys)
@@ -62,7 +70,7 @@ public actor AudioCacheStore: AudioCacheService {
             parts[id] = nil
         }
         let activePaths = Set(parts.values.map { $0.currentURL.standardizedFileURL.path })
-        for dir in [directory, tempDirectory] {
+        for dir in [directory, partsDirectory, tempDirectory] {
             guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { continue }
             for name in names {
                 let url = dir.appendingPathComponent(name)
@@ -75,7 +83,7 @@ public actor AudioCacheStore: AudioCacheService {
                         if entries[id]?.url.lastPathComponent == name { entries[id] = nil }
                         changed = true
                     }
-                } else if name.hasSuffix(".part") || name.hasSuffix(".tmp") || dir == tempDirectory {
+                } else if name.hasSuffix(".part") || name.hasSuffix(".tmp") || dir != directory {
                     if let id = Self.partVideoId(name), protected.contains(id) { continue }
                     if CacheRetention.shouldDeletePart(idle: age) { try? fm.removeItem(at: url) }
                 }
@@ -95,10 +103,11 @@ public actor AudioCacheStore: AudioCacheService {
             part.discard()
             parts[id] = nil
         }
-        if let names = try? fm.contentsOfDirectory(atPath: directory.path) {
+        for dir in [directory, partsDirectory] {
+            guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { continue }
             for name in names where name.hasSuffix(".part") || name.hasSuffix(".tmp") {
                 if let id = Self.partVideoId(name), protected.contains(id) { continue }
-                try? fm.removeItem(at: directory.appendingPathComponent(name))
+                try? fm.removeItem(at: dir.appendingPathComponent(name))
             }
         }
         onChange?()
@@ -144,7 +153,7 @@ public actor AudioCacheStore: AudioCacheService {
             if old.persistent { old.close() } else { old.discard() }
         }
         let path = keep
-            ? directory.appendingPathComponent(CacheNaming.partName(videoId: videoId, artist: artist, title: title, total: total))
+            ? partsDirectory.appendingPathComponent(CacheNaming.partName(videoId: videoId, artist: artist, title: title, total: total))
             : tempDirectory.appendingPathComponent("\(videoId).\(total).part")
         guard let part = try? CachePartFile(videoId: videoId, total: total, path: path, persistent: keep,
                                             artist: artist, title: title, clock: clock)
@@ -208,6 +217,7 @@ public actor AudioCacheStore: AudioCacheService {
         let fm = FileManager.default
         try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
         Self.excludeFromBackup(directory)
+        if let legacyDirectory { CacheMigration.migrate(from: legacyDirectory, to: directory) }
         scanPinned()
         guard let names = try? fm.contentsOfDirectory(atPath: directory.path) else { return }
         for name in names {
@@ -227,6 +237,13 @@ public actor AudioCacheStore: AudioCacheService {
         entries = [:]
         pinnedEntries = [:]
         scanIfNeeded()
+    }
+
+    /// Forgets entries whose file the user deleted in Files.
+    private func pruneMissing() {
+        let fm = FileManager.default
+        for (id, e) in entries where !fm.fileExists(atPath: e.url.path) { entries[id] = nil }
+        for (id, e) in pinnedEntries where !fm.fileExists(atPath: e.url.path) { pinnedEntries[id] = nil }
     }
 
     static func modificationDate(_ url: URL) -> Date? {

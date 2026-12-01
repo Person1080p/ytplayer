@@ -14,6 +14,8 @@ struct FolderScanner {
     let root: URL
     let index: any FolderIndexStore
     let artDirectory: URL
+    /// Top-level folders of `root` to read (the app's Documents: Music, Cache); nil reads everything.
+    var includedTopLevel: Set<String>?
     let progress: @Sendable (Int) async -> Void
 
     struct Result { var tracks: Int; var error: String? }
@@ -23,6 +25,7 @@ struct FolderScanner {
         try? fm.createDirectory(at: artDirectory, withIntermediateDirectories: true)
         let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey, .isUbiquitousItemKey,
                                       .ubiquitousItemDownloadingStatusKey]
+        Self.coordinatedTouch(root)   // lets iCloud Drive / file providers get the folder ready before it is listed
         guard let walker = fm.enumerator(at: root, includingPropertiesForKeys: keys, options: [], errorHandler: { _, _ in true }) else {
             return Result(tracks: index.rows().count, error: "The music folder can't be read. Pick it again.")
         }
@@ -35,12 +38,27 @@ struct FolderScanner {
             if Task.isCancelled { break }
             let name = url.lastPathComponent
             let values = try? url.resourceValues(forKeys: Set(keys))
+            if let real = FolderMode.placeholderTarget(name) {
+                // Older iCloud placeholder (`.Song.mp3.icloud`): start the download, index it under its real name.
+                let target = url.deletingLastPathComponent().appendingPathComponent(real)
+                try? fm.startDownloadingUbiquitousItem(at: url)
+                let rel = Self.relative(target, rootPath: rootPath)
+                if FolderScanRules.isAudio(real), FolderMode.isIncluded(relativePath: rel, topLevel: includedTopLevel) {
+                    evicted.insert(rel)
+                    seen.append(.init(path: rel, size: 0, mtime: 0))
+                }
+                continue
+            }
             if FolderScanRules.isHidden(name) {
                 if values?.isDirectory == true { walker.skipDescendants() }
                 continue
             }
-            if values?.isDirectory == true { continue }
             let rel = Self.relative(url, rootPath: rootPath)
+            if values?.isDirectory == true {
+                if let top = includedTopLevel, !rel.contains("/"), !top.contains(rel) { walker.skipDescendants() }
+                continue
+            }
+            if !FolderMode.isIncluded(relativePath: rel, topLevel: includedTopLevel) { continue }
             if FolderScanRules.isCoverFile(name) {
                 let dir = FolderScanRules.directory(of: rel)
                 if covers[dir] == nil { covers[dir] = rel }
@@ -81,6 +99,23 @@ struct FolderScanner {
         }
         if !batch.isEmpty { index.upsert(batch) }
         return Result(tracks: index.rows().count, error: nil)
+    }
+
+    /// Coordinated read of the folder itself: the file coordinator makes a cloud provider materialise it.
+    static func coordinatedTouch(_ url: URL) {
+        var error: NSError?
+        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: url, options: [.withoutChanges], error: &error) { _ in }
+    }
+
+    /// Coordinated read of a small file (cover art), starting the download first when it is an iCloud placeholder.
+    static func coordinatedData(_ url: URL) -> Data? {
+        try? FileManager.default.startDownloadingUbiquitousItem(at: url)
+        var result: Data?
+        var error: NSError?
+        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: url, options: [], error: &error) { readable in
+            result = try? Data(contentsOf: readable)
+        }
+        return result
     }
 
     static func relative(_ url: URL, rootPath: String) -> String {
@@ -142,7 +177,7 @@ struct FolderScanner {
             if row.cover == nil { try? FileManager.default.removeItem(at: dest) }
             return
         }
-        guard let data = try? Data(contentsOf: root.appendingPathComponent(cover)) else { return }
+        guard let data = Self.coordinatedData(root.appendingPathComponent(cover)) else { return }
         _ = Self.writeJPEG(data, to: dest)
     }
 

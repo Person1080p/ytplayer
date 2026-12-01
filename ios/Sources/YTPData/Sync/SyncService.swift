@@ -21,6 +21,7 @@ public actor SyncService {
     let transfer: any CacheTransferring
     let network: any NetworkConditions
     let inboxDirectory: URL?
+    let freeSpace: any FreeSpaceProviding
 
     let settings: ServerSettings
     let monitor: ServerMonitor
@@ -40,15 +41,18 @@ public actor SyncService {
     private var uploadsBlocked: String?
     private var downloading = false
     private var serverCacheHours: Int?
+    private var lastListing: CacheListing?
+    private var cacheLowSpace = false
 
     public init(store: DataStore, settings: any KeyValueStore, secrets: any SecretStore, http: any HTTPTransport, clock: any Clock,
                 random: any RandomSource, changes: ChangeBroadcaster, cache: any AudioCacheSyncing, transfer: any CacheTransferring,
-                network: any NetworkConditions, inboxDirectory: URL? = nil) {
+                network: any NetworkConditions, inboxDirectory: URL? = nil, freeSpace: (any FreeSpaceProviding)? = nil) {
         self.store = store; self.kv = settings; self.secrets = secrets; self.http = http; self.clock = clock; self.random = random
         self.changes = changes; self.cache = cache; self.transfer = transfer; self.network = network; self.inboxDirectory = inboxDirectory
+        self.freeSpace = freeSpace ?? SystemFreeSpace()   // the app container: the same volume as the audio cache
         let s = ServerSettings(settings: settings, secrets: secrets)
         self.settings = s
-        monitor = ServerMonitor(settings: s, http: http, clock: clock, random: random)
+        monitor = ServerMonitor(settings: s, http: http, clock: clock, random: random, network: network)
         index = SyncStore(db: store.db)
         codec = EntityCodec(db: store.db)
     }
@@ -118,6 +122,23 @@ public actor SyncService {
 
     public func status() async -> SyncStatus { await currentStatus() }
 
+    /// What the last probe saw for each address (HTTP status or transport error), for the small print in Settings.
+    public func lastProbe() -> String? { settings.lastProbe }
+
+    /// "Downloaded N of M songs" for the server's cached songs; nil while downloads are off or no listing was seen yet.
+    public func cacheProgress() async -> CacheDownloadProgress? {
+        guard settings.cacheDownload, let listing = lastListing else { return nil }
+        var p = CachePlanner.progress(listing: listing.files, local: await cache.syncInventory(), capBytes: settings.cacheCapBytes)
+        p.pausedForSpace = cacheLowSpace
+        p.downloading = downloading
+        return p
+    }
+
+    private func gotListing(_ l: CacheListing) async {
+        lastListing = l
+        changes.publish(.sync(await currentStatus()))
+    }
+
     /// The importer pauses sync while it runs (an actor-level flag).
     public func pause() { paused = true }
     public func resume() {
@@ -138,6 +159,8 @@ public actor SyncService {
     /// Called after settings (addresses, token, toggles) changed.
     public func configurationChanged() {
         Task { [weak self] in
+            // Bring up the iOS Local Network prompt now, even if a sync run is busy and the probe has to wait.
+            await self?.monitor.triggerLocalNetworkPrompt()
             await self?.monitor.resetBackoff()
             await self?.cycle(.manual)
         }
@@ -192,7 +215,7 @@ public actor SyncService {
         s.lastSyncAt = kv.int(SettingsKey.syncLastSyncAt)
         s.lastError = kv.string(SettingsKey.syncLastError)
         let pinned = await cache.pinnedStats()
-        s.cache = CacheSyncState(pinnedFiles: pinned.files, pinnedBytes: pinned.bytes, capBytes: settings.cacheCapBytes,
+        s.cache = CacheSyncState(pinnedFiles: pinned.files, pinnedBytes: pinned.bytes, capBytes: settings.cacheCapBytes ?? 0,
                                  downloading: downloading, uploadsBlockedReason: uploadsBlocked, serverCacheHours: serverCacheHours)
         if settings.urls.isEmpty { s.reachability = .notConfigured; s.activeURL = nil }
         return s
@@ -280,13 +303,18 @@ public actor SyncService {
         }
 
         // Cache (§7)
-        let cs = CacheSync(db: store.db, settings: settings, kv: kv, client: client, cache: cache, transfer: transfer,
+        var cs = CacheSync(db: store.db, settings: settings, kv: kv, client: client, cache: cache, transfer: transfer,
                            network: network, clock: clock, changes: changes, tracks: store.tracks)
+        cs.freeSpace = freeSpace
+        cs.onListing = { [weak self] l in await self?.gotListing(l) }
         if allowTransfers, settings.cacheDownload { downloading = true }
         let out = await cs.run(base: base, info: info, allowStart: allowTransfers && foreground)
         downloading = false
-        if let l = out.listing { serverCacheHours = l.hours }
+        if let l = out.listing { serverCacheHours = l.hours; lastListing = l }
+        if let low = out.lowSpace { cacheLowSpace = low }
         uploadsBlocked = out.uploadsBlocked
+        // More songs to fetch after a full batch: run again right away (foreground only) instead of waiting 5 minutes.
+        if out.moreToDownload, allowTransfers, foreground { rerun = true }
     }
 
     private func publishChanges(_ entities: Set<String>) {

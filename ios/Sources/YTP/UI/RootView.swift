@@ -27,10 +27,10 @@ struct RootView: View {
         .toolbarBackground(.visible, for: .tabBar)
         .toolbarColorScheme(.dark, for: .tabBar)
         .background(Theme.bg.ignoresSafeArea())
+        .overlay { NowPlayingHost() }
         .overlay(alignment: .bottom) { ToastView() }
-        .fullScreenCover(isPresented: $model.nowPlayingOpen) { NowPlayingView() }
         .fullScreenCover(isPresented: $model.showSignIn) { GoogleSignInSheet() }
-        .appSheets(whenNowPlaying: false)
+        .appSheets()
         .sheet(item: $model.safariURL) { url in SafariView(url: url).ignoresSafeArea() }
     }
 
@@ -96,16 +96,15 @@ extension View {
 
     /// The global track menu / picker / audio source sheets (spec-ui 1.4, 4.10). Presented from the root, or from
     /// Now Playing while it covers the root.
-    func appSheets(whenNowPlaying: Bool) -> some View { modifier(AppSheets(forNowPlaying: whenNowPlaying)) }
+    func appSheets() -> some View { modifier(AppSheets()) }
 }
 
 private struct AppSheets: ViewModifier {
-    let forNowPlaying: Bool
     @Environment(AppModel.self) private var model
 
     func body(content: Content) -> some View {
         content.sheet(item: Binding(
-            get: { model.nowPlayingOpen == forNowPlaying ? model.sheet : nil },
+            get: { model.sheet },
             set: { if $0 == nil { model.sheet = nil } }
         )) { sheet in
             Group {

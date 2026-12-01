@@ -535,4 +535,13 @@ import YTPCore
         h.youtube.radio["seedseedsee"] = []
         #expect(try await h.services.music.discover() == shelves)   // cached for an hour
     }
+
+    @Test func discoverWithoutLastFmOrHistoryEmitsNoEmptyShelf() async throws {
+        let h = try Harness()
+        let shelves = try await h.services.music.discover()
+        #expect(shelves.isEmpty)
+        #expect([Shelf(title: "Empty", items: []), Shelf(title: "Blank", items: [HomeItem(kind: .song, title: " ")]),
+                 Shelf(title: "Ok", items: [HomeItem(kind: .song, title: "x"), HomeItem(kind: .song, title: "")])].nonEmptyShelves
+                == [Shelf(title: "Ok", items: [HomeItem(kind: .song, title: "x")])])
+    }
 }

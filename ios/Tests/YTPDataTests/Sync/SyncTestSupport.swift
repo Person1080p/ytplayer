@@ -19,6 +19,21 @@ final class FakeNetwork: NetworkConditions, @unchecked Sendable {
     private var _unmetered = true
     var unmetered: Bool { get { lock.withLock { _unmetered } } set { lock.withLock { _unmetered = newValue } } }
     var isUnmetered: Bool { get async { unmetered } }
+    private var _access: LocalNetworkAccess = .unknown
+    private var _checks: [String] = []
+    var access: LocalNetworkAccess { get { lock.withLock { _access } } set { lock.withLock { _access = newValue } } }
+    /// "host:port" of every Local Network check.
+    var checks: [String] { lock.withLock { _checks } }
+    func checkLocalNetwork(host: String, port: Int) async -> LocalNetworkAccess {
+        lock.withLock { _checks.append("\(host):\(port)"); return _access }
+    }
+}
+
+final class FakeFreeSpace: FreeSpaceProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _bytes: Int64? = 100 * 1_073_741_824
+    var bytes: Int64? { get { lock.withLock { _bytes } } set { lock.withLock { _bytes = newValue } } }
+    func availableBytes() -> Int64? { bytes }
 }
 
 /// In-memory `AudioCacheSyncing`: the "root" and "pinned" files live under a temp dir.
@@ -89,6 +104,7 @@ final class Device: @unchecked Sendable {
     let clock: SkewedClock
     let cache = FakeSyncCache()
     let network = FakeNetwork()
+    let disk = FakeFreeSpace()
     let transfer: HTTPCacheTransfer
     var db: SQLiteDatabase { h.services.store.db }
     var kv: any KeyValueStore { h.kv }
@@ -101,7 +117,8 @@ final class Device: @unchecked Sendable {
         clock = SkewedClock(skew: skewHours * 3600)
         transfer = HTTPCacheTransfer(http: server)
         sync = SyncService(store: h.services.store, settings: h.kv, secrets: h.secrets, http: server, clock: clock,
-                           random: SeededRandom(seed: seed &+ 100), changes: h.changes, cache: cache, transfer: transfer, network: network)
+                           random: SeededRandom(seed: seed &+ 100), changes: h.changes, cache: cache, transfer: transfer, network: network,
+                           freeSpace: disk)
         if skewHours != 0 {
             let base = "CAST((julianday('now') - 2440587.5) * 86400000.0 AS INTEGER) + \(Int64(skewHours * 3_600_000))"
             try SyncSchema.ensureTriggers(h.services.store.db, nowBaseSQL: base)

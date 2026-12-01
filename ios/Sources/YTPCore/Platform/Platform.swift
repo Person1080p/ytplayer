@@ -148,14 +148,25 @@ public struct SilentNotifier: UserNotifying {
 
 // MARK: - Paths
 
-/// On-device storage layout. iOS: `base` = Application Support/YTP (excluded from backup for the caches).
+/// On-device storage layout. iOS: `base` = Application Support/YTP (database, yt-dlp, art; not visible to the user);
+/// `documents` = the app's Documents folder, which the Files app shows (On My iPhone, YTP Music).
 public struct AppPaths: Hashable, Sendable {
     public var base: URL
-    public init(base: URL) { self.base = base }
+    public var documents: URL
+    public init(base: URL, documents: URL? = nil) {
+        self.base = base
+        self.documents = documents ?? base.appendingPathComponent("Documents", isDirectory: true)
+    }
 
     public var database: URL { base.appendingPathComponent("ytp.sqlite3") }
-    /// Original AAC m4a copies of YouTube plays (spec-playback 3.4).
-    public var audioCache: URL { base.appendingPathComponent("audio-cache", isDirectory: true) }
+    /// Visible cache of YouTube plays (`Artist - Title [id].m4a`); songs synced from the server are in `Synced/`.
+    public var audioCache: URL { documents.appendingPathComponent("Cache", isDirectory: true) }
+    /// Where the cache lived before it moved to Documents (migrated on first launch).
+    public var legacyAudioCache: URL { base.appendingPathComponent("audio-cache", isDirectory: true) }
+    /// Partial downloads from the server (not visible).
+    public var syncInbox: URL { base.appendingPathComponent("sync-inbox", isDirectory: true) }
+    /// The app's own music folder: files the user drops in with Files are the local library, no permission needed.
+    public var appMusic: URL { documents.appendingPathComponent("Music", isDirectory: true) }
     /// Embedded cover art extracted from the music folder.
     public var folderArt: URL { base.appendingPathComponent("folder-art", isDirectory: true) }
     /// Image cache for remote artwork.
@@ -171,6 +182,18 @@ public struct AppPaths: Hashable, Sendable {
         #endif
         return root.appendingPathComponent("YTP", isDirectory: true)
     }
+
+    /// The app's Documents folder (shown in Files), a temp dir elsewhere.
+    public static func defaultDocuments() -> URL {
+        #if os(iOS) || os(macOS)
+        return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        #else
+        return URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("YTP-Documents", isDirectory: true)
+        #endif
+    }
+
+    public static func standard() -> AppPaths { AppPaths(base: defaultBase(), documents: defaultDocuments()) }
 }
 
 // MARK: - Logging
