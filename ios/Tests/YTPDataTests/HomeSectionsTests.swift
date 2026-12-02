@@ -97,4 +97,22 @@ import YTPCore
         #expect(HomePaging.shouldLoad(contentBottom: 300, viewport: screen)) // content shorter than the screen
         #expect(HomePaging.shouldLoad(contentBottom: 300, viewport: 0) == false) // no geometry yet
     }
+
+    @Test func footerEndsOnlyWhenTheFeedIsReallyDone() {
+        func f(loaded: Bool = true, loading: Bool = false, more: Bool = false, failedMore: Bool = false,
+               token: Bool = false, feed: Bool = true, failed: Bool = false) -> HomeFooter {
+            HomeFooter.state(loadedOnce: loaded, loading: loading, loadingMore: more, moreFailed: failedMore,
+                             hasContinuation: token, hasFeed: feed, failed: failed)
+        }
+        #expect(f() == .end)
+        #expect(f(token: true) == .none)          // more pages to come
+        #expect(f(loaded: false) == .none)
+        #expect(f(loading: true) == .none)        // refreshing: not "caught up" yet
+        #expect(f(more: true) == .loadingMore)
+        #expect(f(failedMore: true) == .retry)    // failure shows the retry row, never the end
+        #expect(f(feed: false) == .none)
+        #expect(f(failed: true) == .none)
+        // Once loading flips to false the state resolves: never stuck on a spinner-only state.
+        #expect(f(loading: true) == .none && f(loading: false) == .end)
+    }
 }

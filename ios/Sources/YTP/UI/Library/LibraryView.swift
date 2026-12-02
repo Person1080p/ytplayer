@@ -123,7 +123,7 @@ struct LibraryView: View {
 
     private var list: some View {
         List {
-            header.plainRow(top: 4, bottom: 8)
+            header.plainRow(top: 0, bottom: 8)
             ForEach(lib.recentJobs) { JobCard(job: $0).plainRow(bottom: 8) }
             if let f = lib.failure, !f.offline { ErrorLine(f.message).plainRow() }
             if !lib.loaded { Spinner().plainRow() }
@@ -152,9 +152,6 @@ struct LibraryView: View {
 
     @ToolbarContentBuilder private var toolbarItems: some ToolbarContent {
         ToolbarItem(placement: .topBarTrailing) {
-            NavigationLink(value: Route.playlists) { Image(systemName: "music.note.list") }.accessibilityLabel("Playlists")
-        }
-        ToolbarItem(placement: .topBarTrailing) {
             Menu {
                 Button { importOpen = true } label: { Label("Import…", systemImage: "square.and.arrow.down") }
                 Button { Task { await player.enqueue(playable, at: .end) } } label: { Label("Queue all", systemImage: "list.bullet") }
@@ -179,7 +176,7 @@ struct LibraryView: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(subtitle).font(.ytp(14)).foregroundStyle(Theme.muted)
+            Text(subtitle).font(.ytp(12)).foregroundStyle(Theme.muted)
             HStack(spacing: 12) {
                 bigButton("Play", "play.fill", primary: true) { Task { await player.play(tracks: playable, startingAt: 0) } }
                 bigButton("Shuffle", "shuffle", primary: false) { Task { await player.play(tracks: playable.shuffled(), startingAt: 0) } }

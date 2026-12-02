@@ -18,14 +18,12 @@ struct QueueView: View {
 
     var body: some View {
         List {
-            PageTitle("Queue").plainRow()
             SegmentedTabs(items: [(Mode.upNext, "Up next"), (Mode.history, "History")], selection: $mode)
                 .plainRow(bottom: 8)
             if mode == .upNext { upNext } else { historyList }
         }
         .pageList()
         .environment(\.editMode, .constant(mode == .upNext ? .active : .inactive))
-        .toolbar(.hidden, for: .navigationBar)
         .onChange(of: queue, initial: true) { _, q in items = q.items }
         .task(id: mode) { if mode == .history { await loadHistory() } }
     }

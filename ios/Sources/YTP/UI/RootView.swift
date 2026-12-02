@@ -17,10 +17,10 @@ struct RootView: View {
                 .tabItem { Label("Home", systemImage: model.tab == .home ? "house.fill" : "house") }.tag(AppModel.Tab.home)
             tabRoot(.search) { SearchView() }
                 .tabItem { Label("Search", systemImage: "magnifyingglass") }.tag(AppModel.Tab.search)
-            tabRoot(.queue) { QueueView() }
-                .tabItem { Label("Queue", systemImage: "list.bullet") }.tag(AppModel.Tab.queue)
             tabRoot(.library) { LibraryView() }
                 .tabItem { Label("Library", systemImage: "books.vertical") }.tag(AppModel.Tab.library)
+            tabRoot(.playlists) { PlaylistsView() }
+                .tabItem { Label("Playlists", systemImage: "music.note.list") }.tag(AppModel.Tab.playlists)
             tabRoot(.settings) { SettingsView() }
                 .tabItem { Label("Settings", systemImage: "gearshape") }.tag(AppModel.Tab.settings)
         }
@@ -34,6 +34,15 @@ struct RootView: View {
         .overlay(alignment: .bottom) { ToastView() }
         .fullScreenCover(isPresented: $model.showSignIn) { GoogleSignInSheet() }
         .appSheets()
+        .sheet(isPresented: $model.showQueue) {
+            NavigationStack {
+                QueueView()
+                    .navigationTitle("Queue").navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { model.showQueue = false } } }
+            }
+            .presentationDetents([.large]).presentationDragIndicator(.visible)
+            .presentationBackground(Theme.bg).presentationCornerRadius(18).preferredColorScheme(.dark)
+        }
         .sheet(item: $model.safariURL) { url in SafariView(url: url).ignoresSafeArea() }
     }
 
@@ -48,11 +57,26 @@ struct RootView: View {
         NavigationStack(path: Binding(get: { model.paths[tab] ?? [] }, set: { model.paths[tab] = $0 })) {
             content()
                 .background(Theme.bg.ignoresSafeArea())
-                .modifier(TabStatusBarBackdrop(enabled: tab != .home))   // Home applies its own
+                .modifier(TabStatusBarBackdrop(enabled: tab == .search))   // Home applies its own; Library/Playlists/Settings have a large-title nav bar
+                .modifier(MiniPlayerClearance())
                 .routeDestinations()
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) { MiniPlayerBar() }
+        // The mini player floats above the tab bar. A `.safeAreaInset` on the NavigationStack did not reach the
+        // scroll views on device (Home's last row and the artist bio stayed under the bar), so instead every page,
+        // root and pushed, reserves the room itself via `MiniPlayerClearance`.
+        .overlay(alignment: .bottom) { MiniPlayerBar() }
         .id(model.profileGeneration)
+    }
+}
+
+/// Empty room at the bottom of a page for the floating mini player (its height plus its bottom padding and a gap),
+/// only while something is loaded. Applied inside the NavigationStack to every root and pushed page.
+struct MiniPlayerClearance: ViewModifier {
+    @Environment(PlayerEngine.self) private var player
+    func body(content: Content) -> some View {
+        content.safeAreaInset(edge: .bottom, spacing: 0) {
+            if player.queue.current != nil { Color.clear.frame(height: Metrics.miniHeight + 12) }
+        }
     }
 }
 
@@ -104,6 +128,7 @@ extension View {
                 }
             }
             .background(Theme.bg.ignoresSafeArea())
+            .modifier(MiniPlayerClearance())
         }
     }
 

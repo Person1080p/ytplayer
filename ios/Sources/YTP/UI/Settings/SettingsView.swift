@@ -108,7 +108,8 @@ extension View {
             .scrollContentBackground(.hidden).background(Theme.bg)
             .scrollDismissesKeyboard(.interactively)
             .tint(Theme.accent)
-            .simultaneousGesture(TapGesture().onEnded { dismissKeyboard() })
+            // No tap gesture on the list: on iOS it swallows the taps meant for NavigationLink rows and buttons
+            // (the round-4 build's rows were unclickable). Scrolling and the keyboard's Done button dismiss instead.
             .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()

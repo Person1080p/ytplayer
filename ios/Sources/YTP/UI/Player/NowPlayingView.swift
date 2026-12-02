@@ -101,7 +101,7 @@ struct NowPlayingView: View {
             Spacer()
             Button {
                 withAnimation(NowPlayingPanel.toggleAnimation) { model.nowPlayingOpen = false }
-                model.tab = .queue
+                model.showQueue = true
             } label: {
                 Image(systemName: "list.bullet").font(.system(size: 22)).foregroundStyle(Theme.text).frame(width: 40, height: 40)
             }.buttonStyle(.plain).accessibilityLabel("Queue")

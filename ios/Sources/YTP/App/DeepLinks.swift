@@ -18,6 +18,7 @@ enum Route: Hashable {
 /// What a URL asks the app to do. Pure, so it is easy to reason about.
 enum DeepLinkAction: Equatable {
     case tab(AppModel.Tab)
+    case queue
     case push(AppModel.Tab, Route)
     case search(q: String, tab: String?)
     case library(importOpen: Bool)
@@ -65,10 +66,10 @@ enum DeepLink {
         case "browse":
             guard let id = tail else { return nil }
             return .push(.home, .browse(id: id, params: query["params"], title: query["title"]))
-        case "queue": return .tab(.queue)
+        case "queue": return .queue
         case "playlists":
-            if let t = tail, let n = Int(t) { return .push(.library, .playlist(id: n)) }
-            return .push(.library, .playlists)
+            if let t = tail, let n = Int(t) { return .push(.playlists, .playlist(id: n)) }
+            return .tab(.playlists)
         case "spotify":
             guard let id = tail else { return nil }
             return .push(.library, .spotify(id: id))

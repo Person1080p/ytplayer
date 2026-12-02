@@ -88,3 +88,17 @@ public enum HomePaging {
         viewport > 0 && contentBottom - viewport < viewport * triggerDistance
     }
 }
+
+/// What the bottom of Home shows. Pure, so the end-of-feed rules are testable.
+public enum HomeFooter: Equatable, Sendable {
+    case none, loadingMore, retry, end
+
+    /// `end` only once the feed has loaded, has shelves, has no continuation, and nothing is in flight or failed.
+    public static func state(loadedOnce: Bool, loading: Bool, loadingMore: Bool, moreFailed: Bool,
+                             hasContinuation: Bool, hasFeed: Bool, failed: Bool) -> HomeFooter {
+        if loadingMore { return .loadingMore }
+        if moreFailed { return .retry }
+        if loadedOnce, !loading, !failed, hasFeed, !hasContinuation { return .end }
+        return .none
+    }
+}

@@ -32,9 +32,11 @@ struct SearchRequest: Equatable {
 @MainActor
 @Observable
 final class AppModel {
-    enum Tab: Hashable, CaseIterable { case home, search, queue, library, settings }
+    enum Tab: Hashable, CaseIterable { case home, search, library, playlists, settings }
 
     var tab: Tab = .home
+    /// The Queue sheet (Now Playing button, mini player long-press, `ytp://queue`).
+    var showQueue = false
     var paths: [Tab: [Route]] = [:]
     var toast: String?
     /// Resting state of Now Playing. The live drag position lives in `NowPlayingPanel` (not here), so a drag
@@ -243,6 +245,7 @@ final class AppModel {
     func run(_ action: DeepLinkAction) {
         switch action {
         case .tab(let t): tab = t
+        case .queue: showQueue = true
         case .push(let t, let route):
             tab = t
             paths[t, default: []].append(route)

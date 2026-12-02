@@ -39,6 +39,9 @@ struct MiniPlayerBar: View {
             .modifier(NowPlayingDragGesture(startOpen: false, simultaneous: true) { dx in
                 if dx < -50 { player.next() } else if dx > 50 { player.previous() }
             })
+            .contextMenu {
+                Button { model.showQueue = true } label: { Label("Show queue", systemImage: "list.bullet") }
+            }
             .padding(.horizontal, 6).padding(.bottom, 4)
             .accessibilityElement(children: .contain)
             .accessibilityHint("Opens Now Playing")

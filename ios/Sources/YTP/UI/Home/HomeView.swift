@@ -27,7 +27,7 @@ final class HomeModel {
     /// Called by the view's `.task`. Coming back to Home (from a pushed page or another tab) re-runs the task; a feed
     /// that already loaded for the same key is kept as is, with its pages and the scroll position.
     func appeared(key: String, youtubeOn: Bool) async {
-        if key == loadedKey, loadedOnce, failure == nil { return }
+        if key == loadedKey, loadedOnce, failure == nil { recheckSoon(); return }
         loadedKey = key
         await load(refresh: false, youtubeOn: youtubeOn)
     }
@@ -67,7 +67,23 @@ final class HomeModel {
         if gen == generation {
             loading = false
             loadedOnce = true
+            recheckSoon()
         }
+    }
+
+    /// Re-checks the trigger with the last known geometry after the layout had a moment to account for new content
+    /// (a page that finished, a first page shorter than the screen, a revisit). Single-flight and token guards in
+    /// `checkPaging` keep this from looping.
+    func recheckSoon() {
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(300))
+            self.checkPaging()
+        }
+    }
+
+    var footerState: HomeFooter {
+        HomeFooter.state(loadedOnce: loadedOnce, loading: loading, loadingMore: loadingMore, moreFailed: moreFailed,
+                         hasContinuation: continuation != nil, hasFeed: hasShelves, failed: failure != nil)
     }
 
     func loadMore() async {
@@ -82,7 +98,7 @@ final class HomeModel {
                 loadingMore = false
                 // A page with no drawable shelves doesn't change the content height, so no new geometry arrives:
                 // re-check with the last one (the token changed, and an empty feed page ends paging, so this never loops).
-                if addedNothing { Task { self.checkPaging() } }
+                if addedNothing { recheckSoon() }
             }
         }
         do {
@@ -95,6 +111,7 @@ final class HomeModel {
                 sections.appendFeed(feed.shelves)
                 continuation = feed.continuation
                 addedNothing = sections.feed.count == before
+                if !addedNothing { recheckSoon() }
             }
         } catch {
             if gen == generation, let f = LoadFailure.from(error) { moreFailed = true; moreError = f.message }
@@ -135,11 +152,17 @@ private struct HomeBottomKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
+private struct HomeViewportKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
 /// Home, "Listen now" (spec-ui 4.1).
 struct HomeView: View {
     @Environment(AppModel.self) private var model
     @State private var home = HomeModel()
     @State private var viewport: CGFloat = 0
+    @State private var contentBottom: CGFloat = 0
 
     var body: some View {
         ScrollView {
@@ -168,12 +191,25 @@ struct HomeView: View {
                 Color.clear.preference(key: HomeBottomKey.self, value: g.frame(in: .named("homeScroll")).maxY)
             })
         }
+        // Both numbers are in the "homeScroll" space (the ScrollView's own frame, content moving with the scroll):
+        // the content's bottom, and the bottom of the ScrollView's visible area. The reader sits in the background of
+        // the ScrollView, which respects the safe area, so with the mini-player clearance the visible bottom is the edge
+        // above the mini player, not the screen edge.
+        .background(GeometryReader { g in
+            Color.clear.preference(key: HomeViewportKey.self, value: g.frame(in: .named("homeScroll")).maxY)
+        })
         .coordinateSpace(name: "homeScroll")
-        .background(GeometryReader { g in Color.clear.onAppear { viewport = g.size.height }.onChange(of: g.size.height) { _, h in viewport = h } })
+        .onPreferenceChange(HomeViewportKey.self) { v in
+            viewport = v
+            Task { @MainActor in home.scrolled(contentBottom: contentBottom, viewport: v) }
+        }
         .onPreferenceChange(HomeBottomKey.self) { bottom in
-            // The only paging trigger: the end of the content is within HomePaging.triggerDistance screens.
+            contentBottom = bottom
+            // The paging trigger: the end of the content is within HomePaging.triggerDistance screens.
             Task { @MainActor in home.scrolled(contentBottom: bottom, viewport: viewport) }
         }
+        .onChange(of: home.loading) { _, now in if !now { home.recheckSoon() } }
+        .onAppear { home.recheckSoon() }
         .refreshable { await home.load(refresh: true, youtubeOn: model.youtubeOn) }
         .statusBarBackdrop()
         .navigationBarTitleDisplayMode(.inline)
@@ -232,6 +268,17 @@ struct HomeView: View {
 
     @ViewBuilder private var footer: some View {
         if home.loadingMore { Spinner().frame(maxWidth: .infinity, minHeight: 44) }
+        if home.footerState == .end {
+            VStack(spacing: 6) {
+                Label("You're all caught up", systemImage: "checkmark.circle")
+                    .font(.ytp(14)).foregroundStyle(Theme.muted)
+                Button("Refresh") { Task { await home.load(refresh: true, youtubeOn: model.youtubeOn) } }
+                    .buttonStyle(LinkButtonStyle())
+                    .font(.ytp(13))
+            }
+            .frame(maxWidth: .infinity, minHeight: 60)
+            .padding(.vertical, 8)
+        }
         if home.moreFailed {
             HStack(spacing: 4) {
                 Text(home.moreError.isEmpty ? "Couldn't load more." : "Couldn't load more: \(home.moreError)").foregroundStyle(Theme.muted)
