@@ -133,6 +133,7 @@ struct HomeView: View {
                         .padding(.bottom, 12)
                 }
                 if tokenProblem { tokenNote.padding(.bottom, 12) }
+                RestoreBackupCard()
                 ForEach(Array(home.discover.enumerated()), id: \.offset) { _, shelf in
                     ShelfView(title: shelf.title, items: shelf.items, rows: shelf.rows)
                 }

@@ -54,6 +54,13 @@ fi
 # Only the bundle id from xtool.yml is needed (framework bundle ids derive from it).
 BUNDLE_ID=$(awk '/^bundleID:/ {print $2}' xtool.yml)
 
+# Version stamp: the build number is the commit count (+1 for uncommitted changes), so every IPA is newer than
+# the last one and installers update in place. The date is the commit's, so the IPA stays deterministic.
+BUILD=$(git rev-list --count HEAD)
+COMMIT=$(git rev-parse --short HEAD)
+if [[ -n "$(git status --porcelain -- . 2>/dev/null)" ]]; then BUILD=$((BUILD + 1)); COMMIT="$COMMIT+"; fi
+BUILT_AT=$(git log -1 --format=%ct)   # epoch seconds, as the Settings version line expects
+
 python3 -I scripts/repack_ipa.py \
   --ipa xtool/YTP.ipa \
   --out xtool/YTP.ipa \
@@ -62,4 +69,8 @@ python3 -I scripts/repack_ipa.py \
   --ytdlp "$VENDOR/yt-dlp-$YTDLP_VERSION.zip" \
   --certifi "$VENDOR/$CERTIFI_FILE" \
   --app-src Python/app \
-  --bundle-id "$BUNDLE_ID"
+  --bundle-id "$BUNDLE_ID" \
+  --short-version "1.0.$BUILD" \
+  --build-number "$BUILD" \
+  --commit "$COMMIT" \
+  --built-at "$BUILT_AT"

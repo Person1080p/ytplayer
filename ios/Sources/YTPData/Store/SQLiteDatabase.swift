@@ -62,7 +62,7 @@ public final class SQLiteDatabase: @unchecked Sendable {
     private let lock = NSRecursiveLock()
 
     /// `path == nil` opens an in-memory database (tests).
-    public init(path: String?) throws {
+    public init(path: String?, wal: Bool = true) throws {
         var db: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
         let rc = sqlite3_open_v2(path ?? ":memory:", &db, flags, nil)
@@ -73,7 +73,7 @@ public final class SQLiteDatabase: @unchecked Sendable {
         }
         handle = db
         sqlite3_busy_timeout(db, 5000)
-        if path != nil { try execute("PRAGMA journal_mode = WAL") }
+        if path != nil, wal { try execute("PRAGMA journal_mode = WAL") }
         try execute("PRAGMA foreign_keys = ON")
     }
 
@@ -126,6 +126,11 @@ public final class SQLiteDatabase: @unchecked Sendable {
                 throw error
             }
         }
+    }
+
+    /// Runs `body` with the raw connection while holding the lock (the online backup API in `Backup/`).
+    func withHandle<T>(_ body: (OpaquePointer?) throws -> T) rethrows -> T {
+        try locked { try body(handle) }
     }
 
     // MARK: - Internals

@@ -210,6 +210,10 @@ final class AppModel {
     /// export fills that playlist in; anything else is imported into the library like Library → Import → Choose file.
     func openFile(_ url: URL) {
         guard let env = environment else { return }
+        if url.pathExtension.lowercased() == BackupFormat.fileExtension {
+            BackupRestoreCoordinator.shared.begin(url: url)
+            return
+        }
         let file: DocumentPicker.PickedFile
         do { file = try DocumentPicker.read(url) } catch {
             showError(error)

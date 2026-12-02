@@ -153,3 +153,12 @@ One command builds the sideloadable IPA:
 - **Signing**: nothing is signed by the repack. The app's ad-hoc `_CodeSignature` from xtool is stale after it, and KravaSign re-signs the app and every nested framework.
 - **Size** (2026-12-01): the xtool IPA is 11.0 MB; the repacked IPA is 19.5 MB, about 52 MB installed. Python.framework is 5.3 MB, the extension modules 15 MB (`_ssl`/`_hashlib` statically link OpenSSL), the stdlib 11 MB, and yt_dlp 13 MB.
 - **Runtime**: Python starts lazily on the first YouTube resolve, on one dedicated thread (16 MiB stack). yt-dlp's state lives in `Application Support/YTP/yt-dlp/` (`cache/`, `cookies.txt`, `update/<tag>/` + `update/current`). Settings → yt-dlp → "Update yt-dlp" downloads the latest release's `yt-dlp` zipapp, checks it against `SHA2-256SUMS`, and extracts it there. It is used from the next launch, and a broken update falls back to the bundled copy.
+
+## Version stamping (2026-12-02)
+- `scripts/package-ipa.sh` stamps the app's Info.plist during the repack (`repack_ipa.py --short-version/--build-number/--commit/--built-at`):
+  - `CFBundleVersion` = `git rev-list --count HEAD`, plus 1 when `ios/` has uncommitted changes;
+  - `CFBundleShortVersionString` = `1.0.<that number>`;
+  - `YTPCommit` = the short hash (`+` when dirty);
+  - `YTPBuiltAt` = the commit time in epoch seconds, which keeps the IPA deterministic.
+- Each IPA is newer than the previous one, so installers update in place. iOS still refuses an in-place update when the signing team or certificate changes, so KravaSign must sign with the same certificate and keep the bundle id `com.ytp.music`.
+- The source Info.plist keeps `1.0.0` / `1`: the stamp is applied only to the packaged copy.

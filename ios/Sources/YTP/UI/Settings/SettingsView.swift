@@ -25,6 +25,7 @@ struct SettingsView: View {
                     PlaybackPanel()
                     SettingsYtDlpSection()
                     ServerSyncSection()
+                    BackupSection()
                     RequestLogPanel()
                     VersionPanel().id("version")
                 }

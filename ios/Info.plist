@@ -8,11 +8,24 @@
 		<string>com.ytp.lastfm-sync</string>
 		<string>com.ytp.cache-purge</string>
 		<string>com.ytp.sync</string>
+		<string>com.ytp.backup</string>
 	</array>
 	<key>CFBundleDisplayName</key>
 	<string>YTP Music</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>YTP Music backup</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.ytp.music.backup</string>
+			</array>
+		</dict>
 		<dict>
 			<key>CFBundleTypeName</key>
 			<string>Playlist or library export</string>
@@ -56,6 +69,26 @@
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>YTP Music connects to your YTP server and your Plex or Jellyfin server on your local network.</string>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.zip-archive</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>YTP Music backup</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.ytp.music.backup</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>ytpbackup</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

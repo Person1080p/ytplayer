@@ -11,6 +11,7 @@ enum BackgroundJobs {
     static let lastfmSync = "com.ytp.lastfm-sync"
     static let cachePurge = "com.ytp.cache-purge"
     static let serverSync = "com.ytp.sync"
+    static let backup = "com.ytp.backup"
 
     private final class TaskBox: @unchecked Sendable {
         let task: BGTask
@@ -33,6 +34,9 @@ enum BackgroundJobs {
             // Probe and sync, no new cache transfers.
             run(task, reschedule: { scheduleServerSync() }) { env in await env.sync.setForeground(false); await env.sync.trigger(.background) }
         }
+        scheduler.register(forTaskWithIdentifier: backup, using: nil) { task in
+            run(task, reschedule: { scheduleBackup() }) { _ in await BackupManager.shared.autoBackupIfDue() }
+        }
     }
 
     private static func run(_ task: BGTask, reschedule: @escaping @Sendable () -> Void,
@@ -51,6 +55,17 @@ enum BackgroundJobs {
         scheduleLastfm()
         scheduleCachePurge()
         scheduleServerSync()
+        scheduleBackup()
+    }
+
+    /// Daily automatic backup (a processing task, so iOS can give it a longer window); only when the user turned it on.
+    static func scheduleBackup() {
+        guard UserDefaults.standard.bool(forKey: "backup.auto") else { return }
+        let r = BGProcessingTaskRequest(identifier: backup)
+        r.requiresNetworkConnectivity = false
+        r.requiresExternalPower = false
+        r.earliestBeginDate = Date(timeIntervalSinceNow: 24 * 3600)
+        try? BGTaskScheduler.shared.submit(r)
     }
 
     static func scheduleServerSync() {

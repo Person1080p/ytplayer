@@ -22,6 +22,7 @@ struct YTPApp: App {
                 Task { await AppEnvironment.shared.sync.setForeground(true); await AppEnvironment.shared.sync.trigger(.resume) }
             case .background:
                 BackgroundJobs.scheduleAll()
+                Task { await BackupManager.shared.autoBackupIfDue() }
                 Task { await AppEnvironment.shared.sync.setForeground(false) }
             default: break
             }

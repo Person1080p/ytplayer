@@ -170,6 +170,24 @@ def write_ipa(stage, out):
     os.replace(tmp, out)
 
 
+def stamp_version(app, a):
+    """Write the version, build number and commit into the app's Info.plist (keeps xtool's plist format)."""
+    stamps = {'CFBundleShortVersionString': a.short_version, 'CFBundleVersion': a.build_number,
+              'YTPCommit': a.commit, 'YTPBuiltAt': a.built_at}
+    stamps = {k: v for k, v in stamps.items() if v is not None and v != ''}
+    if not stamps:
+        return
+    path = os.path.join(app, 'Info.plist')
+    with open(path, 'rb') as fh:
+        raw = fh.read()
+    fmt = plistlib.FMT_BINARY if raw.startswith(b'bplist') else plistlib.FMT_XML
+    p = plistlib.loads(raw)
+    p.update(stamps)
+    with open(path, 'wb') as fh:
+        fh.write(plistlib.dumps(p, fmt=fmt, sort_keys=True))
+    log('stamped ' + ', '.join(f'{k}={v}' for k, v in stamps.items()))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--ipa', required=True)
@@ -180,6 +198,10 @@ def main():
     ap.add_argument('--certifi', required=True)
     ap.add_argument('--app-src', required=True)
     ap.add_argument('--bundle-id', required=True)
+    ap.add_argument('--short-version', help='CFBundleShortVersionString to stamp, e.g. 1.0.46')
+    ap.add_argument('--build-number', help='CFBundleVersion to stamp; must rise with every build so installers update in place')
+    ap.add_argument('--commit', help='YTPCommit shown on the Settings version line')
+    ap.add_argument('--built-at', type=int, help='YTPBuiltAt in epoch seconds; the commit time keeps the IPA deterministic')
     a = ap.parse_args()
 
     if sys.version_info[:2] != (3, 13):
@@ -197,6 +219,7 @@ def main():
     if len(apps) != 1:
         raise SystemExit(f'expected one .app in Payload, got {apps}')
     app = os.path.join(a.stage, 'Payload', apps[0])
+    stamp_version(app, a)
 
     xc = a.xcframework
     slice_dir = os.path.join(xc, 'ios-arm64')
