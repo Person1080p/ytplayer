@@ -27,6 +27,20 @@ struct SpotifyPlaylistView: View {
             .padding(.horizontal, Metrics.page).padding(.bottom, 16)
         }
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                if let p = playlist {
+                    Menu {
+                        Button { sync(p) } label: { Label(syncing ? "Syncing…" : loading ? "Loading list…" : "Sync now", systemImage: "arrow.triangle.2.circlepath") }
+                            .disabled(syncing || loading)
+                        Button { model.openPicker(p.tracks) } label: { Label("Save a copy", systemImage: "plus.square.on.square") }
+                            .disabled(p.tracks.isEmpty)
+                        if let url = URL(string: link) { Link(destination: url) { Label("Open in Spotify", systemImage: "link") } }
+                    } label: { Image(systemName: "ellipsis.circle") }.accessibilityLabel("More")
+                }
+            }
+        }
+        .scrollDismissesKeyboard(.interactively)
         .task { await load(refresh: false) }
         .onChange(of: chosic) { _, open in
             if open { model.awaitingSpotifyExport = id } else if model.awaitingSpotifyExport == id { model.awaitingSpotifyExport = nil }
@@ -55,9 +69,6 @@ struct SpotifyPlaylistView: View {
         if let note = p.note, !note.isEmpty { Notice(note) }
         FlowRow {
             PlayActions(tracks: p.tracks)
-            Button("Save a copy") { model.openPicker(p.tracks) }.buttonStyle(.pill()).disabled(p.tracks.isEmpty)
-            Button(syncing ? "Syncing…" : loading ? "Loading list…" : "Sync now") { sync(p) }.buttonStyle(.pill()).disabled(syncing || loading)
-            if let url = URL(string: link) { Link(destination: url) { Label("Open in Spotify", systemImage: "link") }.buttonStyle(.pill()) }
         }
         if chosic { chosicBox }
         if p.tracks.isEmpty && !loading { MutedText("This playlist is empty on Spotify.", size: 14) }

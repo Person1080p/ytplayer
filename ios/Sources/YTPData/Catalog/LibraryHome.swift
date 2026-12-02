@@ -48,7 +48,7 @@ extension MusicCatalog {
             shelf("More by \(Self.firstListedArtist(artist))", Array(more.prefix(20)))
         }
         for s in await hub.planner.libraries() {
-            let title = s == .local ? "From your music folder" : "From \(s.sourceId.displayName)"
+            let title = s == .local ? HomeSections.folderTitle : "From \(s.sourceId.displayName)"
             shelf(title, hub.randomTracks(s, 20))
         }
         return shelves.nonEmptyShelves

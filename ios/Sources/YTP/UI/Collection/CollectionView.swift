@@ -38,7 +38,7 @@ struct CollectionView: View {
                     Button("Couldn't load more episodes. Try again") { Task { await more() } }.buttonStyle(LinkButtonStyle())
                 }
             }
-            .padding(.horizontal, Metrics.page).padding(.bottom, 16)
+            .padding(.horizontal, Metrics.page).padding(.bottom, 24)
         }
         .navigationBarTitleDisplayMode(.inline)
         .task(id: id) { await load() }

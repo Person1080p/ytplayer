@@ -12,6 +12,7 @@ enum Route: Hashable {
     case playlists
     case playlist(id: Int)
     case spotify(id: String)
+    case settings(SettingsPage)
 }
 
 /// What a URL asks the app to do. Pure, so it is easy to reason about.

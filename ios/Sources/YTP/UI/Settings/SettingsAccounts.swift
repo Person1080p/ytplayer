@@ -4,60 +4,76 @@ import YTPCore
 
 // MARK: - YouTube Music (4.8.2)
 
-struct YouTubePanel: View {
+struct YouTubePage: View {
     @Environment(AppModel.self) private var model
     @State private var refreshing = false
-    @State private var pasteOpen = false
+    @State private var confirmSignOut = false
 
     private var auth: YouTubeAuthState { model.status.ytmusic }
 
     var body: some View {
-        Panel("YouTube Music", dot: !model.youtubeOn ? .off : auth.authenticated ? .ok : .warn) {
+        List {
             if !model.youtubeOn {
-                MutedText("YouTube is turned off in Audio sources above, so the app doesn't use YouTube Music: search, the home feed and radio come from your libraries.")
-                if auth.authenticated {
-                    (Text("Signed in as ") + Text(auth.account ?? "").bold() + Text(" (not used while off).")).font(.ytp(13)).foregroundStyle(Theme.muted)
-                    Button("Sign out") { signOut() }.buttonStyle(.pill(.danger, small: true))
+                SettingsGroup(footer: "YouTube is off in Audio sources, so the app doesn't use YouTube Music.") {
+                    if auth.authenticated {
+                        LabeledContent("Account", value: auth.account ?? "Signed in")
+                        SettingsNote("Not used while YouTube is off.")
+                    }
                 }
             } else {
-                MutedText("Search, radio and public playlists work without an account. Signing in adds your personalised home feed, liked songs import, and reporting plays to your YouTube history.")
-                if auth.authenticated { signedIn } else { signedOut }
-                MutedText("Your sign-in is stored only on this device.", size: 12)
+                SettingsGroup("Account", footer: "Your sign-in is stored only on this device.",
+                              info: "Search, radio and public playlists work without an account. Signing in adds your personalised home feed, liked songs import, and reporting plays to your YouTube history.") {
+                    if auth.authenticated { signedIn } else { signedOutRows }
+                }
+                if !auth.authenticated {
+                    SettingsGroup("Or paste a cookie") {
+                        DisclosureGroup("Paste a cookie (e.g. from another computer)") {
+                            CookiePasteForm { account in
+                                model.showToast("Signed in as \(account)")
+                                Task { await model.refreshStatus() }
+                            }.padding(.vertical, 6)
+                        }
+                    }
+                }
             }
+            if auth.authenticated {
+                Section {
+                    Button("Sign out", role: .destructive) { confirmSignOut = true }
+                }
+                .listRowBackground(Theme.bg2)
+            }
+        }
+        .settingsPage("YouTube Music")
+        .confirmationDialog("Sign out of YouTube Music on this device?", isPresented: $confirmSignOut, titleVisibility: .visible) {
+            Button("Sign out", role: .destructive) { signOut() }
+            Button("Cancel", role: .cancel) {}
         }
     }
 
     @ViewBuilder private var signedIn: some View {
-        if model.status.profile.active == .fresh {
-            Text("Not used right now — Fresh start is on, so YouTube sees a brand-new anonymous listener.").font(.ytp(13)).foregroundStyle(Theme.warn)
-        }
         let checked = auth.syncedAt.map { " · checked \(Format.ago($0, now: Int(Date().timeIntervalSince1970)))" } ?? ""
-        let origin = auth.source == "webview" ? " · kept fresh from the sign-in web view\(checked)" : " · from a pasted cookie"
-        (Text("Signed in as ") + Text(auth.account ?? "").bold() + Text(origin)).font(.ytp(13)).foregroundStyle(Theme.text)
-        if auth.expiredSince != nil {
-            Text("The sign-in has expired. Sign in again.").font(.ytp(13)).foregroundStyle(Theme.danger)
+        let origin = auth.source == "webview" ? "Kept fresh from the sign-in web view\(checked)" : "From a pasted cookie"
+        LabeledContent("Signed in as", value: auth.account ?? "")
+        SettingsNote(origin)
+        if model.status.profile.active == .fresh {
+            SettingsNote("Not used right now: Fresh start is on.", .warn)
         }
-        if let e = auth.syncError, !e.isEmpty { Text("Couldn't refresh the sign-in (\(e)). That's fine while it keeps working: the saved sign-in is still used.").font(.ytp(12)).foregroundStyle(Theme.muted) }
-        FlowRow {
-            if auth.expiredSince != nil {
-                Button("Sign in with Google") { model.showSignIn = true }.buttonStyle(.pill(.primary, small: true))
+        if auth.expiredSince != nil {
+            SettingsNote("The sign-in has expired. Sign in again.", .danger)
+            Button("Sign in with Google") { model.showSignIn = true }
+        }
+        if auth.source == "webview" {
+            Button(refreshing ? "Refreshing…" : "Refresh sign-in") { refresh() }.disabled(refreshing)
+        }
+        if let e = auth.syncError, !e.isEmpty {
+            SettingsDetails(title: "Refresh problem") {
+                SettingsNote("Couldn't refresh the sign-in (\(e)). That's fine while it keeps working: the saved sign-in is still used.")
             }
-            if auth.source == "webview" {
-                Button(refreshing ? "Refreshing…" : "Refresh sign-in") { refresh() }.buttonStyle(.pill(small: true)).disabled(refreshing)
-            }
-            Button("Sign out") { signOut() }.buttonStyle(.pill(.danger, small: true))
         }
     }
 
-    @ViewBuilder private var signedOut: some View {
-        Button("Sign in with Google") { model.showSignIn = true }.buttonStyle(.pill(.primary))
-        DisclosureGroup("Or paste a cookie instead (e.g. from another computer)", isExpanded: $pasteOpen) {
-            CookiePasteForm { account in
-                model.showToast("Signed in as \(account)")
-                Task { await model.refreshStatus() }
-            }.padding(.top, 8)
-        }
-        .font(.ytp(14)).foregroundStyle(Theme.muted).tint(Theme.accent)
+    @ViewBuilder private var signedOutRows: some View {
+        Button("Sign in with Google") { model.showSignIn = true }
     }
 
     private func refresh() {
@@ -81,61 +97,62 @@ struct YouTubePanel: View {
 
 // MARK: - Plex (4.8.3)
 
-struct PlexPanel: View {
+struct PlexPage: View {
     @Environment(AppModel.self) private var model
     @State private var waiting = false
     @State private var servers: [PlexServer] = []
     @State private var error: String?
-    @State private var manualOpen = false
     @State private var manualURL = ""
     @State private var manualToken = ""
     @State private var showServers = false
     @State private var auth = WebAuth()
     @State private var pollTask: Task<Void, Never>?
+    @State private var confirmDisconnect = false
 
     var body: some View {
         let info = model.status.plex
-        Panel("Plex / Plexamp", dot: info.connected ? .ok : .off) {
-            MutedText("When a track also exists in your Plex music library, it can play from Plex (lossless if your files are), in the order set in Audio sources.")
-            if info.connected {
-                Text(info.url ?? "").font(.ytp(13)).foregroundStyle(Theme.text)
-                FlowRow {
-                    if info.loggedIn { Button("Change server") { Task { await loadServers() } }.buttonStyle(.pill(small: true)) }
-                    Button("Disconnect") { Task { await AppEnvironment.shared.data.plex.disconnect(); await model.refreshStatus() } }
-                        .buttonStyle(.pill(.danger, small: true))
+        let manualReady = !manualURL.trimmingCharacters(in: .whitespaces).isEmpty && !manualToken.trimmingCharacters(in: .whitespaces).isEmpty
+        List {
+            SettingsGroup("Server", footer: "Songs also in your Plex library can play from Plex.",
+                          info: "When a track also exists in your Plex music library, it can play from Plex (lossless if your files are), in the order set in Audio sources.") {
+                if info.connected {
+                    LabeledContent("Connected", value: info.url ?? "")
+                    if info.loggedIn { Button("Change server") { Task { await loadServers() } } }
+                } else if !waiting && servers.isEmpty {
+                    Button("Sign in with Plex") { Task { await signIn() } }
                 }
-            } else if !waiting && servers.isEmpty {
-                Button("Sign in with Plex") { Task { await signIn() } }.buttonStyle(.pill(.primary))
+                if waiting { SettingsNote("Waiting for approval… If no window opened, open plex.tv.") }
+                if let error { SettingsNote(error, .danger) }
             }
-            if waiting { MutedText("Waiting for approval… If no window opened, open plex.tv.") }
-            if let error { ErrorLine(error) }
-            if showServers || (!servers.isEmpty && !info.connected) { serverList }
-            DisclosureGroup("Manual connection", isExpanded: $manualOpen) {
-                VStack(alignment: .leading, spacing: 8) {
-                    TextField("http://192.168.1.10:32400", text: $manualURL).ytpField().keyboardType(.URL)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    TextField("X-Plex-Token", text: $manualToken).ytpField().textInputAutocapitalization(.never).autocorrectionDisabled()
-                    Button("Connect") { connect(manualURL.trimmingCharacters(in: .whitespaces), manualToken.trimmingCharacters(in: .whitespaces)) }
-                        .buttonStyle(.pill(.primary)).disabled(manualURL.trimmingCharacters(in: .whitespaces).isEmpty || manualToken.trimmingCharacters(in: .whitespaces).isEmpty)
-                }.padding(.top, 8)
-            }
-            .font(.ytp(14)).foregroundStyle(Theme.muted).tint(Theme.accent)
-        }
-        .onDisappear { pollTask?.cancel() }
-    }
-
-    private var serverList: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(servers, id: \.clientIdentifier) { s in
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(s.name + (s.owned ? "" : " (shared)")).font(.ytp(15, .semibold)).foregroundStyle(Theme.text)
-                    ForEach(s.connections, id: \.uri) { c in
-                        let kind = c.relay ? "Relay" : c.local ? "Local" : "Remote"
-                        let shown = c.uri.replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: "")
-                        Button("\(kind) · \(String(shown.prefix(48)))") { connect(c.uri, s.accessToken) }.buttonStyle(.pill(small: true))
+            if showServers || (!servers.isEmpty && !info.connected) {
+                ForEach(servers, id: \.clientIdentifier) { s in
+                    SettingsGroup(s.name + (s.owned ? "" : " (shared)")) {
+                        ForEach(s.connections, id: \.uri) { c in
+                            let kind = c.relay ? "Relay" : c.local ? "Local" : "Remote"
+                            let shown = c.uri.replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: "")
+                            Button("\(kind) · \(String(shown.prefix(48)))") { connect(c.uri, s.accessToken) }
+                        }
                     }
                 }
             }
+            SettingsGroup("Manual connection") {
+                TextField("http://192.168.1.10:32400", text: $manualURL).formField(true)
+                TextField("X-Plex-Token", text: $manualToken).formField()
+                Button("Connect") { connect(manualURL.trimmingCharacters(in: .whitespaces), manualToken.trimmingCharacters(in: .whitespaces)) }
+                    .disabled(!manualReady)
+            }
+            if info.connected {
+                Section {
+                    Button("Disconnect", role: .destructive) { confirmDisconnect = true }
+                }
+                .listRowBackground(Theme.bg2)
+            }
+        }
+        .settingsPage("Plex")
+        .onDisappear { pollTask?.cancel() }
+        .confirmationDialog("Disconnect from Plex?", isPresented: $confirmDisconnect, titleVisibility: .visible) {
+            Button("Disconnect", role: .destructive) { Task { await AppEnvironment.shared.data.plex.disconnect(); await model.refreshStatus() } }
+            Button("Cancel", role: .cancel) {}
         }
     }
 
@@ -185,32 +202,44 @@ struct PlexPanel: View {
 
 // MARK: - Jellyfin (4.8.4)
 
-struct JellyfinPanel: View {
+struct JellyfinPage: View {
     @Environment(AppModel.self) private var model
     @State private var url = ""
     @State private var user = ""
     @State private var password = ""
     @State private var busy = false
     @State private var error: String?
+    @State private var confirmDisconnect = false
 
     var body: some View {
         let info = model.status.jellyfin
-        Panel("Jellyfin", dot: info.connected ? .ok : .off) {
-            MutedText("Like Plex: when a song is also in your Jellyfin music library, it can play from there (lossless if your files are).")
+        List {
             if info.connected {
-                (Text(info.serverName ?? "Jellyfin").bold() + Text(" as \(info.user ?? "") · \(info.url ?? "")")).font(.ytp(13)).foregroundStyle(Theme.text)
-                Button("Disconnect") { Task { await AppEnvironment.shared.data.jellyfin.disconnect(); await model.refreshStatus() } }
-                    .buttonStyle(.pill(.danger, small: true))
+                SettingsGroup("Connected", info: "Like Plex: when a song is also in your Jellyfin music library, it can play from there (lossless if your files are).") {
+                    LabeledContent("Server", value: info.serverName ?? "Jellyfin")
+                    LabeledContent("User", value: info.user ?? "")
+                    LabeledContent("Address", value: info.url ?? "")
+                }
+                Section {
+                    Button("Disconnect", role: .destructive) { confirmDisconnect = true }
+                }
+                .listRowBackground(Theme.bg2)
             } else {
-                TextField("Server URL, e.g. http://192.168.1.10:8096", text: $url).ytpField().keyboardType(.URL)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                TextField("Username", text: $user).ytpField().textInputAutocapitalization(.never).autocorrectionDisabled()
-                SecureField("Password", text: $password).ytpField()
-                if let error { ErrorLine(error) }
-                Button(busy ? "Connecting…" : "Connect") { connect() }.buttonStyle(.pill(.primary))
-                    .disabled(busy || url.trimmingCharacters(in: .whitespaces).isEmpty || user.trimmingCharacters(in: .whitespaces).isEmpty)
-                MutedText("The sign-in is stored only on this device.", size: 12)
+                SettingsGroup("Sign in", footer: "The sign-in is stored only on this device.",
+                              info: "Like Plex: when a song is also in your Jellyfin music library, it can play from there (lossless if your files are).") {
+                    TextField("Server URL, e.g. http://192.168.1.10:8096", text: $url).formField(true)
+                    TextField("Username", text: $user).formField()
+                    SecureField("Password", text: $password)
+                    if let error { SettingsNote(error, .danger) }
+                    Button(busy ? "Connecting…" : "Connect") { connect() }
+                        .disabled(busy || url.trimmingCharacters(in: .whitespaces).isEmpty || user.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
             }
+        }
+        .settingsPage("Jellyfin")
+        .confirmationDialog("Disconnect from Jellyfin?", isPresented: $confirmDisconnect, titleVisibility: .visible) {
+            Button("Disconnect", role: .destructive) { Task { await AppEnvironment.shared.data.jellyfin.disconnect(); await model.refreshStatus() } }
+            Button("Cancel", role: .cancel) {}
         }
     }
 
@@ -232,30 +261,44 @@ struct JellyfinPanel: View {
 
 // MARK: - Last.fm (4.8.6)
 
-struct LastFmPanel: View {
+struct LastFmPage: View {
     @Environment(AppModel.self) private var model
     @State private var key = ""
     @State private var secret = ""
     @State private var busy = false
     @State private var auth = WebAuth()
+    @State private var confirmDisconnect = false
 
     var body: some View {
         let info = model.status.lastfm
-        Panel("Last.fm", dot: info.connected ? .ok : .off) {
-            MutedText("Scrobbles what you listen to and adds Last.fm's similar tracks to recommendations and autoplay.")
+        List {
             if !info.configured {
-                MutedText("Create an API account at last.fm/api/account/create (callback URL: ytp://lastfm), then paste the key and secret.")
-                TextField("API key", text: $key).ytpField().textInputAutocapitalization(.never).autocorrectionDisabled()
-                SecureField("Shared secret", text: $secret).ytpField()
-                Button("Save") { save() }.buttonStyle(.pill(.primary))
-                    .disabled(key.trimmingCharacters(in: .whitespaces).isEmpty || secret.trimmingCharacters(in: .whitespaces).isEmpty)
+                SettingsGroup("API account", footer: "Create one at last.fm/api/account/create with callback ytp://lastfm.",
+                              info: "Scrobbles what you listen to and adds Last.fm's similar tracks to recommendations and autoplay. Create an API account at last.fm/api/account/create (callback URL: ytp://lastfm), then paste the key and secret.") {
+                    TextField("API key", text: $key).formField()
+                    SecureField("Shared secret", text: $secret)
+                    Button("Save") { save() }
+                        .disabled(key.trimmingCharacters(in: .whitespaces).isEmpty || secret.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
             } else if !info.connected {
-                Button(busy ? "Connecting…" : "Connect Last.fm") { connect() }.buttonStyle(.pill(.primary)).disabled(busy)
+                SettingsGroup(info: "Scrobbles what you listen to and adds Last.fm's similar tracks to recommendations and autoplay.") {
+                    Button(busy ? "Connecting…" : "Connect Last.fm") { connect() }.disabled(busy)
+                }
             } else {
-                (Text("Scrobbling as ") + Text(info.username ?? "").bold()).font(.ytp(14)).foregroundStyle(Theme.text)
-                Button("Disconnect") { Task { await AppEnvironment.shared.data.lastfm.disconnect(); await model.refreshStatus() } }
-                    .buttonStyle(.pill(small: true))
+                SettingsGroup("Account", footer: "Scrobbling and loves are in Playback & quality.",
+                              info: "Scrobbles what you listen to and adds Last.fm's similar tracks to recommendations and autoplay.") {
+                    LabeledContent("Scrobbling as", value: info.username ?? "")
+                }
+                Section {
+                    Button("Disconnect", role: .destructive) { confirmDisconnect = true }
+                }
+                .listRowBackground(Theme.bg2)
             }
+        }
+        .settingsPage("Last.fm")
+        .confirmationDialog("Disconnect from Last.fm?", isPresented: $confirmDisconnect, titleVisibility: .visible) {
+            Button("Disconnect", role: .destructive) { Task { await AppEnvironment.shared.data.lastfm.disconnect(); await model.refreshStatus() } }
+            Button("Cancel", role: .cancel) {}
         }
     }
 

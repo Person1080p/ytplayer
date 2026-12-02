@@ -44,7 +44,8 @@ private struct FilterKey: Hashable {
     var tick: Int
 }
 
-/// Library: liked tracks and imports (spec-ui 4.3).
+/// Library: liked tracks and imports (spec-ui 4.3). Large title, `.searchable`, one toolbar menu for the secondary
+/// actions; rows are artwork/title/artist with match actions in swipe + context menus.
 struct LibraryView: View {
     @Environment(AppModel.self) private var model
     @Environment(PlayerEngine.self) private var player
@@ -58,35 +59,43 @@ struct LibraryView: View {
 
     private let providers = [ImportProvider.local, ImportProvider.ytmusic, ImportProvider.lastfm, ImportProvider.spotify,
                              ImportProvider.deezer, ImportProvider.demus, ImportProvider.file, ImportProvider.lastfmSync]
-    private var filtering: Bool { !query.isEmpty || provider != nil || unmatchedOnly }
+    private var narrowed: Bool { provider != nil || unmatchedOnly }
+    private var filtering: Bool { !query.isEmpty || narrowed }
     private var playable: [Track] {
-        lib.entries.compactMap { $0.status == .unmatched || $0.status == .error ? nil : $0.track }
+        lib.entries.compactMap { isUnmatched($0) ? nil : $0.track }
     }
+    private func isUnmatched(_ e: LikedEntry) -> Bool { e.status == .unmatched || e.status == .error || e.track == nil }
     private var unmatchedCount: Int { lib.entries.filter { $0.status == .unmatched || $0.status == .error }.count }
     private var running: Bool { lib.jobs.contains { $0.status == .running } }
+    private var showEmpty: Bool { lib.loaded && lib.entries.isEmpty && !filtering && lib.failure == nil }
 
     var body: some View {
-        List {
-            header.plainRow()
-            if importOpen || (lib.loaded && lib.entries.isEmpty && !filtering) {
-                ImportPanel(onStarted: { model.libraryTick += 1 }).plainRow()
-            }
-            ForEach(lib.recentJobs) { JobCard(job: $0).plainRow(bottom: 8) }
-            filters.plainRow(bottom: 8)
-            actions.plainRow(bottom: 8)
-            if let f = lib.failure, !f.offline { ErrorLine(f.message).plainRow() }
-            if !lib.loaded { Spinner().plainRow() }
-            ForEach(lib.entries) { entry in
-                row(entry).plainRow()
-                    .swipeActions(edge: .trailing) {
-                        Button(role: .destructive) { remove(entry) } label: { Label("Remove", systemImage: "trash") }
-                        if entry.track != nil { Button { matchEntry = entry } label: { Label("Change match", systemImage: "arrow.triangle.2.circlepath") }.tint(Theme.accent2) }
+        // Layout: one List (so .searchable, refresh and swipe actions work); when the library is truly empty the
+        // list is replaced by a centred empty state, so nothing is height-sensitive.
+        Group {
+            if showEmpty {
+                VStack {
+                    ContentUnavailableView {
+                        Label("Your library is empty", systemImage: "heart.slash")
+                    } description: {
+                        Text("Import your liked songs from YouTube Music, Deezer, Last.fm or a file.")
+                    } actions: {
+                        Button("Import songs") { importOpen = true }.buttonStyle(.pill(.primary))
                     }
+                    ForEach(lib.recentJobs) { JobCard(job: $0).padding(.horizontal, Metrics.page).padding(.bottom, 8) }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                list
             }
         }
-        .pageList()
-        .refreshable { await lib.reload(filter: filter) }
-        .toolbar(.hidden, for: .navigationBar)
+        .background(Theme.bg)
+        .navigationTitle("Library")
+        .navigationBarTitleDisplayMode(.large)
+        .toolbarColorScheme(.dark, for: .navigationBar)
+        .toolbar { toolbarItems }
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Filter liked tracks")
+        .textInputAutocapitalization(.never).autocorrectionDisabled()
         .task(id: FilterKey(q: query, provider: provider, unmatched: unmatchedOnly, tick: model.libraryTick)) {
             if !query.isEmpty { try? await Task.sleep(nanoseconds: 200_000_000) }
             if Task.isCancelled { return }
@@ -96,6 +105,15 @@ struct LibraryView: View {
         .onChange(of: model.libraryImportOpen, initial: true) { _, open in
             if open { importOpen = true; model.libraryImportOpen = false }
         }
+        .sheet(isPresented: $importOpen) {
+            NavigationStack {
+                ImportPanel(jobs: lib.recentJobs, onStarted: { model.libraryTick += 1 })
+                    .navigationTitle("Import songs").navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { importOpen = false } } }
+            }
+            .presentationDetents([.large]).presentationDragIndicator(.visible)
+            .presentationBackground(Theme.bg).presentationCornerRadius(18).preferredColorScheme(.dark)
+        }
         .sheet(item: $matchEntry) { entry in
             MatchSheet(entry: entry) { model.libraryTick += 1 }
                 .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
@@ -103,89 +121,133 @@ struct LibraryView: View {
         }
     }
 
+    private var list: some View {
+        List {
+            header.plainRow(top: 4, bottom: 8)
+            ForEach(lib.recentJobs) { JobCard(job: $0).plainRow(bottom: 8) }
+            if let f = lib.failure, !f.offline { ErrorLine(f.message).plainRow() }
+            if !lib.loaded { Spinner().plainRow() }
+            else if lib.entries.isEmpty && filtering {
+                ContentUnavailableView.search.plainRow()
+            }
+            ForEach(lib.entries) { entry in
+                row(entry).plainRow()
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) { remove(entry) } label: { Label("Remove", systemImage: "trash") }
+                        Button { matchEntry = entry } label: { Label(matchLabel(entry), systemImage: "arrow.triangle.2.circlepath") }.tint(Theme.accent2)
+                    }
+                    .contextMenu { menu(entry) }
+            }
+        }
+        .pageList()
+        .scrollDismissesKeyboard(.interactively)
+        .refreshable { await lib.reload(filter: filter) }
+    }
+
     private var filter: LikedFilter {
         LikedFilter(provider: provider, status: unmatchedOnly ? .unmatched : nil, query: query.isEmpty ? nil : query)
     }
 
-    private var header: some View {
-        HStack(spacing: 8) {
-            PageTitle("Library")
-            Spacer()
-            NavigationLink(value: Route.playlists) { Label("Playlists", systemImage: "music.note.list") }.buttonStyle(.pill(small: true))
-            Button(importOpen ? "Hide import" : "Import…") { importOpen.toggle() }.buttonStyle(.pill(small: true))
-        }
-    }
+    // MARK: toolbar
 
-    private var filters: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(Theme.muted)
-                TextField("", text: $query, prompt: Text("Filter liked tracks").foregroundStyle(Theme.muted))
-                    .font(.ytp(15)).foregroundStyle(Theme.text).textInputAutocapitalization(.never).autocorrectionDisabled()
-            }.ytpField()
-            HStack(spacing: 8) {
-                Menu {
-                    Button("All sources") { provider = nil }
-                    ForEach(providers, id: \.self) { p in Button(ImportProvider.displayName(p)) { provider = p } }
-                } label: {
-                    Label(provider.map(ImportProvider.displayName) ?? "All sources", systemImage: "line.3.horizontal.decrease")
-                }.buttonStyle(.pill(small: true))
-                Button("Unmatched only") { unmatchedOnly.toggle() }.buttonStyle(.pill(unmatchedOnly ? .on : .ghost, small: true))
-                Spacer()
-            }
+    @ToolbarContentBuilder private var toolbarItems: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            NavigationLink(value: Route.playlists) { Image(systemName: "music.note.list") }.accessibilityLabel("Playlists")
         }
-    }
-
-    @ViewBuilder private var actions: some View {
-        FlowRow {
-            if !playable.isEmpty {
-                Button { Task { await player.play(tracks: playable, startingAt: 0) } } label: { Label("Play \(playable.count)", systemImage: "play.fill") }
-                    .buttonStyle(.pill(.primary, small: true))
-                Button { Task { await player.play(tracks: playable.shuffled(), startingAt: 0) } } label: { Label("Shuffle", systemImage: "shuffle") }
-                    .buttonStyle(.pill(small: true))
-                Button {
-                    Task { await player.enqueue(playable, at: .end) }
-                } label: { Label("Queue all", systemImage: "list.bullet") }.buttonStyle(.pill(small: true))
-            }
-            if unmatchedCount > 0 {
-                Button("Retry unmatched (\(unmatchedCount))") { retry() }
-                    .buttonStyle(.pill(small: true)).disabled(running || retrying)
-                    .accessibilityHint("Search again for tracks that didn't match (including ones whose lookup failed)")
-            }
-        }
-    }
-
-    @ViewBuilder private func row(_ e: LikedEntry) -> some View {
-        if let track = e.track, e.status != .unmatched, e.status != .error {
-            TrackRow(track: track, trailing: AnyView(HStack(spacing: 0) {
-                providerTag(e)
-                IconButton(symbol: "arrow.triangle.2.circlepath", label: "Change match", size: 15, tint: Theme.muted) { matchEntry = e }
-            })) {
-                let list = playable
-                let i = list.firstIndex(where: { $0.videoId == track.videoId }) ?? 0
-                Task { await player.play(tracks: list, startingAt: i) }
-            }
-        } else {
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(e.title).font(.ytp(15, .medium)).foregroundStyle(Theme.text.opacity(0.65)).lineLimit(1)
-                    (Text("\(e.artist) · ").foregroundStyle(Theme.muted)
-                     + Text(e.status == .error ? "lookup failed — retry" : "no match found").foregroundStyle(Theme.danger))
-                        .font(.ytp(13)).lineLimit(1)
+        ToolbarItem(placement: .topBarTrailing) {
+            Menu {
+                Button { importOpen = true } label: { Label("Import…", systemImage: "square.and.arrow.down") }
+                Button { Task { await player.enqueue(playable, at: .end) } } label: { Label("Queue all", systemImage: "list.bullet") }
+                    .disabled(playable.isEmpty)
+                if unmatchedCount > 0 {
+                    Button { retry() } label: { Label("Retry unmatched (\(unmatchedCount))", systemImage: "arrow.clockwise") }
+                        .disabled(running || retrying)
                 }
-                Spacer(minLength: 0)
-                Button("Find match") { matchEntry = e }.buttonStyle(.pill(small: true))
-                IconButton(symbol: "xmark", label: "Remove from library", size: 14, tint: Theme.muted) { remove(e) }
-            }
-            .padding(4).frame(minHeight: 60)
+                Divider()
+                Picker("Source", selection: $provider) {
+                    Text("All sources").tag(String?.none)
+                    ForEach(providers, id: \.self) { p in Text(ImportProvider.displayName(p)).tag(String?.some(p)) }
+                }
+                Toggle("Unmatched only", isOn: $unmatchedOnly)
+            } label: {
+                Image(systemName: narrowed ? "ellipsis.circle.fill" : "ellipsis.circle")
+            }.accessibilityLabel("More")
         }
     }
 
-    @ViewBuilder private func providerTag(_ e: LikedEntry) -> some View {
-        if UIDevice.current.userInterfaceIdiom == .pad {
-            Text(ImportProvider.displayName(e.provider) + (e.status == .manual ? " · ✓" : e.status == .deferred ? " · on play" : ""))
-                .font(.ytp(12)).foregroundStyle(Theme.muted)
+    // MARK: header
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(subtitle).font(.ytp(14)).foregroundStyle(Theme.muted)
+            HStack(spacing: 12) {
+                bigButton("Play", "play.fill", primary: true) { Task { await player.play(tracks: playable, startingAt: 0) } }
+                bigButton("Shuffle", "shuffle", primary: false) { Task { await player.play(tracks: playable.shuffled(), startingAt: 0) } }
+            }
         }
+    }
+
+    private var subtitle: String {
+        var parts = ["\(playable.count.formatted()) songs"]
+        if unmatchedCount > 0 { parts.append("\(unmatchedCount) unmatched") }
+        if let p = provider { parts.append(ImportProvider.displayName(p)) }
+        if unmatchedOnly { parts.append("unmatched only") }
+        return parts.joined(separator: " · ")
+    }
+
+    private func bigButton(_ title: String, _ symbol: String, primary: Bool, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: symbol).font(.ytp(16, .semibold))
+                .foregroundStyle(primary ? Color.white : Theme.accent)
+                .frame(maxWidth: .infinity).padding(.vertical, 12)
+                .background(RoundedRectangle(cornerRadius: 12).fill(primary ? Theme.accent : Theme.bg3))
+        }
+        .buttonStyle(.plain).disabled(playable.isEmpty).opacity(playable.isEmpty ? 0.4 : 1)
+    }
+
+    // MARK: rows
+
+    private func matchLabel(_ e: LikedEntry) -> String {
+        isUnmatched(e) ? (model.youtubeOn ? "Find on YouTube" : "Find match") : "Match again"
+    }
+
+    @ViewBuilder private func menu(_ e: LikedEntry) -> some View {
+        if let t = e.track, !isUnmatched(e) {
+            Button { Task { await player.play(tracks: playable, startingAt: playable.firstIndex(where: { $0.videoId == t.videoId }) ?? 0) } } label: { Label("Play", systemImage: "play") }
+            Button { model.openMenu(t) } label: { Label("Track options…", systemImage: "ellipsis.circle") }
+        }
+        Button { matchEntry = e } label: { Label(matchLabel(e), systemImage: "arrow.triangle.2.circlepath") }
+        Button(role: .destructive) { remove(e) } label: { Label("Remove from library", systemImage: "trash") }
+    }
+
+    private func row(_ e: LikedEntry) -> some View {
+        let unmatched = isUnmatched(e)
+        let active = !unmatched && player.queue.current?.track.videoId == e.track?.videoId
+        return HStack(spacing: 12) {
+            CoverView(src: e.track?.thumbnail, size: 48, videoId: e.track?.videoId)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(e.track?.title ?? e.title).font(.ytp(15, .medium)).lineLimit(1)
+                    .foregroundStyle(active ? Theme.accent : unmatched ? Theme.text.opacity(0.65) : Theme.text)
+                Text(e.track?.artist ?? e.artist).font(.ytp(13)).foregroundStyle(Theme.muted).lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            if unmatched {
+                Text(e.status == .error ? "Retry" : "No match").font(.ytp(11, .semibold)).foregroundStyle(Theme.danger)
+                    .padding(.horizontal, 8).padding(.vertical, 3).background(Capsule().fill(Theme.danger.opacity(0.15)))
+            } else if UIDevice.current.userInterfaceIdiom == .pad {
+                Text(ImportProvider.displayName(e.provider) + (e.status == .manual ? " · ✓" : e.status == .deferred ? " · on play" : ""))
+                    .font(.ytp(12)).foregroundStyle(Theme.muted)
+            }
+        }
+        .padding(4).frame(minHeight: 60).contentShape(Rectangle())
+        .onTapGesture {
+            if unmatched { matchEntry = e; return }
+            let list = playable
+            let i = list.firstIndex(where: { $0.videoId == e.track?.videoId }) ?? 0
+            Task { await player.play(tracks: list, startingAt: i) }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
     }
 
     private func remove(_ e: LikedEntry) {

@@ -1,54 +1,330 @@
 #if os(iOS)
 import SwiftUI
 import YTPCore
+import YTPData
 import YTPYouTube
 
-/// Settings (spec-ui 4.8): KEEP/ADAPT panels in the iOS order. DROP: Tailscale, This device, yt-dlp (the playback
-/// engine has no updatable extractor), the request log is not built.
-struct SettingsView: View {
-    @Environment(AppModel.self) private var model
+// MARK: - Shared settings kit
+
+/// A grouped-list section with the dark row background, an optional ⓘ popover and one short footer line.
+struct SettingsGroup<Content: View>: View {
+    var title: String?
+    var footer: String?
+    var info: String?
+    @ViewBuilder let content: Content
+
+    init(_ title: String? = nil, footer: String? = nil, info: String? = nil, @ViewBuilder content: () -> Content) {
+        self.title = title; self.footer = footer; self.info = info; self.content = content()
+    }
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    PageTitle("Settings")
-                    SourcesPanel().id("sources")
-                    YouTubePanel()
-                    PlexPanel()
-                    JellyfinPanel().id("jellyfin")
-                    FolderPanel().id("music-folder")
-                    LastFmPanel()
-                    SpotifyInfoPanel().id("spotify")
-                    DeezerPanel()
-                    FreshPanel()
-                    PlaybackPanel()
-                    SettingsYtDlpSection()
-                    ServerSyncSection()
-                    BackupSection()
-                    RequestLogPanel()
-                    VersionPanel().id("version")
+        Section {
+            content
+        } header: {
+            if title != nil || info != nil {
+                HStack(spacing: 6) {
+                    if let title { Text(title) }
+                    if let info { InfoButton(text: info) }
                 }
-                .padding(.horizontal, Metrics.page).padding(.bottom, 16)
+                .textCase(nil)
             }
+        } footer: {
+            if let footer { Text(footer) }
+        }
+        .listRowBackground(Theme.bg2)
+    }
+}
+
+/// ⓘ button that opens a short explanation in a popover (a small sheet-like bubble on iPhone).
+struct InfoButton: View {
+    let text: String
+    @State private var shown = false
+
+    var body: some View {
+        Button { shown = true } label: {
+            Image(systemName: "info.circle").font(.system(size: 14)).foregroundStyle(Theme.muted)
+                .frame(width: 28, height: 28).contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel("More information")
+        .popover(isPresented: $shown) {
+            Text(text).font(.ytp(14)).foregroundStyle(Theme.text).fixedSize(horizontal: false, vertical: true)
+                .padding(16).frame(width: 300, alignment: .leading)
+                .presentationCompactAdaptation(.popover)
+                .background(Theme.bg2)
+        }
+    }
+}
+
+/// Compact status / error line: caption size, secondary colour unless tinted.
+struct SettingsNote: View {
+    enum Tone { case plain, warn, danger }
+    let text: String
+    var tone: Tone = .plain
+    init(_ text: String, _ tone: Tone = .plain) { self.text = text; self.tone = tone }
+    var body: some View {
+        Text(text).font(.footnote)
+            .foregroundStyle(tone == .warn ? Theme.warn : tone == .danger ? Theme.danger : Theme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// Collapsible "Details" for diagnostics and long error text.
+struct SettingsDetails<Content: View>: View {
+    var title = "Details"
+    @ViewBuilder let content: Content
+    var body: some View {
+        DisclosureGroup(title) {
+            VStack(alignment: .leading, spacing: 4) { content }
+        }
+        .font(.footnote).foregroundStyle(Theme.muted)
+    }
+}
+
+/// A row that shows a primary action in the accent colour or a destructive one in red.
+struct SettingsButton: View {
+    var title: String
+    var role: ButtonRole?
+    var disabled = false
+    let action: () -> Void
+    init(_ title: String, role: ButtonRole? = nil, disabled: Bool = false, action: @escaping () -> Void) {
+        self.title = title; self.role = role; self.disabled = disabled; self.action = action
+    }
+    var body: some View {
+        Button(role: role, action: action) { Text(title) }.disabled(disabled)
+    }
+}
+
+@MainActor func dismissKeyboard() {
+    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+}
+
+extension View {
+    /// Native grouped-form page in the app's dark palette. Dismisses the keyboard on scroll, on a tap outside the
+    /// fields and with a Done button. The tab's NavigationStack already carries the mini-player safe-area inset,
+    /// so the List scrolls clear of it.
+    func settingsPage(_ title: String) -> some View {
+        self.navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+            .scrollContentBackground(.hidden).background(Theme.bg)
             .scrollDismissesKeyboard(.interactively)
-            .onChange(of: model.settingsAnchor, initial: true) { _, anchor in
-                guard let anchor else { return }
-                Task {
-                    try? await Task.sleep(nanoseconds: 150_000_000)
-                    withAnimation { proxy.scrollTo(anchor, anchor: .top) }
-                    model.settingsAnchor = nil
+            .tint(Theme.accent)
+            .simultaneousGesture(TapGesture().onEnded { dismissKeyboard() })
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { dismissKeyboard() }
+                }
+            }
+    }
+
+    /// Plain text-field look inside a form row.
+    func formField(_ url: Bool = false) -> some View {
+        self.textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(url ? .URL : .default)
+    }
+}
+
+/// Root row: icon badge, title, short status value on the right, chevron.
+struct SettingsNavRow: View {
+    let icon: String
+    var tint: Color = Theme.accent
+    let title: String
+    var value: String = ""
+    var valueTone: SettingsNote.Tone = .plain
+    let page: SettingsPage
+
+    var body: some View {
+        NavigationLink(value: Route.settings(page)) {
+            HStack(spacing: 12) {
+                Image(systemName: icon).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
+                    .frame(width: 28, height: 28).background(RoundedRectangle(cornerRadius: 7).fill(tint))
+                Text(title).foregroundStyle(Theme.text).lineLimit(1)
+                Spacer(minLength: 8)
+                if !value.isEmpty {
+                    Text(value).font(.subheadline).lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(valueTone == .warn ? Theme.warn : valueTone == .danger ? Theme.danger : Theme.muted)
                 }
             }
         }
-        .toolbar(.hidden, for: .navigationBar)
-        .task { await model.refreshStatus() }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+enum SettingsPage: Hashable {
+    case sources, youtube, plex, jellyfin, lastfm, folder, playback, offline, server, backup, ytdlp, spotify, requestLog
+}
+
+struct SettingsPageView: View {
+    let page: SettingsPage
+    var body: some View {
+        switch page {
+        case .sources: SourcesPage()
+        case .youtube: YouTubePage()
+        case .plex: PlexPage()
+        case .jellyfin: JellyfinPage()
+        case .lastfm: LastFmPage()
+        case .folder: FolderPage()
+        case .playback: PlaybackPage()
+        case .offline: OfflineSongsPage()
+        case .server: ServerSyncSection()
+        case .backup: BackupSection()
+        case .ytdlp: SettingsYtDlpSection()
+        case .spotify: SpotifyInfoPage()
+        case .requestLog: RequestLogPanel()
+        }
+    }
+}
+
+// MARK: - Root
+
+/// Settings root (spec-ui 4.8): an inset-grouped list of concise rows. Each pushes a form page.
+struct SettingsView: View {
+    @Environment(AppModel.self) private var model
+    @State private var sync = SyncStatus()
+    @State private var ytdlp = ""
+    @State private var backup = BackupManager.shared
+    @State private var confirmReset = false
+
+    var body: some View {
+        let st = model.status
+        List {
+            SettingsGroup("Accounts & sources") {
+                SettingsNavRow(icon: "arrow.up.arrow.down", tint: .gray, title: "Audio sources", value: sourcesValue, page: .sources)
+                SettingsNavRow(icon: "play.rectangle.fill", tint: Theme.youtubeBadge, title: "YouTube Music", value: youtubeValue.text, valueTone: youtubeValue.tone, page: .youtube)
+                SettingsNavRow(icon: "chevron.right.2", tint: Theme.plex, title: "Plex", value: st.plex.connected ? "Connected" : "Not connected", page: .plex)
+                SettingsNavRow(icon: "server.rack", tint: Theme.jellyfinBadge, title: "Jellyfin", value: st.jellyfin.connected ? (st.jellyfin.user ?? "Connected") : "Not connected", page: .jellyfin)
+                SettingsNavRow(icon: "dot.radiowaves.left.and.right", tint: Color(hex: 0xd51007), title: "Last.fm", value: lastFmValue, page: .lastfm)
+                SettingsNavRow(icon: "folder.fill", tint: Theme.folderBadge, title: "Music folder", value: folderValue, page: .folder)
+            }
+            SettingsGroup("Playback") {
+                SettingsNavRow(icon: "slider.horizontal.3", tint: Theme.accent2, title: "Playback & quality", value: qualityValue, page: .playback)
+                SettingsNavRow(icon: "arrow.down.circle.fill", tint: .green, title: "Offline songs",
+                               value: st.audioCache.files == 0 ? "None" : "\(st.audioCache.files) · \(Format.bytes(st.audioCache.bytes))", page: .offline)
+            }
+            SettingsGroup("Sync & backup") {
+                SettingsNavRow(icon: "arrow.triangle.2.circlepath", tint: .blue, title: "Server & sync", value: syncValue.text, valueTone: syncValue.tone, page: .server)
+                SettingsNavRow(icon: "externaldrive.fill", tint: .teal, title: "Backup & restore", value: backupValue.text, valueTone: backupValue.tone, page: .backup)
+            }
+            SettingsGroup("Advanced") {
+                Toggle(isOn: Binding(get: { st.profile.active == .fresh }, set: { setFresh($0) })) {
+                    Label { Text("Fresh start").foregroundStyle(Theme.text) } icon: { Image(systemName: "sparkles").foregroundStyle(Theme.accent) }
+                }
+                .tint(Theme.accent)
+                .accessibilityHint("Listen as a brand-new user: no listening history, not signed in to YouTube, no scrobbling")
+                Toggle(isOn: Binding(get: { model.prefs.deezer }, set: { v in model.updatePrefs { $0.deezer = v } })) {
+                    Label { Text("Deezer import").foregroundStyle(Theme.text) } icon: { Image(systemName: "music.note.list").foregroundStyle(Theme.muted) }
+                }
+                .tint(Theme.accent)
+                SettingsNavRow(icon: "square.and.arrow.down", tint: .green, title: "Spotify import", page: .spotify)
+                SettingsNavRow(icon: "terminal.fill", tint: .gray, title: "yt-dlp", value: ytdlp, page: .ytdlp)
+                SettingsNavRow(icon: "list.bullet.rectangle", tint: .gray, title: "YouTube request log", value: model.prefs.logYoutube ? "On" : "Off", page: .requestLog)
+                if st.profile.freshPlays > 0 || st.profile.active == .fresh {
+                    Button(role: .destructive) { confirmReset = true } label: {
+                        Text("Reset Fresh start history (\(st.profile.freshPlays) play\(st.profile.freshPlays == 1 ? "" : "s"))")
+                    }
+                }
+            }
+            SettingsGroup("About") {
+                VersionRow()
+            }
+        }
+        .listStyle(.insetGrouped)
+        .settingsPage("Settings")
+        .navigationBarTitleDisplayMode(.large)
+        .onChange(of: model.settingsAnchor, initial: true) { _, anchor in
+            guard let anchor else { return }
+            switch anchor {
+            case "sources": model.paths[.settings, default: []].append(.settings(.sources))
+            case "jellyfin": model.paths[.settings, default: []].append(.settings(.jellyfin))
+            case "music-folder": model.paths[.settings, default: []].append(.settings(.folder))
+            case "spotify": model.paths[.settings, default: []].append(.settings(.spotify))
+            default: break
+            }
+            model.settingsAnchor = nil
+        }
+        .task {
+            await model.refreshStatus()
+            sync = await AppEnvironment.shared.sync.status()
+            ytdlp = await YtDlpInfo.shortVersion()
+        }
+        .confirmationDialog("Forget everything the Fresh start profile has learned and start over?", isPresented: $confirmReset, titleVisibility: .visible) {
+            Button("Reset to brand new", role: .destructive) {
+                Task {
+                    do {
+                        _ = try await AppEnvironment.shared.data.profiles.resetFresh()
+                        model.showToast("Fresh start profile reset — brand new again")
+                        await model.refreshStatus()
+                    } catch { model.showError(error) }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    // MARK: values
+
+    private var sourcesValue: String {
+        let on = model.prefs.sources.filter { $0.on }
+        return on.isEmpty ? "All off" : on.map { $0.id.displayName }.prefix(2).joined(separator: " › ") + (on.count > 2 ? " …" : "")
+    }
+
+    private var youtubeValue: (text: String, tone: SettingsNote.Tone) {
+        let a = model.status.ytmusic
+        if !model.youtubeOn { return ("Off", .plain) }
+        if a.authenticated { return a.expiredSince != nil ? ("Expired", .danger) : (a.account ?? "Signed in", .plain) }
+        return ("Signed out", .plain)
+    }
+
+    private var lastFmValue: String {
+        let l = model.status.lastfm
+        return l.connected ? (l.username ?? "Connected") : l.configured ? "Not connected" : "Not set up"
+    }
+
+    private var folderValue: String {
+        let f = model.status.folder
+        switch f.state {
+        case .none: return "None"
+        case .permission, .repick: return "Needs access"
+        case .ready: return f.scanning ? "Scanning…" : "\(f.tracks) track\(f.tracks == 1 ? "" : "s")"
+        }
+    }
+
+    private var qualityValue: String {
+        switch model.status.device.quality {
+        case .auto: return "Automatic"
+        case .high: return "High"
+        case .normal: return "Normal"
+        case .low: return "Low"
+        }
+    }
+
+    private var syncValue: (text: String, tone: SettingsNote.Tone) {
+        switch sync.reachability {
+        case .notConfigured: return ("Not set up", .plain)
+        case .checking: return ("Checking…", .plain)
+        case .reachable: return ("Connected", .plain)
+        default: return ("Can't reach", .warn)
+        }
+    }
+
+    private var backupValue: (text: String, tone: SettingsNote.Tone) {
+        if backup.errorMessage != nil { return ("Problem", .warn) }
+        guard let l = backup.last else { return ("Never", .plain) }
+        return (l.date.formatted(date: .abbreviated, time: .omitted), .plain)
+    }
+
+    private func setFresh(_ fresh: Bool) {
+        Task {
+            do {
+                _ = try await AppEnvironment.shared.data.profiles.setActive(fresh ? .fresh : .main)
+                model.showToast(fresh ? "Fresh start on — recommendations without your history" : "Back to your profile")
+            } catch { model.showError(error) }
+        }
     }
 }
 
 // MARK: - Audio sources (4.8.1)
 
-struct SourcesPanel: View {
+struct SourcesPage: View {
     @Environment(AppModel.self) private var model
 
     private var order: [SourcePref] {
@@ -62,23 +338,22 @@ struct SourcesPanel: View {
         let st = model.status
         switch s {
         case .plex:
-            return st.plex.connected ? ("Connected · \(st.plex.url ?? "")", true) : ("Not connected (see Plex below)", false)
+            return st.plex.connected ? ("Connected", true) : ("Not connected", false)
         case .jellyfin:
             let j = st.jellyfin
-            return j.connected ? ("Connected to \(j.serverName ?? j.url ?? "Jellyfin") as \(j.user ?? "")", true) : ("Not connected (see Jellyfin below)", false)
+            return j.connected ? ("Connected as \(j.user ?? "")", true) : ("Not connected", false)
         case .local:
             let f = st.folder
             switch f.state {
-            case .none: return ("No folder on this device (see Music folder below)", false)
-            case .permission: return ("Needs a click to read the folder again (see Music folder below)", false)
-            case .repick: return ("Pick the folder again for this visit (see Music folder below)", false)
+            case .none: return ("No folder", false)
+            case .permission, .repick: return ("Pick the folder again", false)
             case .ready:
-                if f.scanning { return ("Scanning… \(f.scanned) file\(f.scanned == 1 ? "" : "s") so far", false) }
-                return ("\(f.tracks) track\(f.tracks == 1 ? "" : "s") in “\(f.name ?? "")” on this device", f.tracks > 0)
+                if f.scanning { return ("Scanning… \(f.scanned) file\(f.scanned == 1 ? "" : "s")", false) }
+                return ("\(f.tracks) track\(f.tracks == 1 ? "" : "s") in “\(f.name ?? "")”", f.tracks > 0)
             }
         case .youtube:
             let a = st.ytmusic
-            return (a.authenticated ? (a.account.map { "Signed in as \($0)" } ?? "Signed in") : "Not signed in (anonymous)", true)
+            return (a.authenticated ? (a.account.map { "Signed in as \($0)" } ?? "Signed in") : "Not signed in", true)
         }
     }
 
@@ -86,33 +361,42 @@ struct SourcesPanel: View {
         let list = order
         let anyOn = list.contains { $0.on }
         let usable = list.contains { $0.on && state($0.id).ready }
-        Panel("Audio sources", dot: usable ? .ok : .warn) {
-            MutedText("For each song the app tries these from top to bottom and plays the first one that has it. YouTube includes your on-device copies of YouTube plays. With YouTube off the app uses only your libraries: no YouTube search, home feed or radio — those come from your libraries instead.", size: 13)
-            ForEach(Array(list.enumerated()), id: \.element.id) { i, pref in
-                let st = state(pref.id)
-                HStack(spacing: 10) {
-                    Text("\(i + 1)").font(.ytp(13, .semibold)).foregroundStyle(Theme.muted).frame(width: 18)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(pref.id.displayName).font(.ytp(15, .semibold)).foregroundStyle(pref.on ? Theme.text : Theme.muted)
-                        Text((pref.on ? "" : "Off · ") + st.text).font(.ytp(12))
-                            .foregroundStyle(pref.on && !st.ready ? Theme.warn : Theme.muted)
+        List {
+            SettingsGroup("Order", footer: "Drag to reorder. The first source that has a song plays it.",
+                          info: "For each song the app tries these from top to bottom and plays the first one that has it. YouTube includes your on-device copies of YouTube plays. With YouTube off the app uses only your libraries: no YouTube search, home feed or radio.") {
+                ForEach(Array(list.enumerated()), id: \.element.id) { i, pref in
+                    let st = state(pref.id)
+                    HStack(spacing: 10) {
+                        Text("\(i + 1)").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.muted).frame(width: 18)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(pref.id.displayName).foregroundStyle(pref.on ? Theme.text : Theme.muted)
+                            Text((pref.on ? "" : "Off · ") + st.text).font(.footnote)
+                                .foregroundStyle(pref.on && !st.ready ? Theme.warn : Theme.muted).lineLimit(2)
+                        }
+                        Spacer(minLength: 4)
+                        Toggle("", isOn: Binding(get: { pref.on }, set: { v in set(pref.id, v) })).labelsHidden().tint(Theme.accent)
                     }
-                    Spacer(minLength: 4)
-                    VStack(spacing: 0) {
-                        Button { move(i, -1) } label: { Image(systemName: "chevron.up").frame(width: 32, height: 20) }.disabled(i == 0)
-                        Button { move(i, 1) } label: { Image(systemName: "chevron.down").frame(width: 32, height: 20) }.disabled(i == list.count - 1)
-                    }
-                    .buttonStyle(.plain).foregroundStyle(Theme.muted).font(.system(size: 13, weight: .bold))
-                    Toggle("", isOn: Binding(get: { pref.on }, set: { v in set(pref.id, v) })).labelsHidden().tint(Theme.accent)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAction(named: "Move up") { move(i, -1) }
+                    .accessibilityAction(named: "Move down") { move(i, 1) }
                 }
-                .accessibilityElement(children: .combine)
-                .accessibilityAction(named: "Move up") { move(i, -1) }
-                .accessibilityAction(named: "Move down") { move(i, 1) }
+                .onMove { from, to in
+                    var l = order
+                    l.move(fromOffsets: from, toOffset: to)
+                    model.updatePrefs { $0.sources = l }
+                }
             }
-            if !anyOn { Text("Everything is off, so nothing can play.").font(.ytp(13)).foregroundStyle(Theme.warn) }
-            else if !usable { Text("None of the sources that are on is set up yet, so nothing can play.").font(.ytp(13)).foregroundStyle(Theme.warn) }
-            if !model.youtubeOn { MutedText("YouTube is off: nothing is sent to YouTube, and songs only play when one of your libraries has them.") }
+            if !anyOn || !usable || !model.youtubeOn {
+                Section {
+                    if !anyOn { SettingsNote("Everything is off, so nothing can play.", .warn) }
+                    else if !usable { SettingsNote("None of the sources that are on is set up yet, so nothing can play.", .warn) }
+                    if !model.youtubeOn { SettingsNote("YouTube is off: nothing is sent to YouTube.") }
+                }
+                .listRowBackground(Theme.bg2)
+            }
         }
+        .environment(\.editMode, .constant(.active))
+        .settingsPage("Audio sources")
     }
 
     private func move(_ i: Int, _ d: Int) {
@@ -129,107 +413,89 @@ struct SourcesPanel: View {
     }
 }
 
-// MARK: - Spotify / Deezer / Fresh start / Version
+// MARK: - Spotify / Version
 
-struct SpotifyInfoPanel: View {
+struct SpotifyInfoPage: View {
     var body: some View {
-        Panel("Spotify playlists") {
-            MutedText("Spotify playlists imported on the Playlists page show their first 100 songs from Spotify's public page. For longer ones, “Sync now” on the playlist copies its link and opens Chosic's playlist exporter: paste the link there, download the CSV and open it with YTP (Share → YTP, or “Or choose the CSV” on the playlist) to fill in the rest.")
-        }
-    }
-}
-
-struct DeezerPanel: View {
-    @Environment(AppModel.self) private var model
-    var body: some View {
-        Panel("Deezer", dot: model.prefs.deezer ? .ok : .off) {
-            SwitchRow(label: "Show the Deezer favourites import in Library → Import",
-                      isOn: Binding(get: { model.prefs.deezer }, set: { v in model.updatePrefs { $0.deezer = v } }))
-        }
-    }
-}
-
-struct FreshPanel: View {
-    @Environment(AppModel.self) private var model
-    @State private var confirm = false
-
-    var body: some View {
-        let p = model.status.profile
-        Panel("Fresh start", dot: p.active == .fresh ? .ok : .off) {
-            MutedText("Listen as a brand-new user with no history — handy for discovering music outside your usual taste, or for guests. While it's on, YouTube Music sees an anonymous new listener (not your Google account), the app keeps a separate play history and queue that its recommendations learn from, and nothing is scrobbled to Last.fm or added to your YouTube history. Your library, playlists and settings stay the same.")
-            ProfileToggle()
-            if p.freshPlays > 0 || p.active == .fresh {
-                let since = p.freshStartedAt.map { " since " + Date(timeIntervalSince1970: TimeInterval($0)).formatted(date: .abbreviated, time: .omitted) } ?? ""
-                MutedText("Fresh start history: \(p.freshPlays) play\(p.freshPlays == 1 ? "" : "s")\(since).")
-                Button("Reset to brand new") { confirm = true }.buttonStyle(.pill(small: true))
+        List {
+            SettingsGroup("Spotify playlists", footer: "Imported playlists show their first 100 songs. For longer ones, tap “Sync now” on the playlist.",
+                          info: "Spotify playlists imported on the Playlists page show their first 100 songs from Spotify's public page. For longer ones, “Sync now” on the playlist copies its link and opens Chosic's playlist exporter: paste the link there, download the CSV and open it with YTP (Share → YTP, or “Or choose the CSV” on the playlist) to fill in the rest.") {
+                Text("Export a long playlist as CSV, then open it with YTP to fill in the rest.").foregroundStyle(Theme.text)
             }
         }
-        .confirmationDialog("Forget everything the Fresh start profile has learned and start over?", isPresented: $confirm, titleVisibility: .visible) {
-            Button("Reset to brand new", role: .destructive) {
-                Task {
-                    do {
-                        _ = try await AppEnvironment.shared.data.profiles.resetFresh()
-                        model.showToast("Fresh start profile reset — brand new again")
-                        await model.refreshStatus()
-                    } catch { model.showError(error) }
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        }
+        .settingsPage("Spotify import")
     }
 }
 
-struct VersionPanel: View {
+struct VersionRow: View {
     @Environment(AppModel.self) private var model
     var body: some View {
         let v = model.status.version
-        Panel("Version") {
-            HStack(spacing: 0) {
-                Text("App version \(v.version) (\(v.build))").foregroundStyle(Theme.muted)
-                if let c = v.commit {
-                    Text(" · commit ").foregroundStyle(Theme.muted)
-                    if let url = URL(string: "https://github.com/Person1080p/ytplayer/commit/\(c)") {
-                        Link(String(c.prefix(7)), destination: url).foregroundStyle(Theme.accent)
-                    }
-                }
-                if let b = v.builtAt {
-                    Text(" · built \(Date(timeIntervalSince1970: TimeInterval(b)).formatted(date: .abbreviated, time: .omitted))").foregroundStyle(Theme.muted)
-                }
-            }.font(.ytp(13))
+        HStack(spacing: 0) {
+            Text("Version \(v.version) (\(v.build))").foregroundStyle(Theme.muted)
+            if let c = v.commit, let url = URL(string: "https://github.com/Person1080p/ytplayer/commit/\(c)") {
+                Text(" · ").foregroundStyle(Theme.muted)
+                Link(String(c.prefix(7)), destination: url).foregroundStyle(Theme.accent)
+            }
+            if let b = v.builtAt {
+                Text(" · \(Date(timeIntervalSince1970: TimeInterval(b)).formatted(date: .abbreviated, time: .omitted))").foregroundStyle(Theme.muted)
+            }
         }
+        .font(.footnote).lineLimit(1).minimumScaleFactor(0.8)
     }
 }
 
 /// Optional read-only YouTube request log (checklist 92): newest first, in memory, no cookies or headers.
 struct RequestLogPanel: View {
     @Environment(AppModel.self) private var model
-    @State private var entries: [YtLogEntry] = []
+    @State private var entries: [Line] = []
+
+    struct Line: Identifiable { let id: String; let text: String }
 
     var body: some View {
         let prefs = model.prefs
-        Panel("YouTube request log") {
-            SwitchRow(label: "Record YouTube requests (kept in memory only)",
-                      isOn: Binding(get: { prefs.logYoutube }, set: { v in model.updatePrefs { $0.logYoutube = v } }))
+        List {
+            SettingsGroup(footer: "Kept in memory only. No cookies or headers.") {
+                Toggle("Record YouTube requests", isOn: Binding(get: { prefs.logYoutube }, set: { v in model.updatePrefs { $0.logYoutube = v } }))
+                    .tint(Theme.accent)
+            }
             if prefs.logYoutube {
-                FlowRow {
-                    Button("Refresh") { reload() }.buttonStyle(.pill(small: true))
-                    Button("Clear") { AppEnvironment.shared.youtube.requestLog.clear(); reload() }.buttonStyle(.pill(small: true))
-                }
-                if entries.isEmpty {
-                    MutedText("No requests recorded yet.")
-                } else {
-                    ForEach(Array(entries.enumerated()), id: \.offset) { _, e in
-                        let status = e.status.map { " \($0)" } ?? ""
-                        Text("\(e.kind)/\(e.endpoint) \(e.detail) · \(e.outcome)\(status) · \(e.ms) ms" + (e.error.map { " · \($0)" } ?? ""))
-                            .font(.ytp(12)).foregroundStyle(Theme.text)
+                SettingsGroup("Recent requests") {
+                    if entries.isEmpty {
+                        SettingsNote("No requests recorded yet.")
+                    } else {
+                        ForEach(entries) { e in
+                            Text(e.text).font(.caption).foregroundStyle(Theme.text)
+                        }
                     }
+                }
+            }
+        }
+        .settingsPage("YouTube request log")
+        .toolbar {
+            if prefs.logYoutube {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button("Refresh") { reload() }
+                        Button("Clear", role: .destructive) { AppEnvironment.shared.youtube.requestLog.clear(); reload() }
+                    } label: { Image(systemName: "ellipsis.circle") }
                 }
             }
         }
         .onAppear { reload() }
     }
 
-    private func reload() { entries = Array(AppEnvironment.shared.youtube.requestLog.recent(40).reversed()) }
+    private func reload() {
+        var seen: [String: Int] = [:]
+        entries = AppEnvironment.shared.youtube.requestLog.recent(40).reversed().map { e in
+            let status = e.status.map { " \($0)" } ?? ""
+            let key = "\(e.ts)|\(e.kind)|\(e.endpoint)|\(e.detail)|\(e.attempt)"
+            let n = seen[key, default: 0]
+            seen[key] = n + 1
+            return Line(id: "\(key)|\(n)",
+                        text: "\(e.kind)/\(e.endpoint) \(e.detail) · \(e.outcome)\(status) · \(e.ms) ms" + (e.error.map { " · \($0)" } ?? ""))
+        }
+    }
 }
 
 #endif

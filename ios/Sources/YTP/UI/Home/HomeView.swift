@@ -1,13 +1,13 @@
 #if os(iOS)
 import SwiftUI
 import YTPCore
+import YTPData
 
 @MainActor
 @Observable
 final class HomeModel {
-    var shelves: [Shelf] = []
-    var discover: [Shelf] = []
-    var folderTracks: [Track] = []
+    /// The one ordered list of shelves (personal, folder, feed). See `HomeSections` for the identity rules.
+    var sections = HomeSections()
     var continuation: String?
     var loading = false
     var loadingMore = false
@@ -17,6 +17,20 @@ final class HomeModel {
     var loadedOnce = false
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var folderCount = -1
+    @ObservationIgnored private var loadedKey: String?
+    /// Last geometry reported by the scroll view, for re-checking the paging trigger after a page that added nothing.
+    @ObservationIgnored private var contentBottom: CGFloat = 0
+    @ObservationIgnored private var viewport: CGFloat = 0
+
+    var hasShelves: Bool { !sections.feed.isEmpty }
+
+    /// Called by the view's `.task`. Coming back to Home (from a pushed page or another tab) re-runs the task; a feed
+    /// that already loaded for the same key is kept as is, with its pages and the scroll position.
+    func appeared(key: String, youtubeOn: Bool) async {
+        if key == loadedKey, loadedOnce, failure == nil { return }
+        loadedKey = key
+        await load(refresh: false, youtubeOn: youtubeOn)
+    }
 
     /// Stale pages are dropped with a generation counter (spec-ui 7).
     func load(refresh: Bool, youtubeOn: Bool) async {
@@ -27,20 +41,28 @@ final class HomeModel {
         failure = nil
         moreFailed = false
         let music = AppEnvironment.shared.data.music
-        async let personal: [Shelf] = youtubeOn ? ((try? await music.discover()) ?? []) : []
+        async let personal: [Shelf]? = youtubeOn ? (try? await music.discover()) : []
         do {
             let feed = try await music.home(refresh: refresh)
             let mixes = await personal
             guard gen == generation else { return }
-            shelves = feed.shelves.renderable
+            // Personal shelves and the feed land together, in one update, so nothing is inserted above shelves already
+            // on screen later. A failed Discover keeps the previous personal shelves rather than collapsing them.
+            if let mixes { sections.setPersonal(mixes) }
+            sections.setFeed(feed.shelves)
             continuation = feed.continuation
-            discover = mixes.renderable
         } catch {
             let mixes = await personal
             guard gen == generation else { return }
-            if let f = LoadFailure.from(error) { failure = f }
-            discover = mixes.renderable
-            if refresh == false { shelves = [] }
+            if Task.isCancelled || LoadFailure.from(error) == nil {
+                // Cancelled (the view went away mid-load): leave everything as it was and load again next time.
+                loading = false
+                loadedKey = nil
+                return
+            }
+            failure = LoadFailure.from(error)
+            if let mixes { sections.setPersonal(mixes) }
+            if refresh == false { sections.setFeed([]); continuation = nil }
         }
         if gen == generation {
             loading = false
@@ -53,63 +75,58 @@ final class HomeModel {
         let gen = generation
         loadingMore = true
         moreFailed = false
+        var addedNothing = false
         // Whatever happens (stale page, error, cancel) the flag is cleared, or paging would stay wedged for good.
-        defer { if gen == generation { loadingMore = false } }
+        defer {
+            if gen == generation {
+                loadingMore = false
+                // A page with no drawable shelves doesn't change the content height, so no new geometry arrives:
+                // re-check with the last one (the token changed, and an empty feed page ends paging, so this never loops).
+                if addedNothing { Task { self.checkPaging() } }
+            }
+        }
         do {
             let feed = try await AppEnvironment.shared.data.music.homeMore(token: token)
             guard gen == generation else { return }
-            // An empty page ends the feed.
-            let page = feed.shelves.renderable
-            if page.isEmpty && feed.shelves.isEmpty { continuation = nil } else {
-                shelves += page
-                // A page whose shelves were all unrenderable still moves on to the next token (never loops: the token changes).
+            if feed.shelves.isEmpty {
+                continuation = nil // an empty page ends the feed
+            } else {
+                let before = sections.feed.count
+                sections.appendFeed(feed.shelves)
                 continuation = feed.continuation
+                addedNothing = sections.feed.count == before
             }
         } catch {
             if gen == generation, let f = LoadFailure.from(error) { moreFailed = true; moreError = f.message }
         }
     }
 
-    /// Distance, in points, from the bottom of the visible area to the end of the content; the second paging trigger.
-    func scrolled(contentBottom: CGFloat, viewport: CGFloat) async {
-        guard viewport > 0, contentBottom - viewport < viewport * 1.5 else { return }
-        await loadMoreIfNeeded()
+    /// The single paging trigger (`HomePaging.triggerDistance`), fed by the scroll view's geometry.
+    func scrolled(contentBottom: CGFloat, viewport: CGFloat) {
+        self.contentBottom = contentBottom
+        self.viewport = viewport
+        checkPaging()
     }
 
-    /// Changes whenever a new page request may become possible, so the bottom sentinel re-evaluates while still on screen.
-    /// `loadingMore` must NOT be part of it: `.task(id:)` cancels its task when the id changes, so flipping it at the
-    /// start of `loadMore` cancelled the very request that had just started, and the next page never arrived.
-    var pagingKey: String { "\(shelves.count)-\(continuation ?? "end")-\(loading)-\(moreFailed)" }
-
-    /// Index of the shelf that, once on screen, asks for the next page: about 3 shelves before the end.
-    var prefetchIndex: Int { max(0, shelves.count - 3) }
-
-    func loadMoreIfNeeded() async {
-        guard !moreFailed else { return } // a failure waits for the retry row, never loops
-        // Not tied to the sentinel's task: a page that was asked for completes even if the shelf scrolls away.
-        await Task { await self.loadMore() }.value
+    private func checkPaging() {
+        // Cheap checks first: this runs on every scroll frame and only starts a request when one is possible.
+        guard continuation != nil, !loadingMore, !loading, !moreFailed else { return } // a failure waits for the retry row
+        guard HomePaging.shouldLoad(contentBottom: Double(contentBottom), viewport: Double(viewport)) else { return }
+        // Not tied to any view's task: a page that was asked for completes even if Home scrolls or goes away.
+        Task { await self.loadMore() }
     }
 
     /// 20 random songs from the music folder, picked once per visit and re-picked when the song count changes.
     func refreshFolderShelf(enabled: Bool, trackCount: Int) {
-        guard enabled, trackCount > 0 else { folderTracks = []; folderCount = -1; return }
+        guard enabled, trackCount > 0 else { sections.setFolder(nil); folderCount = -1; return }
         guard trackCount != folderCount else { return }
         folderCount = trackCount
-        folderTracks = AppEnvironment.shared.data.folder.randomRows(20).map { row in
+        let tracks = AppEnvironment.shared.data.folder.randomRows(20).map { row in
             LibraryItem(source: .local, itemId: row.id, title: row.title, artist: row.artist, albumArtist: row.albumArtist,
                         album: row.album, duration: row.duration, codec: row.codec,
                         thumbnail: row.cover == nil ? nil : "ytp-folder://\(row.id)").track
         }
-    }
-}
-
-extension Array where Element == Shelf {
-    /// Shelves worth drawing: items without a title are dropped, and a shelf left with no items disappears entirely.
-    var renderable: [Shelf] {
-        compactMap { shelf in
-            let items = shelf.items.filter { !$0.title.trimmingCharacters(in: .whitespaces).isEmpty }
-            return items.isEmpty ? nil : Shelf(title: shelf.title, items: items, rows: shelf.rows)
-        }
+        sections.setFolder(tracks.isEmpty ? nil : Shelf(title: HomeSections.folderTitle, items: tracks.map { HomeItem.song($0) }))
     }
 }
 
@@ -134,23 +151,16 @@ struct HomeView: View {
                 }
                 if tokenProblem { tokenNote.padding(.bottom, 12) }
                 RestoreBackupCard()
-                ForEach(Array(home.discover.enumerated()), id: \.offset) { _, shelf in
-                    ShelfView(title: shelf.title, items: shelf.items, rows: shelf.rows)
-                }
-                if !home.folderTracks.isEmpty {
-                    ShelfView(title: "From your music folder", items: home.folderTracks.map { HomeItem.song($0) })
+                // Identity: every section id is unique across both ForEach blocks ("personal:…", "folder", "feed:…"),
+                // so the LazyVStack never confuses two shelves or reuses one's cached height for another.
+                ForEach(home.sections.top) { section in
+                    ShelfView(title: section.shelf.title, items: section.shelf.items, rows: section.shelf.rows)
                 }
                 states
-                ForEach(Array(home.shelves.enumerated()), id: \.offset) { i, shelf in
-                    ShelfView(title: shelf.title, items: shelf.items, rows: shelf.rows)
-                        .task(id: i == home.prefetchIndex ? home.pagingKey : "") {
-                            // About 3 shelves from the end is on screen (lazy stack): prefetch the next page.
-                            // Re-runs when a page lands (the key changes), never when loadingMore flips.
-                            if i == home.prefetchIndex { await home.loadMoreIfNeeded() }
-                        }
+                ForEach(home.sections.feed) { section in
+                    ShelfView(title: section.shelf.title, items: section.shelf.items, rows: section.shelf.rows)
                 }
                 footer
-                pagingSentinel
             }
             .padding(.horizontal, Metrics.page)
             .padding(.bottom, 16)
@@ -161,8 +171,8 @@ struct HomeView: View {
         .coordinateSpace(name: "homeScroll")
         .background(GeometryReader { g in Color.clear.onAppear { viewport = g.size.height }.onChange(of: g.size.height) { _, h in viewport = h } })
         .onPreferenceChange(HomeBottomKey.self) { bottom in
-            // Second trigger: within 1.5 screens of the end, whatever the sentinel did.
-            Task { await home.scrolled(contentBottom: bottom, viewport: viewport) }
+            // The only paging trigger: the end of the content is within HomePaging.triggerDistance screens.
+            Task { @MainActor in home.scrolled(contentBottom: bottom, viewport: viewport) }
         }
         .refreshable { await home.load(refresh: true, youtubeOn: model.youtubeOn) }
         .statusBarBackdrop()
@@ -170,7 +180,7 @@ struct HomeView: View {
         .toolbar(.hidden, for: .navigationBar)
         .task(id: "\(model.youtubeOn)-\(model.statusLoaded)-\(model.profileGeneration)") {
             guard model.statusLoaded else { return }
-            await home.load(refresh: false, youtubeOn: model.youtubeOn)
+            await home.appeared(key: "\(model.youtubeOn)-\(model.profileGeneration)", youtubeOn: model.youtubeOn)
         }
         .onChange(of: model.status.folder.tracks, initial: true) { _, count in
             home.refreshFolderShelf(enabled: folderOn, trackCount: count)
@@ -217,16 +227,7 @@ struct HomeView: View {
                 ErrorLine(f.message).padding(.vertical, 8)
             }
         }
-        if home.loading && home.shelves.isEmpty && home.discover.isEmpty { Spinner() }
-    }
-
-    /// After the last shelf: asks for the next page when it appears and again whenever the paging state changes while it is still on screen.
-    @ViewBuilder private var pagingSentinel: some View {
-        if home.continuation != nil || home.loadingMore {
-            Color.clear.frame(height: 1)
-                .onAppear { Task { await home.loadMoreIfNeeded() } }
-                .task(id: home.pagingKey) { await home.loadMoreIfNeeded() }
-        }
+        if home.loading && home.sections.all.isEmpty { Spinner() }
     }
 
     @ViewBuilder private var footer: some View {
@@ -237,7 +238,7 @@ struct HomeView: View {
                 Button("Try again") { Task { await home.loadMore() } }.buttonStyle(LinkButtonStyle())
             }.font(.ytp(14)).padding(.vertical, 8)
         }
-        if home.loadedOnce, !home.loading, home.shelves.isEmpty, home.failure == nil || home.failure?.offline == false {
+        if home.loadedOnce, !home.loading, !home.hasShelves, home.failure == nil || home.failure?.offline == false {
             if !model.youtubeOn {
                 HStack(spacing: 0) {
                     Text("YouTube is off, so Home is built from your libraries and what you play. Connect Plex or Jellyfin, or add a music folder, in ")
@@ -247,7 +248,7 @@ struct HomeView: View {
                 }.font(.ytp(14)).padding(.vertical, 8)
             }
         }
-        if home.loadedOnce, model.youtubeOn, model.status.profile.active != .fresh, home.shelves.count + home.discover.count < 3, !model.status.ytmusic.authenticated {
+        if home.loadedOnce, model.youtubeOn, model.status.profile.active != .fresh, home.sections.feed.count + home.sections.personal.count < 3, !model.status.ytmusic.authenticated {
             MutedText("Tip: sign in to YouTube Music in Settings for personalised mixes, Quick picks and your Supermix.", size: 14)
                 .padding(.vertical, 8)
         }

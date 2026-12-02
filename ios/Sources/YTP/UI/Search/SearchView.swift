@@ -36,6 +36,7 @@ struct SearchView: View {
     @State private var linkList: String?
     @State private var linkLoading = false
     @FocusState private var focused: Bool
+    @State private var recents: [String] = UserDefaults.standard.stringArray(forKey: "ytp.recentSearches") ?? []
 
     private var trimmed: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var link: YouTubeLink? { model.youtubeOn && !trimmed.isEmpty ? YouTubeLinks.parse(trimmed) : nil }
@@ -51,7 +52,11 @@ struct SearchView: View {
                 }
                 content
             }
-            .padding(.horizontal, Metrics.page).padding(.bottom, 16)
+            .padding(.horizontal, Metrics.page).padding(.bottom, 24)
+            // Fill the screen so empty space is tappable; row buttons and links still take their own taps first.
+            .frame(maxWidth: .infinity, minHeight: UIScreen.main.bounds.height * 0.75, alignment: .topLeading)
+            .contentShape(Rectangle())
+            .onTapGesture { focused = false }
         }
         .scrollDismissesKeyboard(.interactively)
         .toolbar(.hidden, for: .navigationBar)
@@ -88,15 +93,43 @@ struct SearchView: View {
 
     /// Enter on a video link plays it with radio.
     private func submit() {
+        focused = false
+        remember()
         if let t = linkTrack { Task { await player.playRadio(from: t) } }
+    }
+
+    private func remember() {
+        guard !trimmed.isEmpty, link == nil else { return }
+        recents = Array(([trimmed] + recents.filter { $0.caseInsensitiveCompare(trimmed) != .orderedSame }).prefix(8))
+        UserDefaults.standard.set(recents, forKey: "ytp.recentSearches")
+    }
+
+    private func clearRecents() {
+        recents = []
+        UserDefaults.standard.removeObject(forKey: "ytp.recentSearches")
     }
 
     // MARK: Content
 
     @ViewBuilder private var content: some View {
         if trimmed.isEmpty {
-            MutedText((model.youtubeOn ? "Find songs, artists and albums." : "Find songs in your libraries.")
-                + " Tapping a song plays it with an automatic radio; use ⋯ to queue it instead.", size: 14)
+            MutedText(model.youtubeOn ? "Songs, artists and albums" : "Songs in your libraries", size: 14)
+            if !recents.isEmpty {
+                HStack {
+                    SectionTitle("Recent")
+                    Spacer()
+                    Button("Clear") { clearRecents() }.buttonStyle(LinkButtonStyle())
+                }
+                ForEach(recents, id: \.self) { r in
+                    Button { query = r; focused = false } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "clock.arrow.circlepath").foregroundStyle(Theme.muted)
+                            Text(r).font(.ytp(16)).foregroundStyle(Theme.text).lineLimit(1)
+                            Spacer(minLength: 0)
+                        }.padding(.vertical, 6).contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }
+            }
         } else if link != nil {
             linkContent
         } else {
@@ -203,7 +236,7 @@ struct SearchView: View {
             }
         }
         let shown = limit.map { Array(songs.prefix($0)) } ?? songs
-        ForEach(Array(shown.enumerated()), id: \.offset) { _, t in
+        ForEach(shown, id: \.videoId) { t in
             TrackRow(track: t) { Task { await player.playRadio(from: t) } }
         }
     }

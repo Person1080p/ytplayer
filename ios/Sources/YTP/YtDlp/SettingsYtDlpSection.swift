@@ -2,7 +2,7 @@
 import SwiftUI
 import YTPCore
 
-/// Settings → yt-dlp (web Settings.tsx `System`, checklist 91): version line and "Update yt-dlp".
+/// Settings → yt-dlp (web Settings.tsx `System`, checklist 91): version line and "Update yt-dlp". A pushed page.
 struct SettingsYtDlpSection: View {
     @Environment(AppModel.self) private var model
     @State private var line = ""
@@ -10,23 +10,20 @@ struct SettingsYtDlpSection: View {
     @State private var busy = false
 
     var body: some View {
-        if !model.youtubeOn {
-            Panel("yt-dlp", dot: .off) {
-                MutedText("Not used while YouTube is off in Audio sources.")
-            }
-        } else {
-            Panel("yt-dlp", dot: YtDlpEngine.isBundled ? .ok : .warn) {
-                Text(line).font(.ytp(13)).foregroundStyle(Theme.text)
-                if let pending {
-                    MutedText("yt-dlp \(pending) is downloaded and will be used after you restart the app.")
+        List {
+            if !model.youtubeOn {
+                SettingsGroup { SettingsNote("Not used while YouTube is off in Audio sources.") }
+            } else {
+                SettingsGroup("Version", footer: "If playback breaks, updating usually fixes it.",
+                              info: "YouTube changes often; if playback breaks, updating yt-dlp usually fixes it. An update is used after you restart the app.") {
+                    Text(line).foregroundStyle(Theme.text)
+                    if let pending { SettingsNote("yt-dlp \(pending) is downloaded; restart the app to use it.") }
+                    Button(busy ? "Updating…" : "Update yt-dlp") { update() }.disabled(busy || !YtDlpEngine.isBundled)
                 }
-                MutedText("YouTube changes often; if playback breaks, updating yt-dlp usually fixes it.")
-                Button(busy ? "Updating…" : "Update yt-dlp") { update() }
-                    .buttonStyle(.pill(small: true))
-                    .disabled(busy || !YtDlpEngine.isBundled)
             }
-            .task { await reload() }
         }
+        .settingsPage("yt-dlp")
+        .task { await reload() }
     }
 
     private func reload() async {
@@ -65,6 +62,16 @@ struct SettingsYtDlpSection: View {
             }
             await reload()
         }
+    }
+}
+
+/// Short version string for the Settings root row.
+enum YtDlpInfo {
+    static func shortVersion() async -> String {
+        guard YtDlpEngine.isBundled else { return "Not included" }
+        let tag = await YtDlpEngine.shared.pendingUpdateTag()
+        if case .ready(let info) = await YtDlpEngine.shared.state, let v = info.version { return v }
+        return tag ?? YtDlpEngine.bundledVersion ?? ""
     }
 }
 #endif

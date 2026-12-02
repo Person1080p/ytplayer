@@ -1,6 +1,7 @@
 #if os(iOS)
 import SwiftUI
 import YTPCore
+import YTPData
 
 /// How a Home/Search/Artist item navigates (`itemLink`, spec-ui 1.3).
 func itemRoute(_ item: HomeItem) -> Route? {
@@ -64,7 +65,7 @@ struct ShelfView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                SectionTitle(title)
+                SectionTitle(title).lineLimit(1)
                 Spacer(minLength: 8)
                 if let songs = songTracks {
                     Button { Task { await player.play(tracks: songs, startingAt: 0) } } label: {
@@ -75,6 +76,8 @@ struct ShelfView: View {
                     NavigationLink(value: moreRoute) { Text("See all") }.buttonStyle(.pill(small: true))
                 }
             }
+            // One line, same height with or without the pills, whatever the title length.
+            .frame(minHeight: 32)
             if let rows, rows > 0, songTracks != nil {
                 songGrid(rows: rows)
             } else {
@@ -82,8 +85,9 @@ struct ShelfView: View {
                     // Plain HStack, not Lazy: a LazyHStack reports an estimated height until its children are realised,
                     // which left a large blank gap under the shelf that collapsed on scroll. Shelves are short.
                     HStack(alignment: .top, spacing: 14) {
-                        ForEach(Array(items.enumerated()), id: \.offset) { i, item in
-                            HomeCard(item: item, onPlay: playHandler(i))
+                        // Stable per-item ids (videoId / playlistId / browseId, `#n` only for real duplicates).
+                        ForEach(Array(zip(items.indices, items.stableIDs)), id: \.1) { i, _ in
+                            HomeCard(item: items[i], onPlay: playHandler(i))
                         }
                     }
                     .fixedSize(horizontal: false, vertical: true)
@@ -151,7 +155,7 @@ struct CardGrid: View {
     let items: [HomeItem]
     var body: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 14, alignment: .top)], alignment: .leading, spacing: 18) {
-            ForEach(Array(items.enumerated()), id: \.offset) { _, item in HomeCard(item: item, width: 140) }
+            ForEach(Array(zip(items, items.stableIDs)), id: \.1) { item, _ in HomeCard(item: item, width: 140) }
         }
     }
 }

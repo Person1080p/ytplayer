@@ -3,6 +3,8 @@ import SwiftUI
 import YTPCore
 
 /// Playlists list (spec-ui 4.6), reached from Library and by deep link.
+/// One uniform compact-row list (56 pt artwork); creation/import actions live in the toolbar "+" menu; delete is
+/// swipe / context menu with a confirmation. Layout is plain `List` rows, so nothing here is height-sensitive.
 struct PlaylistsView: View {
     @Environment(AppModel.self) private var model
     @Environment(PlayerEngine.self) private var player
@@ -10,112 +12,140 @@ struct PlaylistsView: View {
     @State private var linked: [LinkedPlaylist] = []
     @State private var spotify: [SpotifySummary] = []
     @State private var loaded = false
-    @State private var name = ""
+
+    @State private var newOpen = false
+    @State private var newName = ""
+    @State private var linkOpen = false
+    @State private var linkText = ""
+    @State private var spotifyOpen = false
     @State private var spotifyURL = ""
     @State private var importing = false
+    @State private var pending: Deletion?
 
-    private let grid = [GridItem(.adaptive(minimum: 148), spacing: 14, alignment: .top)]
+    private enum Deletion: Identifiable {
+        case local(PlaylistSummary), linked(LinkedPlaylist), spotify(SpotifySummary)
+        var id: String {
+            switch self {
+            case .local(let p): "l\(p.id)"
+            case .linked(let l): "y\(l.id)"
+            case .spotify(let s): "s\(s.id)"
+            }
+        }
+        var name: String {
+            switch self {
+            case .local(let p): p.name
+            case .linked(let l): l.title
+            case .spotify(let s): s.name
+            }
+        }
+    }
+
+    private var hiddenLinked: Bool { !model.youtubeOn && !linked.isEmpty }
+    private var showLinked: Bool { model.youtubeOn && !linked.isEmpty }
+    private var nothing: Bool { loaded && lists.isEmpty && !showLinked && spotify.isEmpty }
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 16) {
-                PageTitle("Playlists")
-                createRow
-                if loaded && lists.isEmpty { MutedText("No playlists yet. Use ⋯ → “Add to playlist” on any track.", size: 14) }
-                LazyVGrid(columns: grid, alignment: .leading, spacing: 18) {
-                    ForEach(lists) { p in
-                        NavigationLink(value: Route.playlist(id: p.id)) { card(p.thumbnail, p.name, "\(p.count) track\(p.count == 1 ? "" : "s")") }.buttonStyle(.plain)
-                    }
+        Group {
+            if nothing {
+                ContentUnavailableView {
+                    Label("No playlists yet", systemImage: "music.note.list")
+                } description: {
+                    Text("Create one, or add a YouTube Music or Spotify playlist.")
+                } actions: {
+                    Button("New playlist") { newOpen = true }.buttonStyle(.pill(.primary))
                 }
-                linkedSection
-                spotifySection
+            } else {
+                list
             }
-            .padding(.horizontal, Metrics.page).padding(.bottom, 16)
         }
-        .navigationBarTitleDisplayMode(.inline)
+        .background(Theme.bg)
+        .navigationTitle("Playlists")
+        .navigationBarTitleDisplayMode(.large)
+        .toolbarColorScheme(.dark, for: .navigationBar)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button { newName = ""; newOpen = true } label: { Label("New playlist", systemImage: "plus") }
+                    Button { saveQueue() } label: { Label("Save current queue as playlist", systemImage: "list.bullet") }
+                        .disabled(player.queue.items.isEmpty)
+                    if model.youtubeOn {
+                        Button { linkText = ""; linkOpen = true } label: { Label("Add YouTube Music link", systemImage: "play.rectangle") }
+                    }
+                    Button { spotifyURL = ""; spotifyOpen = true } label: { Label("Import Spotify playlist", systemImage: "arrow.down.circle") }
+                } label: { Image(systemName: "plus") }.accessibilityLabel("Add")
+            }
+        }
         .task { await load() }
-    }
-
-    private func card(_ art: String?, _ title: String, _ sub: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            CoverView(src: art, size: 148, radius: 8)
-            Text(title).font(.ytp(14, .semibold)).foregroundStyle(Theme.text).lineLimit(2)
-            Text(sub).font(.ytp(12)).foregroundStyle(Theme.muted).lineLimit(2)
-        }.frame(width: 148, alignment: .leading)
-    }
-
-    private var createRow: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                TextField("New playlist", text: $name).ytpField().submitLabel(.done).onSubmit { create(tracks: []) }
-                Button { create(tracks: []) } label: { Label("Create", systemImage: "plus") }
-                    .buttonStyle(.pill(.primary)).disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
-            }
-            Button("Save current queue") { create(tracks: player.queue.items.map(\.track), useDefaultName: true) }
-                .buttonStyle(.pill()).disabled(player.queue.items.isEmpty)
+        .alert("New playlist", isPresented: $newOpen) {
+            TextField("Name", text: $newName)
+            Button("Create") { create(name: newName, tracks: []) }
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert("Add YouTube Music link", isPresented: $linkOpen) {
+            TextField("Playlist or album link", text: $linkText).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button("Add") { addLink(linkText) }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("Opens from YouTube Music each time, so it stays up to date.") }
+        .alert("Import Spotify playlist", isPresented: $spotifyOpen) {
+            TextField("Spotify playlist link", text: $spotifyURL).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button("Import") { importSpotify(spotifyURL) }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("Songs are found on YouTube (or Plex) when they play.") }
+        .confirmationDialog(pending.map { "Remove “\($0.name)”?" } ?? "", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }), titleVisibility: .visible) {
+            Button("Remove", role: .destructive) { if let p = pending { delete(p) }; pending = nil }
+            Button("Cancel", role: .cancel) { pending = nil }
         }
     }
 
-    @ViewBuilder private var linkedSection: some View {
-        if model.youtubeOn && !linked.isEmpty {
-            SectionTitle("From YouTube Music")
-            MutedText("Linked playlists and albums open from YouTube Music, so they stay up to date.")
-            LazyVGrid(columns: grid, alignment: .leading, spacing: 18) {
-                ForEach(linked) { l in
-                    ZStack(alignment: .topTrailing) {
+    private var list: some View {
+        List {
+            if !lists.isEmpty {
+                Section("Your playlists") {
+                    ForEach(lists) { p in
+                        NavigationLink(value: Route.playlist(id: p.id)) {
+                            rowLabel(p.thumbnail, p.name, "Playlist · \(p.count) song\(p.count == 1 ? "" : "s")")
+                        }
+                        .modifier(RowActions { pending = .local(p) })
+                    }
+                }
+            }
+            if showLinked {
+                Section {
+                    ForEach(linked) { l in
                         NavigationLink(value: Route.collection(id: l.id, title: l.title)) {
-                            card(l.thumbnail, l.title, l.subtitle ?? (l.id.hasPrefix("MPRE") ? "Album" : "Playlist"))
-                        }.buttonStyle(.plain)
-                        removeButton("Remove \(l.title)") {
-                            Task {
-                                do { try await AppEnvironment.shared.data.playlists.unlink(id: l.id); model.showToast("Removed “\(l.title)” from Playlists"); await load() }
-                                catch { model.showError(error) }
-                            }
+                            rowLabel(l.thumbnail, l.title, "\(l.id.hasPrefix("MPRE") ? "Album" : "Playlist") · YouTube Music" + (l.subtitle.map { " · \($0)" } ?? ""))
                         }
+                        .modifier(RowActions { pending = .linked(l) })
                     }
-                }
+                } header: { Text("YouTube Music") } footer: { Text("Opens from YouTube Music, so it stays up to date.") }
+            } else if hiddenLinked {
+                Section { } footer: { Text("\(linked.count) linked YouTube Music playlist\(linked.count == 1 ? " is" : "s are") hidden while YouTube is off.") }
             }
-        } else if !model.youtubeOn && !linked.isEmpty {
-            MutedText("Your \(linked.count) linked YouTube Music playlist\(linked.count == 1 ? " is" : "s are") hidden while YouTube is off (Settings → Audio sources).", size: 12)
-        } else if model.youtubeOn && loaded {
-            MutedText("Open a playlist or album from Home or Search and use “Link in Playlists” to keep it here.", size: 13)
-        }
-    }
-
-    private var spotifySection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SectionTitle("From Spotify")
-            HStack(spacing: 8) {
-                TextField("Paste a Spotify playlist link", text: $spotifyURL).ytpField().keyboardType(.URL)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                Button(importing ? "Importing…" : "Import") { importSpotify() }
-                    .buttonStyle(.pill(.primary)).disabled(importing || spotifyURL.trimmingCharacters(in: .whitespaces).isEmpty)
-            }
-            MutedText("The list stays in sync with Spotify. Songs are found on YouTube (or in Plex) only when they play. Spotify shows the first 100 songs; for longer playlists, “Sync now” on the playlist gets the rest through Chosic.", size: 12)
-            LazyVGrid(columns: grid, alignment: .leading, spacing: 18) {
-                ForEach(spotify) { s in
-                    ZStack(alignment: .topTrailing) {
+            if !spotify.isEmpty {
+                Section {
+                    ForEach(spotify) { s in
                         NavigationLink(value: Route.spotify(id: s.id)) {
-                            card(s.thumbnail, s.name, "\(s.count) songs" + (s.owner.map { " · \($0)" } ?? ""))
-                        }.buttonStyle(.plain)
-                        removeButton("Remove \(s.name)") {
-                            Task {
-                                do { try await AppEnvironment.shared.data.playlists.removeSpotify(id: s.id); model.showToast("Removed “\(s.name)”"); await load() }
-                                catch { model.showError(error) }
-                            }
+                            rowLabel(s.thumbnail, s.name, "Playlist · \(s.count) songs · Spotify")
                         }
+                        .modifier(RowActions { pending = .spotify(s) })
                     }
-                }
+                } header: { Text("Spotify") } footer: { Text("Spotify shows the first 100 songs; use “Sync now” on a playlist for the rest.") }
             }
         }
+        .listStyle(.insetGrouped).scrollContentBackground(.hidden).background(Theme.bg)
+        .scrollDismissesKeyboard(.interactively)
+        .refreshable { await load() }
     }
 
-    private func removeButton(_ label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: "xmark").font(.system(size: 12, weight: .bold)).foregroundStyle(.white)
-                .frame(width: 28, height: 28).background(Circle().fill(Color.black.opacity(0.65)))
+    private func rowLabel(_ art: String?, _ title: String, _ sub: String) -> some View {
+        HStack(spacing: 12) {
+            CoverView(src: art, size: 56, radius: 6)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.ytp(16, .medium)).foregroundStyle(Theme.text).lineLimit(1)
+                Text(sub).font(.ytp(13)).foregroundStyle(Theme.muted).lineLimit(1)
+            }
         }
-        .buttonStyle(.plain).padding(6).accessibilityLabel(label)
+        .frame(minHeight: 56)
     }
 
     private func load() async {
@@ -126,33 +156,84 @@ struct PlaylistsView: View {
         loaded = true
     }
 
-    private func create(tracks: [Track], useDefaultName: Bool = false) {
-        var n = name.trimmingCharacters(in: .whitespaces)
-        if n.isEmpty, useDefaultName { n = "Queue \(Date().formatted(date: .abbreviated, time: .omitted))" }
+    private func saveQueue() {
+        create(name: "Queue \(Date().formatted(date: .abbreviated, time: .omitted))", tracks: player.queue.items.map(\.track))
+    }
+
+    private func create(name: String, tracks: [Track]) {
+        let n = name.trimmingCharacters(in: .whitespaces)
         guard !n.isEmpty else { return }
         Task {
             do {
                 _ = try await AppEnvironment.shared.data.playlists.create(name: n, tracks: tracks)
                 model.showToast("Created \(n)")
-                name = ""
                 await load()
             } catch { model.showError(error) }
         }
     }
 
-    private func importSpotify() {
+    private func delete(_ d: Deletion) {
+        Task {
+            let svc = AppEnvironment.shared.data.playlists
+            do {
+                switch d {
+                case .local(let p): try await svc.delete(id: p.id); model.showToast("Deleted “\(p.name)”")
+                case .linked(let l): try await svc.unlink(id: l.id); model.showToast("Removed “\(l.title)” from Playlists")
+                case .spotify(let s): try await svc.removeSpotify(id: s.id); model.showToast("Removed “\(s.name)”")
+                }
+                await load()
+            } catch { model.showError(error) }
+        }
+    }
+
+    /// Accepts a full music.youtube.com / youtube.com link (`list=` or `/browse/…`) or a bare playlist/album id.
+    private func addLink(_ raw: String) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var id: String?
+        if let comps = URLComponents(string: text), let host = comps.host, host.contains("youtube") {
+            id = comps.queryItems?.first(where: { $0.name == "list" })?.value
+            if id == nil, comps.path.hasPrefix("/browse/") { id = String(comps.path.dropFirst("/browse/".count)) }
+        } else if !text.isEmpty, !text.contains("/"), !text.contains(" ") {
+            id = text
+        }
+        guard var pid = id, !pid.isEmpty else { model.showToast("That doesn't look like a YouTube Music playlist link"); return }
+        if pid.hasPrefix("VL") { pid = String(pid.dropFirst(2)) }
+        let final = pid
+        Task {
+            do {
+                let info = try? await AppEnvironment.shared.data.music.playlistInfo(id: final)
+                let title = info?.title ?? (final.hasPrefix("MPRE") ? "Album" : "Playlist")
+                _ = try await AppEnvironment.shared.data.playlists.link(LinkedPlaylist(id: final, title: title, subtitle: info?.artist, thumbnail: info?.thumbnail))
+                model.showToast("“\(title)” is now in Playlists")
+                await load()
+            } catch { model.showToast("Couldn't link it: \(YTPError.wrap(error).message)") }
+        }
+    }
+
+    private func importSpotify(_ raw: String) {
+        let url = raw.trimmingCharacters(in: .whitespaces)
+        guard !url.isEmpty, !importing else { return }
         importing = true
-        let url = spotifyURL.trimmingCharacters(in: .whitespaces)
         Task {
             do {
                 let p = try await AppEnvironment.shared.data.playlists.importSpotify(url: url)
                 model.showToast("Imported “\(p.name)” (\(p.tracks.count) songs)")
-                spotifyURL = ""
                 await load()
                 model.push(.spotify(id: p.id))
             } catch { model.showError(error) }
             importing = false
         }
+    }
+}
+
+/// Swipe + context-menu delete that asks for confirmation through `onDelete`.
+private struct RowActions: ViewModifier {
+    let onDelete: () -> Void
+    func body(content: Content) -> some View {
+        content
+            .listRowBackground(Theme.bg2)
+            .swipeActions(edge: .trailing) { Button(role: .destructive, action: onDelete) { Label("Remove", systemImage: "trash") } }
+            .contextMenu { Button(role: .destructive, action: onDelete) { Label("Remove", systemImage: "trash") } }
     }
 }
 #endif

@@ -14,13 +14,13 @@ struct ArtistView: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 14) {
+            LazyVStack(alignment: .leading, spacing: 20) {
                 if loading { Spinner() }
                 if let f = failure, !f.offline { ErrorLine(f.message) }
                 if failure?.offline == true { MutedText("You appear to be offline.", size: 14) }
                 if let page { content(page) }
             }
-            .padding(.horizontal, Metrics.page).padding(.bottom, 16)
+            .padding(.horizontal, Metrics.page).padding(.bottom, 24)
         }
         .navigationBarTitleDisplayMode(.inline)
         .task(id: id) { await load() }
@@ -55,14 +55,14 @@ struct ArtistView: View {
             }
             TrackList(tracks: page.topSongs) { i in Task { await player.play(tracks: page.topSongs, startingAt: i) } }
         }
-        ForEach(Array(page.shelves.enumerated()), id: \.offset) { _, shelf in
+        ForEach(Array(page.shelves.enumerated()), id: \.element.title) { _, shelf in
             ShelfView(title: shelf.title, items: shelf.items, moreRoute: moreRoute(shelf, artist: page.name))
         }
         if let d = page.description, !d.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 SectionTitle("About")
-                Text(d).font(.ytp(14)).foregroundStyle(Theme.muted).lineSpacing(4).lineLimit(expanded ? nil : 4)
-                if d.count > 280 { Button(expanded ? "Less" : "More") { expanded.toggle() }.buttonStyle(LinkButtonStyle()).font(.ytp(14, .semibold)) }
+                Text(d).font(.ytp(14)).foregroundStyle(Theme.muted).lineSpacing(4).lineLimit(expanded ? nil : 3)
+                if d.count > 120 { Button(expanded ? "Less" : "More") { expanded.toggle() }.buttonStyle(LinkButtonStyle()).font(.ytp(14, .semibold)) }
             }
         }
     }
@@ -149,7 +149,7 @@ struct BrowseGridView: View {
                     if page.items.isEmpty { MutedText("Nothing here.", size: 14) } else { CardGrid(items: page.items) }
                 }
             }
-            .padding(.horizontal, Metrics.page).padding(.bottom, 16)
+            .padding(.horizontal, Metrics.page).padding(.bottom, 24)
         }
         .navigationBarTitleDisplayMode(.inline)
         .task(id: id + (params ?? "")) {
