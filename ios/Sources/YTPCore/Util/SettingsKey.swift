@@ -26,6 +26,12 @@ public enum SettingsKey {
     public static let ytCookieSyncedAt = "ytmusic.cookie_synced_at"
     public static let ytCookieAccount = "ytmusic.cookie_account"
     public static let ytCookieSyncError = "ytmusic.cookie_sync_error"
+    public static let ytAccountName = "ytmusic.account_name"
+    public static let ytAccountHandle = "ytmusic.account_handle"
+    public static let ytAccountPhoto = "ytmusic.account_photo"
+    public static let ytAccountInfoAt = "ytmusic.account_info_at"
+    public static let ytVerifiedAt = "ytmusic.verified_at"
+    public static let ytAccountPrefix = "ytmusic.account_"
     public static let ytSessionExpired = "ytmusic.session_expired"
     public static let ytVisitorMain = "ytmusic.visitor"                  // new: visitorData of the main profile
     public static let ytResolverLastClient = "ytmusic.resolver_client"   // new: last InnerTube client that played
@@ -41,6 +47,13 @@ public enum SettingsKey {
     // Last.fm non-secret
     public static let lastfmUsername = "lastfm.username"
     public static let lastfmSyncLastRun = "lastfm.sync_last_run"
+
+    // Extra scrobble targets (non-secret; the tokens are in SecretKey). None of these is synced.
+    public static func scrobbleTargetEnabled(_ id: String) -> String { "scrobble.target.\(id).enabled" }
+    public static let listenbrainzUsername = "scrobble.listenbrainz.username"
+    public static let librefmUsername = "scrobble.librefm.username"
+    public static let customScrobbleURL = "scrobble.custom.url"
+    public static let customScrobbleUsername = "scrobble.custom.username"
 
     // Plex / Jellyfin non-secret
     public static let plexClientId = "plex.client_id"

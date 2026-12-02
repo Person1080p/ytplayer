@@ -251,6 +251,7 @@ public final class BackupService: Sendable {
             }
             try snap.execute("UPDATE sync_index SET pending = 1")
             try snap.execute("DELETE FROM sync_cache_uploads")
+            try snap.execute("DELETE FROM scrobble_queue")   // another device's unsent listens must not be sent from here
             try snap.execute("UPDATE sync_counter SET muted = 0 WHERE id = 1")
             // Sign-in fields without a token (secrets are only restored when the user opted in) would show a ghost sign-in.
             func has(_ k: String) -> Bool { !(restored[k] ?? self.secrets.secret(k) ?? "").isEmpty }
@@ -262,6 +263,9 @@ public final class BackupService: Sendable {
                 }
             }
             if !has(SecretKey.lastfmSessionKey) { try snap.execute("DELETE FROM settings WHERE key = ?1", [SettingsKey.lastfmUsername]) }
+            if !has(SecretKey.listenbrainzToken) { try snap.execute("DELETE FROM settings WHERE key = ?1", [SettingsKey.listenbrainzUsername]) }
+            if !has(SecretKey.librefmSessionKey) { try snap.execute("DELETE FROM settings WHERE key = ?1", [SettingsKey.librefmUsername]) }
+            if !has(SecretKey.customScrobbleToken) { try snap.execute("DELETE FROM settings WHERE key IN (?1, ?2)", [SettingsKey.customScrobbleURL, SettingsKey.customScrobbleUsername]) }
         }
         for t in Self.countedTables { summary.counts[t] = Int(try snap.queryOne("SELECT COUNT(*) FROM \(t)")?[0].int ?? 0) }
 

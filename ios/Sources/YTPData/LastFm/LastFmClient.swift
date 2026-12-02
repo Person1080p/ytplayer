@@ -155,6 +155,22 @@ public final class LastFmClient: LastFmService, Sendable {
         }
     }
 
+    /// Batched `track.scrobble` (`artist[0]`, `track[0]`, `timestamp[0]`, ...; up to 50 per call).
+    static func batchParams(_ listens: [ScrobbleListen]) -> [(String, String)] {
+        var p: [(String, String)] = []
+        for (i, l) in listens.enumerated() {
+            for (k, v) in trackParams(l.track) { p.append(("\(k)[\(i)]", v)) }
+            p.append(("timestamp[\(i)]", String(l.listenedAt)))
+        }
+        return p
+    }
+
+    public func scrobble(_ listens: [ScrobbleListen]) async throws {
+        guard !listens.isEmpty else { return }
+        let v = try await call("track.scrobble", Self.batchParams(listens), signed: true, withSession: true)
+        if (v.at("scrobbles", "@attr", "ignored")?.intValue ?? 0) > 0 { Log.warn("last.fm ignored part of a scrobble batch") }
+    }
+
     public func setLoved(_ track: Track, loved: Bool) async throws {
         try await setLoved(artist: Format.firstArtist(track.artist), title: track.title, loved: loved)
     }

@@ -55,6 +55,21 @@ public protocol YouTubeAuthService: Sendable {
     /// Deletes the cookie and all `ytmusic.cookie*` settings and resets the session state.
     /// (The app also clears the WKWebsiteDataStore.)
     func signOut() async
+    /// Fetches the account name / handle / photo with one `account/account_menu` call when missing or older than a day
+    /// (or `force`), and caches it in settings.
+    func refreshAccountInfo(force: Bool) async
+    /// The saved cookie header (to seed a web view's cookie store), nil when signed out.
+    func storedCookieHeader() async -> String?
+    /// Verifies the saved sign-in with one `account/account_menu` call and records the outcome.
+    func checkSession() async -> SessionCheck
+}
+
+public enum SessionCheck: String, Sendable { case valid, expired, unknown }
+
+public extension YouTubeAuthService {
+    func refreshAccountInfo(force: Bool) async {}
+    func storedCookieHeader() async -> String? { nil }
+    func checkSession() async -> SessionCheck { .unknown }
 }
 
 /// On-device YouTube audio stream resolution (spec-playback 3.2): InnerTube `/player` with the mobile client ladder,

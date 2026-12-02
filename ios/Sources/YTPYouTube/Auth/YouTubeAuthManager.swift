@@ -29,7 +29,11 @@ public final class YouTubeAuthManager: YouTubeAuthService, Sendable {
                                 account: settings.string(SettingsKey.ytCookieAccount),
                                 syncedAt: settings.int(SettingsKey.ytCookieSyncedAt),
                                 syncError: settings.string(SettingsKey.ytCookieSyncError),
-                                expiredSince: settings.int(SettingsKey.ytSessionExpired))
+                                expiredSince: settings.int(SettingsKey.ytSessionExpired),
+                                accountName: settings.string(SettingsKey.ytAccountName),
+                                accountHandle: settings.string(SettingsKey.ytAccountHandle),
+                                accountPhoto: settings.string(SettingsKey.ytAccountPhoto),
+                                verifiedAt: settings.int(SettingsKey.ytVerifiedAt))
     }
 
     public func state() async -> YouTubeAuthState { Self.readState(settings: settings, secrets: secrets) }
@@ -52,8 +56,9 @@ public final class YouTubeAuthManager: YouTubeAuthService, Sendable {
     }
 
     private func signIn(header: String, source: String) async throws -> String {
-        let account = try await verify(header)
+        let (account, info) = try await verifyInfo(header)
         await save(header, source: source, account: account)
+        cache(info)
         settings.set(SettingsKey.ytCookieSyncError, nil)
         await publish()
         return account
@@ -66,8 +71,9 @@ public final class YouTubeAuthManager: YouTubeAuthService, Sendable {
             }
             var replaced = false
             if header != client.storedCookie() {
-                let account = try await verify(header)
+                let (account, info) = try await verifyInfo(header)
                 await save(header, source: settings.string(SettingsKey.ytCookieSource) ?? "webview", account: account)
+                cache(info)
                 replaced = true
             } else {
                 settings.set(SettingsKey.ytCookieSyncedAt, String(clock.unixNow()))
@@ -79,6 +85,8 @@ public final class YouTubeAuthManager: YouTubeAuthService, Sendable {
             let e = YTPError.wrap(error)
             if e != .cancelled {
                 settings.set(SettingsKey.ytCookieSyncError, e.message)
+                // The saved cookie may still work: find out, so the page only warns when it really expired.
+                _ = await checkSession()
                 await publish()
             }
             throw e
@@ -88,13 +96,17 @@ public final class YouTubeAuthManager: YouTubeAuthService, Sendable {
     public func signOut() async {
         secrets.setSecret(SecretKey.ytmusicCookie, nil)
         settings.deleteAll(withPrefix: SettingsKey.ytCookiePrefix) // cookie_source, _synced_at, _account, _sync_error
+        settings.deleteAll(withPrefix: SettingsKey.ytAccountPrefix) // account_name, _handle, _photo, _info_at
+        settings.set(SettingsKey.ytVerifiedAt, nil)
         await client.resetSessionState()
         await publish()
     }
 
     /// Tries `header` with `account/account_menu` (always the candidate, whichever profile is active).
     /// The saved cookie is never touched here, so the previous one stays on failure.
-    func verify(_ header: String) async throws -> String {
+    func verify(_ header: String) async throws -> String { try await verifyInfo(header).account }
+
+    func verifyInfo(_ header: String) async throws -> (account: String, info: AccountInfo?) {
         let v: JSONValue
         do {
             v = try await client.post("account/account_menu", body: [:], creds: .cookie(header))
@@ -106,7 +118,45 @@ public final class YouTubeAuthManager: YouTubeAuthService, Sendable {
         guard let account = PageParsers.accountLabel(v) else {
             throw YTPError.badRequest("This sign-in has expired or was signed out — YouTube treats it as a logged-out visitor.")
         }
-        return account
+        return (account, PageParsers.accountInfo(v))
+    }
+
+    /// Caches name / handle / photo (daily refresh stamp) and the verified time.
+    private func cache(_ info: AccountInfo?) {
+        settings.set(SettingsKey.ytVerifiedAt, String(clock.unixNow()))
+        settings.set(SettingsKey.ytSessionExpired, nil)
+        guard let info else { return }
+        settings.set(SettingsKey.ytAccountName, info.name)
+        settings.set(SettingsKey.ytAccountHandle, info.handle)
+        settings.set(SettingsKey.ytAccountPhoto, info.photo)
+        settings.set(SettingsKey.ytAccountInfoAt, String(clock.unixNow()))
+    }
+
+    public func storedCookieHeader() async -> String? { client.storedCookie() }
+
+    public func refreshAccountInfo(force: Bool) async {
+        guard let header = client.storedCookie() else { return }
+        let age = settings.int(SettingsKey.ytAccountInfoAt).map { clock.unixNow() - $0 }
+        if !force, settings.string(SettingsKey.ytAccountName) != nil, let age, age < 86_400 { return }
+        if let (_, info) = try? await verifyInfo(header) {
+            cache(info)
+            await publish()
+        }
+    }
+
+    public func checkSession() async -> SessionCheck {
+        guard let header = client.storedCookie() else { return .unknown }
+        do {
+            let v = try await client.post("account/account_menu", body: [:], creds: .cookie(header))
+            if let info = PageParsers.accountInfo(v) {
+                cache(info)
+                await publish()
+                return .valid
+            }
+            if settings.int(SettingsKey.ytSessionExpired) == nil { settings.set(SettingsKey.ytSessionExpired, String(clock.unixNow())) }
+            await publish()
+            return .expired
+        } catch { return .unknown }
     }
 
     private func save(_ header: String, source: String, account: String) async {

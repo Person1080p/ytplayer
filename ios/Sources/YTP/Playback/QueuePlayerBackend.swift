@@ -138,8 +138,9 @@ final class QueuePlayerBackend: PlaybackBackend {
             player.removeAllItems()
             player.insert(cur, after: nil)
         }
+        // Through the chaser, so its completion unpins the engine's 0 (the end-of-song observations are ignored).
         chaser.reset()
-        cur.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: nil)
+        chaser.seek(cur, to: 0)
         wantsPlay = true
         player.play()
     }
@@ -178,12 +179,12 @@ final class QueuePlayerBackend: PlaybackBackend {
         if let start = pendingStart, cur.prepared.item.status == .readyToPlay {
             pendingStart = nil
             let item = cur.prepared.item
-            item.seek(to: CMTime(seconds: start, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            item.seek(to: CMTime(seconds: start, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         guard let self, self.current?.prepared.item === item else { return }
                         // A seek made before the item was ready ends here: unpin the engine's seek target.
-                        if let g = self.currentGeneration { self.onEvent?(.seekCompleted(generation: g, target: start)) }
+                        if finished, let g = self.currentGeneration { self.onEvent?(.seekCompleted(generation: g, target: start)) }
                         if self.wantsPlay { self.player.play() }
                     }
                 }

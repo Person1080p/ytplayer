@@ -34,15 +34,6 @@ struct RootView: View {
         .overlay(alignment: .bottom) { ToastView() }
         .fullScreenCover(isPresented: $model.showSignIn) { GoogleSignInSheet() }
         .appSheets()
-        .sheet(isPresented: $model.showQueue) {
-            NavigationStack {
-                QueueView()
-                    .navigationTitle("Queue").navigationBarTitleDisplayMode(.inline)
-                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { model.showQueue = false } } }
-            }
-            .presentationDetents([.large]).presentationDragIndicator(.visible)
-            .presentationBackground(Theme.bg).presentationCornerRadius(18).preferredColorScheme(.dark)
-        }
         .sheet(item: $model.safariURL) { url in SafariView(url: url).ignoresSafeArea() }
     }
 
@@ -132,8 +123,8 @@ extension View {
         }
     }
 
-    /// The global track menu / picker / audio source sheets (spec-ui 1.4, 4.10). Presented from the root, or from
-    /// Now Playing while it covers the root.
+    /// The global track menu / picker / audio source / queue sheets (spec-ui 1.4, 4.10): one presenter for all of
+    /// them. Presented from the root, above the Now Playing overlay (a sheet sits above the window's content).
     func appSheets() -> some View { modifier(AppSheets()) }
 }
 
@@ -145,18 +136,29 @@ private struct AppSheets: ViewModifier {
             get: { model.sheet },
             set: { if $0 == nil { model.sheet = nil } }
         )) { sheet in
-            Group {
-                switch sheet {
-                case .trackMenu(let t): TrackMenuSheet(track: t)
-                case .playlistPicker(let tracks): PlaylistPickerSheet(tracks: tracks)
-                case .audioSource(let t): AudioSourceSheet(track: t)
+            switch sheet {
+            case .queue:
+                QueueSheet()
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                    .presentationBackground(Theme.bg)
+                    .presentationCornerRadius(18)
+                    .preferredColorScheme(.dark)
+            default:
+                Group {
+                    switch sheet {
+                    case .trackMenu(let t): TrackMenuSheet(track: t)
+                    case .playlistPicker(let tracks): PlaylistPickerSheet(tracks: tracks)
+                    case .audioSource(let t): AudioSourceSheet(track: t)
+                    case .queue: EmptyView()
+                    }
                 }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationBackground(Theme.bg2)
+                .presentationCornerRadius(18)
+                .preferredColorScheme(.dark)
             }
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-            .presentationBackground(Theme.bg2)
-            .presentationCornerRadius(18)
-            .preferredColorScheme(.dark)
         }
     }
 }

@@ -1,6 +1,7 @@
 #if os(iOS)
 import SwiftUI
 import YTPCore
+import YTPYouTube
 
 // MARK: - YouTube Music (4.8.2)
 
@@ -8,72 +9,99 @@ struct YouTubePage: View {
     @Environment(AppModel.self) private var model
     @State private var refreshing = false
     @State private var confirmSignOut = false
+    @State private var showPaste = false
 
     private var auth: YouTubeAuthState { model.status.ytmusic }
+    private var health: SessionHealth { SessionHealth.from(auth) }
+    private var now: Int { Int(Date().timeIntervalSince1970) }
 
     var body: some View {
         List {
             if !model.youtubeOn {
                 SettingsGroup(footer: "YouTube is off in Audio sources, so the app doesn't use YouTube Music.") {
                     if auth.authenticated {
-                        LabeledContent("Account", value: auth.account ?? "Signed in")
-                        SettingsNote("Not used while YouTube is off.")
+                        LabeledContent("Account", value: auth.accountName ?? auth.account ?? "Signed in")
                     }
                 }
-            } else {
+            } else if auth.authenticated {
                 SettingsGroup("Account", footer: "Your sign-in is stored only on this device.",
                               info: "Search, radio and public playlists work without an account. Signing in adds your personalised home feed, liked songs import, and reporting plays to your YouTube history.") {
-                    if auth.authenticated { signedIn } else { signedOutRows }
-                }
-                if !auth.authenticated {
-                    SettingsGroup("Or paste a cookie") {
-                        DisclosureGroup("Paste a cookie (e.g. from another computer)") {
-                            CookiePasteForm { account in
-                                model.showToast("Signed in as \(account)")
-                                Task { await model.refreshStatus() }
-                            }.padding(.vertical, 6)
+                    accountHeader
+                    if model.status.profile.active == .fresh { SettingsNote("Not used right now: Fresh start is on.", .warn) }
+                    if health == .expired {
+                        SettingsNote("YouTube no longer accepts this sign-in.", .danger)
+                        Button("Sign in again") { model.showSignIn = true }.fontWeight(.semibold)
+                    } else {
+                        if let at = auth.verifiedAt ?? auth.syncedAt {
+                            SettingsNote("Last verified \(Format.ago(at, now: now))")
+                        }
+                        if health == .healthyQuiet, let e = auth.syncError {
+                            if let at = auth.syncedAt { SettingsNote("Last refreshed \(Format.ago(at, now: now))") }
+                            SettingsDetails { SettingsNote("Couldn't refresh the sign-in: \(e). The saved sign-in still works.") }
                         }
                     }
                 }
-            }
-            if auth.authenticated {
+                SettingsGroup("Actions") {
+                    if health != .expired { Button("Sign in again") { model.showSignIn = true } }
+                    Button("Paste new cookie") { showPaste.toggle() }
+                    if showPaste {
+                        CookiePasteForm { account in
+                            showPaste = false
+                            model.showToast("Signed in as \(account)")
+                            Task { await model.refreshStatus() }
+                        }.padding(.vertical, 6)
+                    }
+                    Button(refreshing ? "Refreshing…" : "Refresh now") { refresh() }.disabled(refreshing)
+                }
                 Section {
                     Button("Sign out", role: .destructive) { confirmSignOut = true }
                 }
                 .listRowBackground(Theme.bg2)
+            } else {
+                SettingsGroup("Account", footer: "Your sign-in is stored only on this device.",
+                              info: "Search, radio and public playlists work without an account. Signing in adds your personalised home feed, liked songs import, and reporting plays to your YouTube history.") {
+                    Button("Sign in with Google") { model.showSignIn = true }
+                }
+                SettingsGroup("Or paste a cookie") {
+                    DisclosureGroup("Paste a cookie (e.g. from another computer)") {
+                        CookiePasteForm { account in
+                            model.showToast("Signed in as \(account)")
+                            Task { await model.refreshStatus() }
+                        }.padding(.vertical, 6)
+                    }
+                }
             }
         }
         .settingsPage("YouTube Music")
+        .task {
+            guard auth.authenticated, model.youtubeOn else { return }
+            await AppEnvironment.shared.youtube.auth.refreshAccountInfo(force: false)
+            await model.refreshStatus()
+        }
         .confirmationDialog("Sign out of YouTube Music on this device?", isPresented: $confirmSignOut, titleVisibility: .visible) {
             Button("Sign out", role: .destructive) { signOut() }
             Button("Cancel", role: .cancel) {}
         }
     }
 
-    @ViewBuilder private var signedIn: some View {
-        let checked = auth.syncedAt.map { " · checked \(Format.ago($0, now: Int(Date().timeIntervalSince1970)))" } ?? ""
-        let origin = auth.source == "webview" ? "Kept fresh from the sign-in web view\(checked)" : "From a pasted cookie"
-        LabeledContent("Signed in as", value: auth.account ?? "")
-        SettingsNote(origin)
-        if model.status.profile.active == .fresh {
-            SettingsNote("Not used right now: Fresh start is on.", .warn)
-        }
-        if auth.expiredSince != nil {
-            SettingsNote("The sign-in has expired. Sign in again.", .danger)
-            Button("Sign in with Google") { model.showSignIn = true }
-        }
-        if auth.source == "webview" {
-            Button(refreshing ? "Refreshing…" : "Refresh sign-in") { refresh() }.disabled(refreshing)
-        }
-        if let e = auth.syncError, !e.isEmpty {
-            SettingsDetails(title: "Refresh problem") {
-                SettingsNote("Couldn't refresh the sign-in (\(e)). That's fine while it keeps working: the saved sign-in is still used.")
+    /// Avatar + name + handle, with how the sign-in was made as a caption.
+    private var accountHeader: some View {
+        let name = auth.accountName ?? auth.account ?? "YouTube account"
+        return HStack(spacing: 12) {
+            AsyncImage(url: auth.accountPhoto.flatMap { URL(string: $0) }) { img in
+                img.resizable().scaledToFill()
+            } placeholder: {
+                Image(systemName: "person.crop.circle.fill").resizable().foregroundStyle(Theme.muted)
+            }
+            .frame(width: 44, height: 44).clipShape(Circle())
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).font(.headline).foregroundStyle(Theme.text).lineLimit(1)
+                if let h = auth.accountHandle { Text(h).font(.subheadline).foregroundStyle(Theme.muted).lineLimit(1) }
+                Text(auth.source == "webview" ? "via Google sign-in" : "via pasted cookie").font(.caption).foregroundStyle(Theme.muted)
             }
         }
-    }
-
-    @ViewBuilder private var signedOutRows: some View {
-        Button("Sign in with Google") { model.showSignIn = true }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
     }
 
     private func refresh() {

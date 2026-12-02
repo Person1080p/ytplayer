@@ -25,7 +25,7 @@ struct ImportPanel: View {
             Section {
                 if yt { ytRow }
                 lastfmRows
-                if model.prefs.deezer { deezerRows }
+                deezerRows
             } header: {
                 Text("Services")
             } footer: {
@@ -34,7 +34,7 @@ struct ImportPanel: View {
             }
             Section {
                 linkRow("doc.text", "Import a file", "CSV, JSON, M3U, plist, zip backup") { picking = true }
-                linkRow("music.note.list", "Spotify playlist CSV", "Export with Exportify or Chosic") { picking = true }
+                linkRow("music.note.list", "Spotify playlist CSV", "Exportify or Chosic export") { picking = true }
                 if let file {
                     HStack {
                         Label("\(file.name) · \(max(1, file.size / 1024)) KB", systemImage: "paperclip").font(.ytp(14)).lineLimit(1)

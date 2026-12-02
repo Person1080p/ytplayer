@@ -89,13 +89,52 @@ import YTPCore
     }
 
     @Test func pagingTriggersOnlyNearTheEnd() {
-        let screen = 800.0
+        let screen = 800.0, content = 5000.0
         #expect(HomePaging.triggerDistance == 0.6)
-        #expect(HomePaging.shouldLoad(contentBottom: 5000, viewport: screen) == false)
-        #expect(HomePaging.shouldLoad(contentBottom: screen + 0.7 * screen, viewport: screen) == false)
-        #expect(HomePaging.shouldLoad(contentBottom: screen + 0.5 * screen, viewport: screen))
-        #expect(HomePaging.shouldLoad(contentBottom: 300, viewport: screen)) // content shorter than the screen
-        #expect(HomePaging.shouldLoad(contentBottom: 300, viewport: 0) == false) // no geometry yet
+        func near(_ offset: Double, insets: Double = 0, content: Double = content, container: Double = screen) -> Bool {
+            HomePaging.isNearBottom(offset: offset, container: container, content: content, insets: insets)
+        }
+        #expect(near(0) == false)                                   // top of a long feed
+        #expect(near(content - screen) == true)                     // fully scrolled down
+        #expect(near(content - screen - 0.7 * screen) == false)     // 0.7 screens left
+        #expect(near(content - screen - 0.5 * screen) == true)      // 0.5 screens left
+        #expect(near(0, content: 300) == true)                      // content shorter than the screen
+        #expect(near(0, content: 300, container: 0) == false)       // no geometry yet
+        // Top inset: at the top the offset is -insets.top, which changes nothing about the bottom.
+        #expect(near(-59, content: 300) == true)
+        #expect(near(-59) == false)
+    }
+
+    @Test func pagingAccountsForTheBottomInset() {
+        // Tab bar + mini-player clearance (here 150 pt) cover the bottom of the scroll view: fully scrolled down, the
+        // offset is content + insets - container, and the visible bottom is exactly the end of the content.
+        let screen = 800.0, content = 5000.0, insets = 150.0
+        let maxOffset = content + insets - screen
+        #expect(HomePaging.isNearBottom(offset: maxOffset, container: screen, content: content, insets: insets))
+        // 0.65 screens of content still hidden below the clearance: not yet (it would be if the inset were ignored).
+        let offset = maxOffset - 0.65 * screen
+        #expect(HomePaging.isNearBottom(offset: offset, container: screen, content: content, insets: insets) == false)
+        #expect(HomePaging.isNearBottom(offset: offset, container: screen, content: content, insets: 0))
+        #expect(HomePaging.isNearBottom(offset: maxOffset - 0.5 * screen, container: screen, content: content, insets: insets))
+    }
+
+    @Test func pagingStateGuards() {
+        func can(token: Bool = true, loading: Bool = false, more: Bool = false, failed: Bool = false) -> Bool {
+            HomePaging.canLoadMore(hasContinuation: token, loading: loading, loadingMore: more, moreFailed: failed)
+        }
+        #expect(can())
+        #expect(can(token: false) == false)   // end of feed
+        #expect(can(loading: true) == false)  // first page / refresh in flight
+        #expect(can(more: true) == false)     // a page is in flight (single flight)
+        #expect(can(failed: true) == false)   // waits for the retry row
+    }
+
+    @Test func nextTokenEndsOnEmptyOrRepeatedPages() {
+        #expect(HomePaging.next(after: "v|a", shelves: 3, continuation: "v|b") == "v|b")
+        #expect(HomePaging.next(after: "v|a", shelves: 3, continuation: nil) == nil)
+        #expect(HomePaging.next(after: "v|a", shelves: 0, continuation: "v|b") == nil)   // empty page ends the feed
+        #expect(HomePaging.next(after: "v|a", shelves: 3, continuation: "v|a") == nil)   // same token: no loop
+        #expect(HomePaging.next(after: "v|a", shelves: 3, continuation: "") == nil)
     }
 
     @Test func footerEndsOnlyWhenTheFeedIsReallyDone() {

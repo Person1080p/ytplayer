@@ -23,6 +23,7 @@ public struct DataServices: Sendable {
     public let youtubeMatches: YouTubeMatchManager
     public let missing: MissingAudioRepository
     public let reporter: PlaybackReporter
+    public let scrobble: ScrobbleHub
     public let artwork: ArtworkResolver
     public let recommender: Recommender
     public let hub: LibraryHub
@@ -59,7 +60,8 @@ public struct DataServices: Sendable {
                                 tracks: store.tracks, settings: kv, http: http, clock: clock, changes: changes, notifier: notifier)
         playlists = PlaylistManager(db: store.db, tracks: store.tracks, http: http, clock: clock, changes: changes, queue: queue)
         youtubeMatches = YouTubeMatchManager(db: store.db, deferred: deferred, missing: missing, tracks: store.tracks, clock: clock)
-        reporter = PlaybackReporter(db: store.db, tracks: store.tracks, lastfm: lastfm, youtube: youtube,
+        scrobble = ScrobbleHub(lastfm: lastfm, http: http, settings: kv, secrets: secrets, db: store.db, clock: clock)
+        reporter = PlaybackReporter(db: store.db, tracks: store.tracks, scrobbler: scrobble, youtube: youtube,
                                     youtubeAuth: youtubeAuth, settings: kv, clock: clock, changes: changes)
         let pl = playlists
         reporter.artHook.set { await pl.artOnPlay(videoId: $0) }

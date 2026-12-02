@@ -40,7 +40,7 @@ struct MiniPlayerBar: View {
                 if dx < -50 { player.next() } else if dx > 50 { player.previous() }
             })
             .contextMenu {
-                Button { model.showQueue = true } label: { Label("Show queue", systemImage: "list.bullet") }
+                Button { model.sheet = .queue } label: { Label("Show queue", systemImage: "list.bullet") }
             }
             .padding(.horizontal, 6).padding(.bottom, 4)
             .accessibilityElement(children: .contain)
@@ -60,10 +60,14 @@ struct MiniPlayerBar: View {
                         let s = min(1, max(0, r.lowerBound / d)), e = min(1, max(0, r.upperBound / d))
                         Rectangle().fill(Theme.seekBuffered).frame(width: max(0, (e - s) * w)).offset(x: s * w)
                     }
+                    // Eased between the 4 Hz position updates.
                     Rectangle().fill(Theme.accent).frame(width: min(1, max(0, snap.position / d)) * w)
                         .animation(.linear(duration: 0.25), value: snap.position)
                 }
             }
+            // A new identity per track: the bar starts at the new track's 0 instead of sliding back from where the
+            // previous one was (it resets in the same frame as the title, Now Playing and the lock screen).
+            .id(snap.currentUID)
         }
         .frame(height: 2)
     }

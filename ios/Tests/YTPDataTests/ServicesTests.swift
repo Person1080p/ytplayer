@@ -285,7 +285,7 @@ import YTPCore
         #expect(all.count == 1 && all[0][1].int == 1 && all[0][2].int == 1)
         #expect(h.youtube.historyPings == ["dQw4w9WgXcQ"])
         let methods = h.http.requests.map { String(decoding: $0.body ?? Data(), as: UTF8.self) }
-        #expect(methods.contains { $0.contains("track.updateNowPlaying") } && methods.contains { $0.contains("track.scrobble") && $0.contains("timestamp=") })
+        #expect(methods.contains { $0.contains("track.updateNowPlaying") } && methods.contains { $0.contains("track.scrobble") && $0.contains("timestamp%5B0%5D=") })
         let entry = try #require(try await h.services.history.history().first)
         #expect(entry.track.title == "Song" && entry.scrobbled && entry.source == "youtube")
     }
@@ -308,6 +308,7 @@ import YTPCore
         try db.execute("INSERT INTO history(video_id,played_at,source,scrobbled,yt_reported,profile) VALUES('oldoldoldol',?1,'youtube',0,0,'main')", [now - 2 * 86400])
         h.youtube.failHistory = false
         h.http.handler = { _ in FakeHTTP.json("{}") }
+        h.clock.advance(3600)                  // past the first failure's backoff
         await r.retryPending()
         let all = try db.query("SELECT played_at, scrobbled, yt_reported FROM history ORDER BY id")
         #expect(all[0][1].int == 1 && all[0][2].int == 1)               // recent one retried

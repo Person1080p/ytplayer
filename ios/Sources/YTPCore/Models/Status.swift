@@ -27,11 +27,20 @@ public struct YouTubeAuthState: Codable, Hashable, Sendable {
     public var syncError: String?
     /// Unix seconds since YouTube answers as signed out (`ytmusic.session_expired`).
     public var expiredSince: Int?
+    /// From `account/account_menu` (cached, refreshed daily): display name, `@handle`, photo URL.
+    public var accountName: String?
+    public var accountHandle: String?
+    public var accountPhoto: String?
+    /// Unix seconds of the last time YouTube accepted the saved sign-in (`ytmusic.verified_at`).
+    public var verifiedAt: Int?
 
     public init(authenticated: Bool = false, activeNow: Bool = false, source: String? = nil, account: String? = nil,
-                syncedAt: Int? = nil, syncError: String? = nil, expiredSince: Int? = nil) {
+                syncedAt: Int? = nil, syncError: String? = nil, expiredSince: Int? = nil,
+                accountName: String? = nil, accountHandle: String? = nil, accountPhoto: String? = nil, verifiedAt: Int? = nil) {
         self.authenticated = authenticated; self.activeNow = activeNow; self.source = source; self.account = account
         self.syncedAt = syncedAt; self.syncError = syncError; self.expiredSince = expiredSince
+        self.accountName = accountName; self.accountHandle = accountHandle; self.accountPhoto = accountPhoto
+        self.verifiedAt = verifiedAt
     }
 
     public static let signedOut = YouTubeAuthState()

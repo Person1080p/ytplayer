@@ -32,7 +32,8 @@ private let jar = [
         #expect(env.secrets.secret(SecretKey.ytmusicCookie) == "SID=s; __Secure-3PAPISID=p")
         let s = await m.state()
         #expect(s == YouTubeAuthState(authenticated: true, activeNow: true, source: "webview", account: "Ann (@ann)",
-                                      syncedAt: 1_700_000_000, syncError: nil, expiredSince: nil))
+                                      syncedAt: 1_700_000_000, syncError: nil, expiredSince: nil,
+                                      accountName: "Ann", accountHandle: "@ann", accountPhoto: nil, verifiedAt: 1_700_000_000))
         env.settings.set(SettingsKey.profileActive, "fresh")
         #expect(await m.state().activeNow == false)
     }

@@ -151,7 +151,7 @@ struct SettingsNavRow: View {
 }
 
 enum SettingsPage: Hashable {
-    case sources, youtube, plex, jellyfin, lastfm, folder, playback, offline, server, backup, ytdlp, spotify, requestLog
+    case sources, youtube, plex, jellyfin, lastfm, scrobbling, listenbrainz, librefm, customScrobble, folder, playback, offline, server, backup, ytdlp, requestLog
 }
 
 struct SettingsPageView: View {
@@ -163,13 +163,16 @@ struct SettingsPageView: View {
         case .plex: PlexPage()
         case .jellyfin: JellyfinPage()
         case .lastfm: LastFmPage()
+        case .scrobbling: ScrobblingPage()
+        case .listenbrainz: ListenBrainzPage(kind: .listenbrainz)
+        case .librefm: LibreFmPage()
+        case .customScrobble: ListenBrainzPage(kind: .custom)
         case .folder: FolderPage()
         case .playback: PlaybackPage()
         case .offline: OfflineSongsPage()
         case .server: ServerSyncSection()
         case .backup: BackupSection()
         case .ytdlp: SettingsYtDlpSection()
-        case .spotify: SpotifyInfoPage()
         case .requestLog: RequestLogPanel()
         }
     }
@@ -193,7 +196,7 @@ struct SettingsView: View {
                 SettingsNavRow(icon: "play.rectangle.fill", tint: Theme.youtubeBadge, title: "YouTube Music", value: youtubeValue.text, valueTone: youtubeValue.tone, page: .youtube)
                 SettingsNavRow(icon: "chevron.right.2", tint: Theme.plex, title: "Plex", value: st.plex.connected ? "Connected" : "Not connected", page: .plex)
                 SettingsNavRow(icon: "server.rack", tint: Theme.jellyfinBadge, title: "Jellyfin", value: st.jellyfin.connected ? (st.jellyfin.user ?? "Connected") : "Not connected", page: .jellyfin)
-                SettingsNavRow(icon: "dot.radiowaves.left.and.right", tint: Color(hex: 0xd51007), title: "Last.fm", value: lastFmValue, page: .lastfm)
+                SettingsNavRow(icon: "dot.radiowaves.left.and.right", tint: Color(hex: 0xd51007), title: "Scrobbling", value: ScrobblingPage.summary(model), page: .scrobbling)
                 SettingsNavRow(icon: "folder.fill", tint: Theme.folderBadge, title: "Music folder", value: folderValue, page: .folder)
             }
             SettingsGroup("Playback") {
@@ -211,11 +214,6 @@ struct SettingsView: View {
                 }
                 .tint(Theme.accent)
                 .accessibilityHint("Listen as a brand-new user: no listening history, not signed in to YouTube, no scrobbling")
-                Toggle(isOn: Binding(get: { model.prefs.deezer }, set: { v in model.updatePrefs { $0.deezer = v } })) {
-                    Label { Text("Deezer import").foregroundStyle(Theme.text) } icon: { Image(systemName: "music.note.list").foregroundStyle(Theme.muted) }
-                }
-                .tint(Theme.accent)
-                SettingsNavRow(icon: "square.and.arrow.down", tint: .green, title: "Spotify import", page: .spotify)
                 SettingsNavRow(icon: "terminal.fill", tint: .gray, title: "yt-dlp", value: ytdlp, page: .ytdlp)
                 SettingsNavRow(icon: "list.bullet.rectangle", tint: .gray, title: "YouTube request log", value: model.prefs.logYoutube ? "On" : "Off", page: .requestLog)
                 if st.profile.freshPlays > 0 || st.profile.active == .fresh {
@@ -237,7 +235,6 @@ struct SettingsView: View {
             case "sources": model.paths[.settings, default: []].append(.settings(.sources))
             case "jellyfin": model.paths[.settings, default: []].append(.settings(.jellyfin))
             case "music-folder": model.paths[.settings, default: []].append(.settings(.folder))
-            case "spotify": model.paths[.settings, default: []].append(.settings(.spotify))
             default: break
             }
             model.settingsAnchor = nil
@@ -414,19 +411,7 @@ struct SourcesPage: View {
     }
 }
 
-// MARK: - Spotify / Version
-
-struct SpotifyInfoPage: View {
-    var body: some View {
-        List {
-            SettingsGroup("Spotify playlists", footer: "Imported playlists show their first 100 songs. For longer ones, tap “Sync now” on the playlist.",
-                          info: "Spotify playlists imported on the Playlists page show their first 100 songs from Spotify's public page. For longer ones, “Sync now” on the playlist copies its link and opens Chosic's playlist exporter: paste the link there, download the CSV and open it with YTP (Share → YTP, or “Or choose the CSV” on the playlist) to fill in the rest.") {
-                Text("Export a long playlist as CSV, then open it with YTP to fill in the rest.").foregroundStyle(Theme.text)
-            }
-        }
-        .settingsPage("Spotify import")
-    }
-}
+// MARK: - Version
 
 struct VersionRow: View {
     @Environment(AppModel.self) private var model

@@ -2,6 +2,7 @@
 import Foundation
 import WebKit
 import YTPCore
+import YTPYouTube
 
 /// Keeps the saved sign-in fresh (ARCHITECTURE 9.5): loads music.youtube.com in a hidden `WKWebView` on the same
 /// data store, re-reads the cookies and hands them to `auth.refresh`. At most every 6 h unless forced.
@@ -24,6 +25,23 @@ final class CookieRefresher: NSObject, WKNavigationDelegate {
         await model.refreshStatus()
         guard model.youtubeOn, model.status.ytmusic.authenticated else { return }
         _ = await refresh()
+        await AppEnvironment.shared.youtube.auth.refreshAccountInfo(force: false)
+    }
+
+    /// A pasted cookie never went through the web view, so its cookie store is empty: seed it with the saved cookies
+    /// (youtube.com / google.com, secure) so music.youtube.com loads signed in and rotates `__Secure-3PSIDTS`.
+    static func seedIfNeeded() async {
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        let jar = CookieJar.map(await store.allCookies())
+        guard CookieSeed.needsSeeding(jar: jar),
+              let header = await AppEnvironment.shared.youtube.auth.storedCookieHeader() else { return }
+        let expires = Date().addingTimeInterval(400 * 86_400)
+        for e in CookieSeed.entries(fromHeader: header) {
+            var props: [HTTPCookiePropertyKey: Any] = [.name: e.name, .value: e.value, .domain: e.domain, .path: "/", .expires: expires]
+            if e.secure { props[.secure] = "TRUE" }
+            if e.httpOnly { props[HTTPCookiePropertyKey("HttpOnly")] = "TRUE" }
+            if let c = HTTPCookie(properties: props) { await store.setCookie(c) }
+        }
     }
 
     /// Returns true when the saved cookie was replaced. Errors are recorded by the auth service.
@@ -34,6 +52,7 @@ final class CookieRefresher: NSObject, WKNavigationDelegate {
         defer { running = false }
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastKey)
 
+        await Self.seedIfNeeded()
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
         let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: config)

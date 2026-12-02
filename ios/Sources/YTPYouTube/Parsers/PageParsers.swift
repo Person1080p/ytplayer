@@ -220,6 +220,17 @@ public enum PageParsers {
         }
     }
 
+    /// `account/account_menu` header (ytmusicapi `get_account_info`): `accountName.runs[0].text`,
+    /// `channelHandle.runs[0].text`, `accountPhoto.thumbnails[0].url`. nil = signed out.
+    public static func accountInfo(_ v: JSONValue) -> AccountInfo? {
+        guard let h = JSONWalk.firstDeep(v, "activeAccountHeaderRenderer") else { return nil }
+        let thumbs = h.at("accountPhoto", "thumbnails")?.arrayValue ?? []
+        let photo = thumbs.last?["url"]?.stringValue
+        let name = JSONWalk.text(h["accountName"])
+        let handle = JSONWalk.text(h["channelHandle"])
+        return AccountInfo(name: name.isEmpty ? nil : name, handle: handle.isEmpty ? nil : handle, photo: photo)
+    }
+
     /// `responseContext.serviceTrackingParams[*].params[*]` `logged_in`: "1" = signed in. nil when absent.
     public static func loggedIn(_ v: JSONValue) -> Bool? {
         guard let services = v.at("responseContext", "serviceTrackingParams")?.arrayValue else { return nil }
@@ -241,4 +252,11 @@ public enum PageParsers {
                      duration: d["lengthSeconds"]?.stringValue.flatMap { Int($0) },
                      thumbnail: JSONWalk.lastThumbnail(d["thumbnail"]))
     }
+}
+
+public struct AccountInfo: Equatable, Sendable {
+    public var name: String?
+    public var handle: String?
+    public var photo: String?
+    public init(name: String?, handle: String?, photo: String?) { self.name = name; self.handle = handle; self.photo = photo }
 }

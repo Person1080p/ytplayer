@@ -11,12 +11,15 @@ enum AppSheet: Identifiable, Equatable {
     case trackMenu(Track)
     case playlistPicker([Track])
     case audioSource(Track)
+    /// Up next / history (Now Playing button, mini player long-press, `ytp://queue`).
+    case queue
 
     var id: String {
         switch self {
         case .trackMenu(let t): return "menu-\(t.videoId)"
         case .playlistPicker: return "picker"
         case .audioSource(let t): return "source-\(t.videoId)"
+        case .queue: return "queue"
         }
     }
 }
@@ -35,8 +38,14 @@ final class AppModel {
     enum Tab: Hashable, CaseIterable { case home, search, library, playlists, settings }
 
     var tab: Tab = .home
-    /// The Queue sheet (Now Playing button, mini player long-press, `ytp://queue`).
-    var showQueue = false
+    /// The Queue sheet, presented through the one global sheet (`sheet == .queue`) so it never races a sibling
+    /// `.sheet` modifier. Opens over Now Playing without closing it.
+    var showQueue: Bool {
+        get { sheet == .queue }
+        set {
+            if newValue { sheet = .queue } else if sheet == .queue { sheet = nil }
+        }
+    }
     var paths: [Tab: [Route]] = [:]
     var toast: String?
     /// Resting state of Now Playing. The live drag position lives in `NowPlayingPanel` (not here), so a drag
@@ -245,7 +254,7 @@ final class AppModel {
     func run(_ action: DeepLinkAction) {
         switch action {
         case .tab(let t): tab = t
-        case .queue: showQueue = true
+        case .queue: sheet = .queue
         case .push(let t, let route):
             tab = t
             paths[t, default: []].append(route)

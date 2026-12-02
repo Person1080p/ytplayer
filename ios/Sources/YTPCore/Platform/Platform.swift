@@ -18,7 +18,12 @@ public enum SecretKey {
     public static let lastfmApiKey = "lastfm.api_key"
     public static let lastfmApiSecret = "lastfm.api_secret"
     public static let syncServerToken = "sync.server_token"
-    public static let all = [ytmusicCookie, plexToken, plexAccountToken, jellyfinToken, lastfmSessionKey, lastfmApiKey, lastfmApiSecret, syncServerToken]
+    /// Extra scrobble targets (never server-synced; included in the opt-in backup secrets).
+    public static let listenbrainzToken = "scrobble.listenbrainz.token"
+    public static let librefmSessionKey = "scrobble.librefm.session_key"
+    public static let customScrobbleToken = "scrobble.custom.token"
+    public static let all = [ytmusicCookie, plexToken, plexAccountToken, jellyfinToken, lastfmSessionKey, lastfmApiKey, lastfmApiSecret, syncServerToken,
+                             listenbrainzToken, librefmSessionKey, customScrobbleToken]
 }
 
 public final class InMemorySecretStore: SecretStore, @unchecked Sendable {

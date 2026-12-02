@@ -115,7 +115,7 @@ struct PlaybackPage: View {
         let d = model.status.device
         List {
             SettingsGroup("Listening") {
-                Toggle("Scrobble to Last.fm", isOn: Binding(get: { prefs.scrobble }, set: { v in model.updatePrefs { $0.scrobble = v } }))
+                Toggle("Scrobble", isOn: Binding(get: { prefs.scrobble }, set: { v in model.updatePrefs { $0.scrobble = v } }))
                 if model.youtubeOn {
                     Toggle("Add plays to YouTube history", isOn: Binding(get: { prefs.reportYoutube }, set: { v in model.updatePrefs { $0.reportYoutube = v } }))
                 }

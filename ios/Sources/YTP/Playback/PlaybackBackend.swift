@@ -95,13 +95,17 @@ final class ItemWatcher {
     }
 }
 
-/// Chases seeks: while one is running only the latest target is kept and sought next (rapid scrubbing).
+/// Chases seeks: while one is running only the latest target is kept and sought next (rapid scrubbing). User seeks
+/// are sample-accurate (zero tolerance), so the player lands where the bar shows. AVFoundation calls the completion
+/// handler on a queue of its own; it hops to the main actor before touching any state.
 @MainActor
 final class SeekChaser {
     private var running = false
     private var next: Double?
     /// Bumped by `reset` (a new item): completions of seeks on the old item are ignored.
     private var epoch = 0
+    /// The seek reached its target (`finished`). An interrupted seek reports nothing: the engine's pin then ends on
+    /// the first observation at the target, or its safety timeout.
     var onCompleted: ((Double) -> Void)?
 
     func seek(_ item: AVPlayerItem, to t: Double) {
@@ -112,7 +116,7 @@ final class SeekChaser {
         running = true
         let started = epoch
         let target = CMTime(seconds: t, preferredTimescale: 600)
-        item.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] _ in
+        item.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] finished in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, self.epoch == started else { return }
@@ -120,7 +124,7 @@ final class SeekChaser {
                     if let n = self.next, let item {
                         self.next = nil
                         self.seek(item, to: n)
-                    } else {
+                    } else if finished {
                         self.onCompleted?(t)
                     }
                 }

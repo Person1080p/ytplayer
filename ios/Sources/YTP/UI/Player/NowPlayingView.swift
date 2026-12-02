@@ -99,10 +99,8 @@ struct NowPlayingView: View {
                 Image(systemName: "forward.end.fill").font(.system(size: 30)).foregroundStyle(Theme.text).frame(width: 48, height: 48)
             }.buttonStyle(.plain).accessibilityLabel("Next")
             Spacer()
-            Button {
-                withAnimation(NowPlayingPanel.toggleAnimation) { model.nowPlayingOpen = false }
-                model.showQueue = true
-            } label: {
+            // Opens the queue sheet over Now Playing (Apple Music style); the panel stays open underneath.
+            Button { model.sheet = .queue } label: {
                 Image(systemName: "list.bullet").font(.system(size: 22)).foregroundStyle(Theme.text).frame(width: 40, height: 40)
             }.buttonStyle(.plain).accessibilityLabel("Queue")
         }

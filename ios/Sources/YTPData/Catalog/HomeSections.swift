@@ -76,16 +76,35 @@ extension Array where Element == HomeItem {
     }
 }
 
-/// When Home asks for the next feed page. One trigger only: the end of the content is within `triggerDistance`
-/// screen heights of the bottom of the viewport (roughly when the last shelf is fully on screen).
+/// When Home asks for the next feed page: the end of the content is within `triggerDistance` screen heights of the
+/// bottom of the visible area. Fed by `onScrollGeometryChange` (iOS 18+) and by an end-of-feed sentinel row that the
+/// LazyVStack only realises when it is about to come on screen (all versions).
 public enum HomePaging {
     /// In screen heights. Larger = earlier (more speculative requests), smaller = later.
     public static let triggerDistance: Double = 0.6
 
-    /// `contentBottom` is the bottom of the content in the scroll view's visible coordinate space, so
-    /// `contentBottom - viewport` is how much content is left below the screen.
-    public static func shouldLoad(contentBottom: Double, viewport: Double) -> Bool {
-        viewport > 0 && contentBottom - viewport < viewport * triggerDistance
+    /// The numbers are a `ScrollGeometry`'s, in content coordinates: `offset` = `contentOffset.y` (it is
+    /// `-contentInsets.top` at the top), `container` = `containerSize.height` (the whole scroll view, insets included),
+    /// `content` = `contentSize.height`, `insets` = `contentInsets.bottom` (safe area: tab bar + mini-player clearance).
+    /// The bottom of the unobscured area is `offset + container - insets`; fully scrolled down it equals `content`.
+    /// Content shorter than the screen is always near. No geometry yet (container 0) is never near.
+    public static func isNearBottom(offset: Double, container: Double, content: Double, insets: Double) -> Bool {
+        guard container > 0 else { return false }
+        let visibleBottom = offset + container - insets
+        return content - visibleBottom <= container * triggerDistance
+    }
+
+    /// The state guards: a token to load, nothing in flight (first page or a page), and no failed page waiting for
+    /// its retry row.
+    public static func canLoadMore(hasContinuation: Bool, loading: Bool, loadingMore: Bool, moreFailed: Bool) -> Bool {
+        hasContinuation && !loading && !loadingMore && !moreFailed
+    }
+
+    /// The token after a page that was asked for with `token`: an empty page ends the feed, and so does a page that
+    /// hands back the token it was asked with (it would load the same page again and again).
+    public static func next(after token: String, shelves: Int, continuation: String?) -> String? {
+        guard shelves > 0, let continuation, !continuation.isEmpty, continuation != token else { return nil }
+        return continuation
     }
 }
 

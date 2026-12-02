@@ -2,6 +2,19 @@
 import SwiftUI
 import YTPCore
 
+/// The queue as a sheet (`AppSheet.queue`): inline title and a Done button.
+struct QueueSheet: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        NavigationStack {
+            QueueView()
+                .navigationTitle("Queue").navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { model.sheet = nil } } }
+        }
+    }
+}
+
 /// Queue and history (spec-ui 4.7).
 struct QueueView: View {
     enum Mode: Hashable { case upNext, history }

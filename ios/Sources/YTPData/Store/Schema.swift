@@ -75,6 +75,11 @@ public enum Schema {
       norm_title TEXT NOT NULL, norm_artist TEXT NOT NULL, cover TEXT, playable INTEGER NOT NULL DEFAULT 1);
     CREATE INDEX IF NOT EXISTS folder_files_id ON folder_files(id);
     CREATE TABLE IF NOT EXISTS folder_picks (video_id TEXT PRIMARY KEY, mode TEXT NOT NULL, id TEXT);
+    -- Per-target scrobble retry queue (additive; created on every open like the rest of v1). created_at = play start (unix s).
+    CREATE TABLE IF NOT EXISTS scrobble_queue (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, history_id INTEGER);
+    CREATE INDEX IF NOT EXISTS scrobble_queue_target ON scrobble_queue(target, next_at);
     """
 
     /// Creates/updates the schema. v1 is the script above; v2 (server sync, `SyncSchema`) is additive and runs in one

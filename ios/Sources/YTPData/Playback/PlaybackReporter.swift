@@ -34,7 +34,7 @@ public actor PlaybackReporter: PlaybackReporting {
 
     let db: SQLiteDatabase
     let tracks: any TrackStore
-    let lastfm: LastFmClient
+    let scrobbler: ScrobbleHub
     let youtube: any YouTubeMusicAPI
     let youtubeAuth: any YouTubeAuthService
     let settings: any KeyValueStore
@@ -45,10 +45,11 @@ public actor PlaybackReporter: PlaybackReporting {
     private var background: [Task<Void, Never>] = []
     private var lastYouTubePing: [String: Int] = [:]
     private var lastYouTubeRetry: Int?
+    private var flushing: Set<String> = []
 
-    public init(db: SQLiteDatabase, tracks: any TrackStore, lastfm: LastFmClient, youtube: any YouTubeMusicAPI,
+    public init(db: SQLiteDatabase, tracks: any TrackStore, scrobbler: ScrobbleHub, youtube: any YouTubeMusicAPI,
                 youtubeAuth: any YouTubeAuthService, settings: any KeyValueStore, clock: any Clock, changes: ChangeBroadcaster) {
-        self.db = db; self.tracks = tracks; self.lastfm = lastfm; self.youtube = youtube; self.youtubeAuth = youtubeAuth
+        self.db = db; self.tracks = tracks; self.scrobbler = scrobbler; self.youtube = youtube; self.youtubeAuth = youtubeAuth
         self.settings = settings; self.clock = clock; self.changes = changes
     }
 
@@ -86,10 +87,15 @@ public actor PlaybackReporter: PlaybackReporting {
         if record { await recordPlay(s) }
     }
 
+    /// Global switch: main profile (Fresh start = no scrobbling at all) and the "Scrobble" pref.
+    private var scrobblingAllowed: Bool { activeProfile == .main && (settings.bool(SettingsKey.scrobble) ?? true) }
+
+    /// Sent to every enabled target; a failure on one never affects another (nothing is queued for now-playing).
     private func nowPlaying(_ track: Track) {
-        guard activeProfile == .main, lastfm.hasSession, settings.bool(SettingsKey.scrobble) ?? true else { return }
-        let lastfm = self.lastfm
-        background.append(Task { do { try await lastfm.updateNowPlaying(track) } catch { Log.warn("last.fm now playing: \(error)") } })
+        guard scrobblingAllowed else { return }
+        for t in scrobbler.enabledTargets {
+            background.append(Task { do { try await t.nowPlaying(track) } catch { Log.warn("\(t.displayName) now playing: \(error)") } })
+        }
     }
 
     private func recordPlay(_ s: Session) async {
@@ -97,7 +103,8 @@ public actor PlaybackReporter: PlaybackReporting {
         tracks.upsert([s.track])
         let profile = activeProfile
         let fresh = profile == .fresh
-        let wantScrobble = !fresh && lastfm.hasSession && (settings.bool(SettingsKey.scrobble) ?? true)
+        let scrobbleTargets = (!fresh && scrobblingAllowed) ? scrobbler.enabledTargets : []
+        let wantScrobble = !scrobbleTargets.isEmpty
         var wantYT = false
         if !fresh, !MediaID.isLibraryOnlyId(vid), !MediaID.isDeferredId(vid), SourceList.youtubeEnabled(settings),
            settings.bool(SettingsKey.reportYoutube) ?? true {
@@ -115,16 +122,14 @@ public actor PlaybackReporter: PlaybackReporting {
                                [vid, s.startedAt, s.source, wantScrobble ? 0 : 2, wantYT ? 0 : 2, profile.rawValue])) != nil else { return }
         let rowId = db.lastInsertRowID
         changes.publish(.scrobbled(videoId: vid))
-        let lastfm = self.lastfm, youtube = self.youtube, db = self.db
-        let track = s.track, startedAt = s.startedAt
+        let youtube = self.youtube, db = self.db
+        // Persist per target BEFORE any network call so nothing is lost offline.
+        for t in scrobbleTargets {
+            scrobbler.queue.enqueue(target: t.id, listen: ScrobbleListen(track: s.track, listenedAt: s.startedAt), historyId: rowId)
+        }
         if wantScrobble || wantYT {
             background.append(Task {
-                if wantScrobble {
-                    do {
-                        try await lastfm.scrobble(track, startedAt: startedAt)
-                        _ = try? db.execute("UPDATE history SET scrobbled=1 WHERE id=?1", [rowId])
-                    } catch { Log.warn("scrobble failed (will retry): \(error)") }
-                }
+                for t in scrobbleTargets { await self.flush(t) }
                 if wantYT {
                     do {
                         try await RequestContext.$priority.withValue(.background) { try await youtube.addToHistory(videoId: vid) }
@@ -170,17 +175,74 @@ public actor PlaybackReporter: PlaybackReporting {
         }
     }
 
+    /// Sends the due queued listens of every enabled target (each with its own backoff). Plays received through server
+    /// sync never reach here (they are not played on this device), and Fresh start / the global toggle disable it all.
     private func retryScrobbles() async {
-        guard lastfm.hasSession else { return }
+        guard scrobblingAllowed else { return }
         let cutoff = clock.unixNow() - Self.scrobbleRetryWindow
-        let rows = (try? db.query("SELECT id, video_id, played_at FROM history WHERE scrobbled=0 AND played_at>?1 ORDER BY played_at LIMIT 50", [cutoff])) ?? []
+        scrobbler.queue.purgeExpired(cutoff: cutoff)
+        migrateLegacyPending(cutoff: cutoff)
+        for t in scrobbler.enabledTargets { await flush(t) }
+    }
+
+    /// Plays recorded by older builds (`scrobbled=0`, no queue rows) are re-queued once for Last.fm.
+    private func migrateLegacyPending(cutoff: Int) {
+        guard let lf = scrobbler.target(ScrobbleTargetID.lastfm), scrobbler.isEnabled(lf) else { return }
+        let rows = (try? db.query("""
+            SELECT id, video_id, played_at FROM history WHERE scrobbled=0 AND played_at>?1 AND profile='main'
+              AND NOT EXISTS (SELECT 1 FROM scrobble_queue q WHERE q.history_id = history.id) ORDER BY played_at LIMIT 200
+            """, [cutoff])) ?? []
         for r in rows {
-            guard let id = r[0].int, let vid = r[1].text, let at = r[2].int else { continue }
-            guard let track = tracks.track(vid) else { continue }
-            do {
-                try await lastfm.scrobble(track, startedAt: Int(at))
-                _ = try? db.execute("UPDATE history SET scrobbled=1 WHERE id=?1", [id])
-            } catch { break }
+            guard let id = r[0].int, let vid = r[1].text, let at = r[2].int, let track = tracks.track(vid) else { continue }
+            scrobbler.queue.enqueue(target: lf.id, listen: ScrobbleListen(track: track, listenedAt: Int(at)), historyId: id)
+        }
+    }
+
+    /// Drains one target's queue in batches. Stops at the first failure (the rows back off); a rejected batch is split
+    /// so one bad listen cannot block the rest. Never touches another target.
+    func flush(_ t: any ScrobbleTarget) async {
+        guard !flushing.contains(t.id) else { return }
+        flushing.insert(t.id)
+        defer { flushing.remove(t.id) }
+        let queue = scrobbler.queue
+        for _ in 0..<20 {
+            guard scrobbler.isEnabled(t), scrobblingAllowed else { return }
+            let cutoff = clock.unixNow() - Self.scrobbleRetryWindow
+            let rows = queue.due(target: t.id, limit: min(t.maxBatch, 50), cutoff: cutoff)
+            if rows.isEmpty { return }
+            if await send(rows, to: t) == false { return }
+        }
+    }
+
+    /// true = delivered or dropped, false = retry later (rows already rescheduled).
+    private func send(_ rows: [ScrobbleQueue.Row], to t: any ScrobbleTarget) async -> Bool {
+        let queue = scrobbler.queue
+        do {
+            try await t.scrobble(rows.map(\.listen))
+            queue.delete(rows.map(\.id))
+            for r in rows { if let h = r.historyId { _ = try? db.execute("UPDATE history SET scrobbled=1 WHERE id=?1", [h]) } }
+            changes.publish(.history)
+            return true
+        } catch let e as ScrobbleError {
+            switch e {
+            case .retry(let after, let m):
+                Log.warn("\(t.displayName) scrobble failed (will retry): \(m)")
+                queue.fail(rows, retryAfter: after)
+                return false
+            case .rejected(let m):
+                if rows.count > 1 {
+                    for r in rows { if await send([r], to: t) == false { return false } }
+                    return true
+                }
+                Log.warn("\(t.displayName) rejected a scrobble, dropping it: \(m)")
+                queue.delete(rows.map(\.id))
+                for r in rows { if let h = r.historyId, !queue.hasRows(historyId: h) { _ = try? db.execute("UPDATE history SET scrobbled=2 WHERE id=?1 AND scrobbled=0", [h]) } }
+                return true
+            }
+        } catch {
+            Log.warn("\(t.displayName) scrobble failed (will retry): \(error)")
+            queue.fail(rows, retryAfter: nil)
+            return false
         }
     }
 }

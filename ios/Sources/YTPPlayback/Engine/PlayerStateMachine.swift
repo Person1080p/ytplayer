@@ -78,6 +78,14 @@ public struct PlayerStateMachine: Sendable {
     public static let preloadWindow: Double = 30
     public static let warmDelay: TimeInterval = 8
     public static let failuresResetAfter: Double = 30
+    /// A time observation this close to the pinned seek target means the player is at the new spot.
+    public static let seekLandWindow: Double = 1
+    /// Seek pin safety: after this long, an observation that is moving (the player plays somewhere) is believed.
+    public static let seekPinTimeout: TimeInterval = 3
+    /// After this long any observation is believed (a seek whose completion never came, paused or not).
+    public static let seekPinHardTimeout: TimeInterval = 10
+    /// A seek still not playing at the new spot after this long shows the loading state.
+    public static let seekBufferingAfter: TimeInterval = 0.3
     public static let endOfQueueToast = "End of queue"
     public static let stoppedToast = "Several songs in a row couldn't play, so playback stopped. YouTube may be limiting requests from this device for a while."
     public static func skippingToast(_ title: String) -> String { "Couldn't play “\(title)”, skipping" }
@@ -90,7 +98,10 @@ public struct PlayerStateMachine: Sendable {
     public private(set) var loadedUID: String?
     public private(set) var recoveries = 0
     public private(set) var failedInARow = 0
+    /// The displayed position is pinned here from the seek until the player is at the new spot (spec-playback 1.11).
     public private(set) var seekTarget: Double?
+    /// Bumped by every seek (user seeks, the start spot of a load, restarts): a newer seek replaces an older pin.
+    public private(set) var seekGeneration = 0
     public private(set) var session: ListeningSession?
     public private(set) var crossfadeSeconds: Double = 0
     /// uid + key of the prepared next item.
@@ -113,6 +124,14 @@ public struct PlayerStateMachine: Sendable {
     var skipCacheFor: String?
     /// A queue index change the machine asked for: follow when the queue with this uid current arrives.
     var pending: (uid: String, autoplay: Bool, fade: Double)?
+    /// When the current pin's safety clock started (nil while the item isn't ready yet: the clock starts then).
+    var seekClock: Date?
+    /// The last observation ignored while pinned (to tell "still seeking" from "playing elsewhere").
+    var staleObservation: Double?
+    /// Where the last seek landed, until playback moves on from it: the display never drops below it meanwhile.
+    var seekLanding: Double?
+    /// A seek made while playing, still waiting to play at the new spot.
+    var seekWaitSince: Date?
     let random: any RandomSource
 
     public init(random: any RandomSource = SystemRandom()) {
@@ -224,6 +243,7 @@ public struct PlayerStateMachine: Sendable {
         snapshot.playing = false
         if snapshot.phase == .playing || snapshot.phase == .stalled { snapshot.phase = .paused }
         snapshot.buffering = false
+        seekWaitSince = nil
         watchTime = -1
         return [.pause]
     }
@@ -259,9 +279,12 @@ public struct PlayerStateMachine: Sendable {
         snapshot.position = to
         guard loadedUID != nil else {
             pendingStart = to
+            realPosition = to
             return []
         }
-        seekTarget = to
+        pin(to, now: now)
+        realPosition = to
+        if snapshot.playing { seekWaitSince = now }
         resetWatch(now)
         return [.seek(to)]
     }
@@ -308,6 +331,7 @@ public struct PlayerStateMachine: Sendable {
             guard g == generation else { return [] }
             if let d = duration, d.isFinite, d > 0, !snapshot.isLive { snapshot.duration = d }
             audioSince = now
+            if seekTarget != nil, seekClock == nil { seekClock = now }
             if snapshot.phase == .loading {
                 if snapshot.playing {
                     snapshot.buffering = true
@@ -322,6 +346,8 @@ public struct PlayerStateMachine: Sendable {
             snapshot.phase = .playing
             snapshot.playing = true
             snapshot.buffering = false
+            // Playing again after waiting (a seek into a range still downloading): no loading state from the seek.
+            seekWaitSince = nil
             if audioSince == nil { audioSince = now }
             var actions: [PlayerAction] = []
             if var s = session, let e = s.start(now: now, position: realPosition, duration: snapshot.duration, source: snapshot.source) {
@@ -333,6 +359,7 @@ public struct PlayerStateMachine: Sendable {
             guard g == generation, snapshot.phase != .loading else { return [] }
             snapshot.playing = false
             snapshot.buffering = false
+            seekWaitSince = nil
             snapshot.phase = .paused
             watchTime = -1
             return []
@@ -345,12 +372,11 @@ public struct PlayerStateMachine: Sendable {
             guard g == generation, position.isFinite else { return [] }
             return time(position: position, buffered: buffered, now: now)
         case .seekCompleted(let g, let target):
-            guard g == generation else { return [] }
-            if let t = seekTarget, abs(t - target) < 0.001 {
-                seekTarget = nil
-                realPosition = target
-                snapshot.position = target
-            }
+            // Only the completion of the seek that is pinned now (an older chased seek finishing doesn't unpin).
+            guard g == generation, let t = seekTarget, abs(t - target) < 0.001 else { return [] }
+            unpin()
+            realPosition = target
+            snapshot.position = target
             return []
         case .ended(let g, let advancedTo):
             guard g == generation else { return [] }
@@ -366,6 +392,10 @@ public struct PlayerStateMachine: Sendable {
     /// the next-track warm-up.
     public mutating func tick(now: Date, position: Double?) -> [PlayerAction] {
         var actions: [PlayerAction] = []
+        if let since = seekWaitSince, snapshot.playing, now.timeIntervalSince(since) >= Self.seekBufferingAfter {
+            // Seeking into a range that isn't downloaded yet: show the loading state while the bar holds the target.
+            snapshot.buffering = true
+        }
         if !warmed, loadedUID != nil, let started = loadStartedAt, now.timeIntervalSince(started) >= Self.warmDelay {
             warmed = true
             if let n = nextCandidate(), preloaded?.uid != n.uid { actions.append(.warm(n.track)) }
@@ -404,9 +434,33 @@ public struct PlayerStateMachine: Sendable {
     // MARK: internals
 
     mutating func time(position: Double, buffered: [ClosedRange<Double>], now: Date) -> [PlayerAction] {
-        realPosition = position
-        snapshot.position = seekTarget ?? position
         snapshot.buffered = buffered
+        if let target = seekTarget {
+            guard seekObservationLands(position, target: target, now: now) else {
+                // From before the seek (or an older chased seek): the bar stays at the target.
+                staleObservation = position
+                return []
+            }
+            unpin()
+        }
+        realPosition = position
+        snapshot.position = position
+        if let landing = seekLanding {
+            if position > landing + 0.2 || position < landing - Self.seekLandWindow {
+                // Playing on from the new spot (or somewhere else entirely): back to plain observations.
+                seekLanding = nil
+                if seekWaitSince != nil {
+                    seekWaitSince = nil
+                    if snapshot.playing, snapshot.phase == .playing || snapshot.phase == .stalled {
+                        snapshot.phase = .playing
+                        snapshot.buffering = false
+                    }
+                }
+            } else {
+                // Still at the new spot (seeking, or waiting for its data): never a step back from the target.
+                snapshot.position = max(position, landing)
+            }
+        }
         if position >= Self.failuresResetAfter { failedInARow = 0 }
         var actions: [PlayerAction] = []
         if snapshot.phase == .playing, var s = session,
@@ -425,9 +479,7 @@ public struct PlayerStateMachine: Sendable {
         guard let cur = queue.current, cur.uid == loadedUID else { return actions }
         if queue.repeatMode == .one {
             actions += beginSession(cur.track)
-            seekTarget = nil
-            realPosition = 0
-            snapshot.position = 0
+            restartAtZero(now: now)
             quiet(now)
             resetWatch(now)
             actions.append(.restartCurrent)
@@ -438,6 +490,7 @@ public struct PlayerStateMachine: Sendable {
             snapshot.playing = false
             snapshot.buffering = false
             snapshot.phase = .paused
+            clearSeek()
             snapshot.position = snapshot.duration
             loadedUID = nil
             pendingStart = 0
@@ -447,9 +500,7 @@ public struct PlayerStateMachine: Sendable {
         let item = queue.items[target]
         if item.uid == cur.uid {
             actions += beginSession(cur.track)
-            seekTarget = nil
-            realPosition = 0
-            snapshot.position = 0
+            restartAtZero(now: now)
             actions.append(.restartCurrent)
             return actions
         }
@@ -488,9 +539,7 @@ public struct PlayerStateMachine: Sendable {
             var actions = endSession()
             actions += beginSession(item.track)
             if loadedUID == item.uid {
-                seekTarget = nil
-                realPosition = 0
-                snapshot.position = 0
+                restartAtZero(now: now)
                 snapshot.playing = true
                 actions.append(.restartCurrent)
             } else {
@@ -645,6 +694,8 @@ public struct PlayerStateMachine: Sendable {
         snapshot.isLive = false
         snapshot.buffered = []
         pendingStart = 0
+        // The backend seeks to a start past 0.5 s once the item is ready; the bar holds it until then.
+        if startAt > 0.5 { pin(startAt, now: now) }
         if preloaded?.uid == item.uid { preloaded = nil; preloadDownloaded = false }
         let req = LoadRequest(track: item.track, uid: item.uid, generation: generation, autoplay: autoplay, startAt: startAt,
                               fadeSeconds: fade, recovery: recovery, skipLocal: skipLocal.contains(item.track.videoId),
@@ -656,7 +707,11 @@ public struct PlayerStateMachine: Sendable {
         if !keepRecoveries { recoveries = 0 }
         loadedUID = item.uid
         track = item.track
-        seekTarget = nil
+        // Nothing of the previous item carries over: no seek pin, no buffered ranges, position 0, its own duration
+        // (from the track until the player reports the real one). Observations tagged with an older generation
+        // are dropped in `handle`.
+        clearSeek()
+        snapshot.buffered = []
         crossfadeStartedFor = nil
         sourceIsLocal = false
         audioSince = nil
@@ -674,7 +729,7 @@ public struct PlayerStateMachine: Sendable {
     mutating func showLazy(_ item: QueueItem, now: Date) {
         loadedUID = nil
         track = item.track
-        seekTarget = nil
+        clearSeek()
         pendingStart = 0
         realPosition = 0
         snapshot.phase = .paused
@@ -695,7 +750,7 @@ public struct PlayerStateMachine: Sendable {
         track = nil
         preloaded = nil
         preloadDownloaded = false
-        seekTarget = nil
+        clearSeek()
         pending = nil
         realPosition = 0
         pendingStart = 0
@@ -712,6 +767,51 @@ public struct PlayerStateMachine: Sendable {
         guard let s = session else { return [] }
         session = nil
         return [.report(s.end(position: position ?? realPosition, duration: snapshot.duration, source: snapshot.source))]
+    }
+
+    /// Repeat / restart of the loaded item: shown at 0 at once; the end-of-song observations still on their way
+    /// until the backend's seek to 0 lands are ignored.
+    mutating func restartAtZero(now: Date) {
+        clearSeek()
+        pin(0, now: now)
+        realPosition = 0
+        snapshot.position = 0
+        snapshot.buffered = snapshot.buffered.filter { $0.lowerBound <= 0.5 }
+    }
+
+    /// Pins the displayed position to a seek target (see `seekTarget`).
+    mutating func pin(_ target: Double, now: Date) {
+        seekGeneration += 1
+        seekTarget = target
+        seekLanding = target
+        staleObservation = nil
+        // The safety clock runs once the item is ready (a seek during a load waits for the load first).
+        seekClock = audioSince != nil ? now : nil
+    }
+
+    /// The pinned seek reached the player (its completion, or a fitting observation).
+    mutating func unpin() {
+        seekTarget = nil
+        seekClock = nil
+        staleObservation = nil
+    }
+
+    /// Forgets every seek (a new item, idle).
+    mutating func clearSeek() {
+        unpin()
+        seekLanding = nil
+        seekWaitSince = nil
+    }
+
+    /// Whether a time observation made while pinned shows the player at (or past) the seek: near the target, or,
+    /// after the safety timeout, playing somewhere (moving), or after the hard timeout anything.
+    func seekObservationLands(_ position: Double, target: Double, now: Date) -> Bool {
+        if abs(position - target) <= Self.seekLandWindow { return true }
+        guard let clock = seekClock else { return false }
+        let pinnedFor = now.timeIntervalSince(clock)
+        if pinnedFor >= Self.seekPinHardTimeout { return true }
+        if pinnedFor >= Self.seekPinTimeout, let last = staleObservation, abs(position - last) > 0.05 { return true }
+        return false
     }
 
     mutating func quiet(_ now: Date) { quietUntil = now.addingTimeInterval(Self.quietWindow) }

@@ -90,7 +90,7 @@ struct PlaylistsView: View {
             TextField("Spotify playlist link", text: $spotifyURL).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
             Button("Import") { importSpotify(spotifyURL) }
             Button("Cancel", role: .cancel) {}
-        } message: { Text("Songs are found on YouTube (or Plex) when they play.") }
+        } message: { Text("Songs are found on YouTube (or Plex) when they play. Only the first 100 songs are imported; use “Sync now” on the playlist for longer ones.") }
         .confirmationDialog(pending.map { "Remove “\($0.name)”?" } ?? "", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }), titleVisibility: .visible) {
             Button("Remove", role: .destructive) { if let p = pending { delete(p) }; pending = nil }
             Button("Cancel", role: .cancel) { pending = nil }
