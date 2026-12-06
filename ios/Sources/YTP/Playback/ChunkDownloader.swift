@@ -13,6 +13,10 @@ import YTPPlayback
 ///   completes as a by-product of playing. It keeps downloading ahead to the end (that is how the copy completes).
 /// - 403/410 or an expired URL: re-resolve once and retry the same range; a second rejection fails the loading requests
 ///   (the item fails → recovery ladder).
+/// - Offline (airplane mode, a dead spot): chunk and re-resolve failures caused by the missing network don't count as
+///   failures; they are retried with a short backoff, and at once when the path monitor reports the network back
+///   (`networkRestored`), so the player only waits and carries on where it was. Bytes already in the part file keep
+///   being served throughout; a copy that completed needs no network at all.
 /// - Chunk throughput feeds the quality controller.
 /// - The player sees YouTube's `moov` with the length fix laid over it (`Mp4HeaderGate`, the 2x length bug): no byte
 ///   is served until the head (moov + sidx) is in and the fix is decided; the `.part` file itself keeps YouTube's bytes.
@@ -35,6 +39,13 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
     /// The URL's `expire` is believed (off when a fresh URL already looks expired, e.g. a wrong device clock).
     private var trustExpiry = true
     private var errorsInARow = 0
+    /// Retries in a row of a missing network (backoff only, never fatal).
+    private var offlineRetries = 0
+    /// A delayed `schedule` is queued (one at a time, so failing chunks can't multiply the retries).
+    private var retryQueued = false
+    /// An expired link isn't asked for again before this (it just failed for want of a network).
+    private var reresolveNotBefore = Date.distantPast
+    private var restoreObserver: NSObjectProtocol?
     private var waiters: [CheckedContinuation<Void, Error>] = []
     private var gate: Mp4HeaderGate
     private let lengthLock = NSLock()
@@ -72,6 +83,48 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
         config.timeoutIntervalForRequest = 20
         config.httpMaximumConnectionsPerHost = 2
         session = URLSession(configuration: config, delegate: self, delegateQueue: ops)
+        restoreObserver = NotificationCenter.default.addObserver(forName: Self.networkRestoredNotification, object: nil,
+                                                                 queue: nil) { [weak self] _ in
+            guard let self else { return }
+            self.queue.async { self.retryNow() }
+        }
+    }
+
+    static let networkRestoredNotification = Notification.Name("ytp.stream.networkRestored")
+
+    /// The network is back (engine's path monitor): every stream retries what it was waiting for at once.
+    static func networkRestored() {
+        NotificationCenter.default.post(name: networkRestoredNotification, object: nil)
+    }
+
+    private func retryNow() {
+        guard !invalidated, offlineRetries > 0 || errorsInARow > 0 else { return }
+        offlineRetries = 0
+        errorsInARow = 0
+        reresolveNotBefore = .distantPast
+        schedule()
+    }
+
+    private func scheduleRetry(after delay: Double) {
+        guard !retryQueued else { return }
+        retryQueued = true
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            self.retryQueued = false
+            self.schedule()
+        }
+    }
+
+    /// Errors that only say the network is missing right now (they say nothing about the URL or the file).
+    static func isOffline(_ error: Error) -> Bool {
+        guard let code = (error as? URLError)?.code else { return false }
+        switch code {
+        case .notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotConnectToHost, .cannotFindHost,
+             .dnsLookupFailed, .dataNotAllowed, .internationalRoamingOff, .callIsActive:
+            return true
+        default:
+            return false
+        }
     }
 
     var assetURL: URL { URL(string: "\(Self.scheme)://\(videoId).m4a") ?? URL(fileURLWithPath: "/") }
@@ -104,6 +157,8 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
         queue.async {
             guard !self.invalidated else { return }
             self.invalidated = true
+            if let o = self.restoreObserver { NotificationCenter.default.removeObserver(o) }
+            self.restoreObserver = nil
             for c in self.tasks.values { c.task?.cancel() }
             self.tasks = [:]
             self.session?.invalidateAndCancel()
@@ -193,7 +248,7 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
             return
         }
         if trustExpiry, Date() >= resolved.expiresAt, rejections == 0 {
-            rejectAndReresolve()
+            if Date() >= reresolveNotBefore { rejectAndReresolve() }
             return
         }
         while let r = ChunkScheduler.next(total: part.total, have: part.ranges, inFlight: tasks.values.map(\.remaining),
@@ -265,13 +320,19 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
         }
         if let error {
             if (error as? URLError)?.code == .cancelled && !chunk.badResponse { schedule(); return }
+            if Self.isOffline(error) {
+                // No network: wait it out (the player buffers meanwhile); the path monitor's nudge retries at once.
+                offlineRetries += 1
+                if offlineRetries == 1 { Log.warn("stream \(videoId): offline (\(error.localizedDescription)); waiting for the network") }
+                scheduleRetry(after: min(Double(offlineRetries), 4))
+                return
+            }
             errorsInARow += 1
             Log.warn("stream \(videoId): chunk \(chunk.range) failed (\(errorsInARow)): \(error.localizedDescription)")
             if errorsInARow >= 4 {
                 failAll(YTPError.wrap(error))
             } else {
-                let delay = Double(errorsInARow)
-                queue.asyncAfter(deadline: .now() + delay) { [weak self] in self?.schedule() }
+                scheduleRetry(after: Double(errorsInARow))
             }
             return
         }
@@ -281,6 +342,7 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
             return
         }
         errorsInARow = 0
+        offlineRetries = 0
         // A chunk got through: a later expiry or 403 may re-resolve again (only back-to-back rejections fail).
         rejections = 0
         if let first = chunk.firstByteAt, let kbps = QualityController.chunkSpeed(bytes: chunk.bytes, seconds: Date().timeIntervalSince(first)) {
@@ -324,7 +386,18 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
             reresolving = false
             schedule()
         case .failure(let error):
-            failAll(YTPError.wrap(error))
+            let e = YTPError.wrap(error)
+            if e.isOffline || Self.isOffline(error) {
+                // The link expired while offline: ask again once the network is back (nudge) or after a backoff.
+                reresolving = false
+                rejections = 0
+                offlineRetries += 1
+                let delay = min(5 * Double(offlineRetries), 60)
+                reresolveNotBefore = Date().addingTimeInterval(delay)
+                scheduleRetry(after: delay)
+                return
+            }
+            failAll(e)
         }
     }
 

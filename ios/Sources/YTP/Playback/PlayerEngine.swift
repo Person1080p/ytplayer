@@ -46,7 +46,11 @@ final class PlayerEngine: PlayerControlling {
     @ObservationIgnored private var started = false
     @ObservationIgnored private var crossfadeSetting = 0
     @ObservationIgnored private var foreground = true
-    @ObservationIgnored private var resumeAfterInterruption = false
+    @ObservationIgnored private var online = true
+    /// Keeps the app running in the background while playback is wanted but no audio flows (see `publish`).
+    @ObservationIgnored private let transitionTask = PlaybackBackgroundTask()
+    /// Queue index changes on their way through `QueueService` (the song that ended is silent meanwhile).
+    @ObservationIgnored private var indexHops = 0
     @ObservationIgnored private var currentItem: PreparedItem?
     @ObservationIgnored private var preloadedVideoId: String?
     @ObservationIgnored private var likedFor: String?
@@ -100,15 +104,16 @@ final class PlayerEngine: PlayerControlling {
         Task { await cache.setOnChange { changes.publish(.audioCache) } }
 
         session.configure()
+        // The machine remembers the play intent at the start of an interruption (the system's own pause of the
+        // player may reach us first; it is a halt, not a pause, so the intent is still there).
         session.onInterruptionBegan = { [weak self] in
             guard let self else { return }
-            self.resumeAfterInterruption = self.snapshot.playing
-            self.perform(self.machine.userPause())
+            self.perform(self.machine.interruptionBegan())
+            self.savePosition(force: true)
         }
         session.onInterruptionEnded = { [weak self] shouldResume in
             guard let self else { return }
-            if shouldResume && self.resumeAfterInterruption { self.play() }
-            self.resumeAfterInterruption = false
+            self.perform(self.machine.interruptionEnded(shouldResume: shouldResume, now: Date()))
         }
         session.onOldDeviceUnavailable = { [weak self] in self?.pause() }
         session.onMediaServicesReset = { [weak self] in self?.mediaServicesReset() }
@@ -308,11 +313,18 @@ final class PlayerEngine: PlayerControlling {
                 preloadedVideoId = nil
                 updateProtected()
             case .setIndex(let i):
+                indexHops += 1
                 Task {
+                    defer {
+                        indexHops -= 1
+                        publish()
+                    }
                     do {
                         apply(try await queueService.setIndex(i))
                     } catch {
-                        machine.indexChangeFailed()
+                        // The queue changed under us: follow the real one, and an advance is worked out again on it.
+                        apply(await queueService.current())
+                        perform(machine.indexChangeFailed(now: Date()))
                     }
                 }
             case .toast(let m): notifier.toast(m)
@@ -335,7 +347,7 @@ final class PlayerEngine: PlayerControlling {
             case .warm(let track):
                 let resolver = self.resolver
                 let budget = quality.budget(now: Date())
-                Task { _ = try? await resolver.resolve(track, budgetKbps: budget) }
+                Task { _ = try? await Self.playbackRequest { try await resolver.resolve(track, budgetKbps: budget) } }
             case .stalled(let kbps):
                 let lower = quality.reportStall(streamKbps: kbps, now: Date())
                 qualityChanged()
@@ -347,9 +359,21 @@ final class PlayerEngine: PlayerControlling {
 
     private func publish() {
         if snapshot != machine.snapshot { snapshot = machine.snapshot }
+        // Playback wanted but no audio flowing (loading, buffering, a halt, the queue hop after a song ended): hold a
+        // background task so iOS doesn't suspend the app before the next audio starts.
+        let silentWithIntent = snapshot.playing && (snapshot.phase != .playing || snapshot.buffering)
+        transitionTask.update(needed: silentWithIntent || indexHops > 0)
         syncNowPlaying()
         refreshLiked()
         refreshRemote()
+    }
+
+    /// Runs a resolve of the song that is (about to be) playing in the governor's playback lane, whatever task it
+    /// was started from: it is never queued behind imports or paced like background work.
+    nonisolated static func playbackRequest<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> T {
+        try await RequestContext.$priority.withValue(.interactive) {
+            try await RequestContext.$origin.withValue("player") { try await body() }
+        }
     }
 
     private func syncNowPlaying(force: Bool = false) {
@@ -380,10 +404,13 @@ final class PlayerEngine: PlayerControlling {
         resolvingGeneration = nil
         pendingSeek = nil
         let useCrossfade = req.fadeSeconds > 0 && crossfadeSetting > 0 && foreground
-        selectBackend(crossfade: crossfadeSetting > 0 && foreground)
+        let reusable = req.recovery == 0 && !req.skipLocal && !req.skipCache
+        // A backend switch (crossfade is foreground-only) brings the prepared next item along, so a track boundary
+        // in the background never waits for a fresh resolve.
+        let carried = selectBackend(crossfade: crossfadeSetting > 0 && foreground, carrying: reusable ? req.uid : nil)
         if req.autoplay { session.activate() }
         // The prepared next item (same uid) starts at once.
-        if req.recovery == 0, !req.skipLocal, !req.skipCache, let pre = backend.takePreloaded(uid: req.uid) {
+        if let pre = carried ?? (reusable ? backend.takePreloaded(uid: req.uid) : nil) {
             preloadTask?.cancel()
             sendSource(pre.source, generation: req.generation)
             currentItem = pre
@@ -397,7 +424,9 @@ final class PlayerEngine: PlayerControlling {
         if !useCrossfade { backend.pause() }
         resolvingGeneration = req.generation
         let budget = self.budget
-        var walk = SourceWalkOptions(skipLocal: req.skipLocal, skipCache: req.skipCache || req.recovery > 0)
+        // A recovery doesn't skip the cache: a stream that broke mid-song continues from its now complete cache copy
+        // at the same spot (only a cache copy that failed itself is skipped, `skipCache`).
+        var walk = SourceWalkOptions(skipLocal: req.skipLocal, skipCache: req.skipCache)
         let lastClient = currentItem?.uid == req.uid ? currentItem?.client : nil
         switch req.recovery {
         case 1: walk.resolve = ResolveOptions(bypassCache: true)
@@ -406,12 +435,13 @@ final class PlayerEngine: PlayerControlling {
         }
         let resolver = self.resolver
         let factory = self.factory
+        let walkOptions = walk
         loadTask = Task { [weak self] in
             do {
                 if req.recovery > 0, let vid = MediaID.isYouTubeId(req.track.videoId) ? req.track.videoId : nil {
                     await resolver.invalidate(videoId: vid)
                 }
-                let source = try await resolver.resolve(req.track, budgetKbps: budget, walk: walk)
+                let source = try await Self.playbackRequest { try await resolver.resolve(req.track, budgetKbps: budget, walk: walkOptions) }
                 try Task.checkCancellation()
                 guard let self, self.machine.generation == req.generation else { return }
                 self.sendSource(source, generation: req.generation)
@@ -448,9 +478,9 @@ final class PlayerEngine: PlayerControlling {
         let factory = self.factory
         preloadTask = Task { [weak self] in
             do {
-                let source = try await resolver.resolve(track, budgetKbps: budget)
+                let source = try await Self.playbackRequest { try await resolver.resolve(track, budgetKbps: budget) }
                 try Task.checkCancellation()
-                if case .youtube(let r) = source { self?.preloadedVideoId = r.videoId }
+                self?.preloadedVideoId = ItemFactory.protectedVideoId(source)
                 self?.updateProtected()
                 let item = try await factory.make(source, track: track, uid: uid, budget: budget, downloadFirst: false)
                 guard let self, !Task.isCancelled, self.machine.preloaded?.uid == uid else {
@@ -459,7 +489,13 @@ final class PlayerEngine: PlayerControlling {
                 }
                 self.backend.preload(item)
             } catch {
-                Log.info("preload of \(track.videoId) failed: \(error)")
+                let e = YTPError.wrap(error)
+                guard e != .cancelled, let self else { return }
+                Log.info("preload of \(track.videoId) failed: \(e.message)")
+                // Tried again shortly (the boundary must not have to start from nothing in the background); a
+                // prepared item for another song is dropped so the queue player can't advance into it.
+                self.machine.preloadFailed(uid: uid, now: Date())
+                if let held = self.backend.preloadedUID, held != uid { self.backend.cancelPreload() }
             }
         }
     }
@@ -508,8 +544,9 @@ final class PlayerEngine: PlayerControlling {
         b.onEvent = { [weak self, weak b] e in self?.backendEvent(e, from: b) }
     }
 
-    /// Crossfade only in the foreground; switching backends happens at a load, never mid-song.
-    private func selectBackend(crossfade: Bool) {
+    /// Crossfade only in the foreground; switching backends happens at a load, never mid-song. Returns the old
+    /// backend's prepared item for `carrying` (detached, not released) when the backend changes.
+    private func selectBackend(crossfade: Bool, carrying uid: String?) -> PreparedItem? {
         let want: any PlaybackBackend
         if crossfade {
             if crossfadeBackend == nil {
@@ -521,16 +558,17 @@ final class PlayerEngine: PlayerControlling {
         } else {
             want = queueBackend
         }
-        guard want !== backend else { return }
+        guard want !== backend else { return nil }
+        let carried = uid.flatMap { backend.detachPreloaded(uid: $0) }
         backend.stop()
-        preloadedVideoId = nil
+        if carried == nil { preloadedVideoId = nil }
         backend = want
+        return carried
     }
 
     private func updateProtected() {
         var ids = Set<String>()
-        if let id = currentItem?.cacheVideoId { ids.insert(id) }
-        if case .youtube(let r)? = currentItem?.source { ids.insert(r.videoId) }
+        if let id = currentItem?.protectedVideoId { ids.insert(id) }
         if let id = preloadedVideoId { ids.insert(id) }
         let cache = self.cache
         Task { await cache.setProtected(ids) }
@@ -554,6 +592,12 @@ final class PlayerEngine: PlayerControlling {
             quality = QualityController(pref: quality.pref, estimateKbps: initial, interface: status.interface)
         }
         perform(machine.setQuality(budget: quality.budget(now: Date()), netKbps: quality.netKbps, now: Date()))
+        if status.online != online {
+            online = status.online
+            // Back online: streams waiting out the outage retry at once, then the machine resumes what waited.
+            if status.online { StreamSession.networkRestored() }
+            perform(machine.setOnline(status.online, now: Date()))
+        }
     }
 
     private func devicePrefsChanged(_ p: DevicePrefs) {

@@ -13,8 +13,8 @@ final class NowPlayingCenter {
     private struct Pushed: Equatable {
         var uid: String?
         var playing: Bool
-        /// Rate 1 vs 0: the lock screen / CarPlay clock only runs while this is true, so a load or stall ending
-        /// must be pushed too (otherwise elapsed time stays frozen at the spot it had while buffering).
+        /// Audio actually flowing. A load or stall ending is pushed too, so the elapsed time the lock screen
+        /// extrapolates from is reset to the real spot once audio flows again.
         var rolling: Bool
         var duration: Int
         var isLive: Bool
@@ -57,7 +57,9 @@ final class NowPlayingCenter {
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.artist,
             MPMediaItemPropertyAlbumTitle: track.album ?? "",
-            MPNowPlayingInfoPropertyPlaybackRate: snapshot.playing && !snapshot.buffering ? 1.0 : 0.0,
+            // The play intent, not "audio this instant": a buffering gap, a track boundary or a reload at the same
+            // spot must not flip the lock screen / CarPlay to paused (rate 0 reads as paused there).
+            MPNowPlayingInfoPropertyPlaybackRate: snapshot.playing ? 1.0 : 0.0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
             MPNowPlayingInfoPropertyPlaybackQueueIndex: queue.index,
             MPNowPlayingInfoPropertyPlaybackQueueCount: queue.items.count,

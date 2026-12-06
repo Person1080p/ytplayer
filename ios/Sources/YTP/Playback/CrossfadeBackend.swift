@@ -21,6 +21,7 @@ final class CrossfadeBackend: PlaybackBackend {
     private var fadeTimer: Timer?
     private var fade: (old: Int, oldItem: PreparedItem?, start: Date?, seconds: Double)?
     private var endObserver: NSObjectProtocol?
+    private var failObserver: NSObjectProtocol?
     private let chaser = SeekChaser()
 
     init() {
@@ -37,6 +38,12 @@ final class CrossfadeBackend: PlaybackBackend {
             let ended = note.object.map { ObjectIdentifier($0 as AnyObject) }
             MainActor.assumeIsolated { self?.itemEnded(ended) }
         }
+        failObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: nil,
+                                                              queue: .main) { [weak self] note in
+            let failed = note.object.map { ObjectIdentifier($0 as AnyObject) }
+            let message = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
+            MainActor.assumeIsolated { self?.itemFailedToEnd(failed, message: message) }
+        }
         let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
@@ -49,7 +56,9 @@ final class CrossfadeBackend: PlaybackBackend {
         timer?.invalidate()
         timer = nil
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        if let failObserver { NotificationCenter.default.removeObserver(failObserver) }
         endObserver = nil
+        failObserver = nil
     }
 
     private var player: AVPlayer { players[active] }
@@ -93,7 +102,7 @@ final class CrossfadeBackend: PlaybackBackend {
             }
             if let old, old !== item { old.release() }
         }
-        if autoplay && pendingStart == nil { player.play() } else { player.pause() }
+        if autoplay && pendingStart == nil { ItemWatcher.start(player, item: item.item) } else { player.pause() }
         poll()
     }
 
@@ -112,6 +121,13 @@ final class CrossfadeBackend: PlaybackBackend {
         return s
     }
 
+    func detachPreloaded(uid: String) -> PreparedItem? {
+        guard let s = spareItem, s.uid == uid, s.item.status != .failed, fade == nil else { return nil }
+        spareItem = nil
+        if spare.currentItem === s.item { spare.replaceCurrentItem(with: nil) }
+        return s
+    }
+
     func cancelPreload() {
         guard let s = spareItem else { return }
         spareItem = nil
@@ -126,7 +142,7 @@ final class CrossfadeBackend: PlaybackBackend {
         if let cur = current?.prepared, cur.isAtEnd {
             cur.item.seek(to: .zero, completionHandler: nil)
         }
-        if pendingStart == nil { player.play() }
+        if pendingStart == nil { ItemWatcher.start(player, item: player.currentItem) }
     }
 
     func pause() {
@@ -221,6 +237,11 @@ final class CrossfadeBackend: PlaybackBackend {
         onEvent?(.ended(generation: cur.generation, advancedTo: nil))
     }
 
+    private func itemFailedToEnd(_ id: ObjectIdentifier?, message: String?) {
+        guard let cur = current, id == ObjectIdentifier(cur.prepared.item), cur.takeFailure() else { return }
+        onEvent?(.failed(generation: cur.generation, message: message ?? "The song stopped playing"))
+    }
+
     private func poll() {
         // Guard: only the active player, or the one fading out, may play.
         let inactive = 1 - active
@@ -235,13 +256,14 @@ final class CrossfadeBackend: PlaybackBackend {
                         guard let self, self.current?.prepared.item === item else { return }
                         // A seek made before the item was ready ends here: unpin the engine's seek target.
                         if finished, let g = self.current?.generation { self.onEvent?(.seekCompleted(generation: g, target: start)) }
-                        if self.wantsPlay { self.player.play() }
+                        if self.wantsPlay { ItemWatcher.start(self.player, item: item) }
                     }
                 }
             }
         }
         let isCurrent = player.currentItem === cur.prepared.item
-        for e in cur.poll(player: player, isCurrent: isCurrent, suppressTime: pendingStart != nil) { onEvent?(e) }
+        for e in cur.poll(player: player, isCurrent: isCurrent, suppressTime: pendingStart != nil, wantsPlay: wantsPlay,
+                          holding: pendingStart != nil) { onEvent?(e) }
     }
 }
 #endif

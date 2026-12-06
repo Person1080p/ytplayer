@@ -10,8 +10,14 @@ public enum BackendEvent: Hashable, Sendable {
     case loadFailed(generation: Int, error: YTPError)
     case readyToPlay(generation: Int, duration: Double?)
     case playing(generation: Int)
+    /// The player paused because it was asked to (user, remote command, interruption, headphones out).
     case paused(generation: Int)
+    /// Buffering: the rate is still 1, the player waits for data.
     case waiting(generation: Int)
+    /// The player's rate fell to 0 although playback is wanted and nobody paused it, with no error (an item swap,
+    /// a route change settling, a stall the system gave up on). Not a pause: the play intent stays, the machine
+    /// nudges the player again and reloads it if that doesn't help.
+    case halted(generation: Int)
     case time(generation: Int, position: Double, buffered: [ClosedRange<Double>])
     /// A seek finished (the chased target, so an older seek's completion doesn't unpin a newer one).
     case seekCompleted(generation: Int, target: Double)
@@ -78,6 +84,22 @@ public struct PlayerStateMachine: Sendable {
     public static let preloadWindow: Double = 30
     public static let warmDelay: TimeInterval = 8
     public static let failuresResetAfter: Double = 30
+    /// A halted player (rate 0 without a pause) is told to play again after this long, at most `maxHaltKicks` times,
+    /// then the item is reloaded at the same spot (recovery ladder).
+    public static let haltKickAfter: TimeInterval = 1.5
+    public static let maxHaltKicks = 2
+    /// A stall that lasts this long (no progress at all) reloads the item at the same spot through the recovery
+    /// ladder (a fresh URL, or the now complete cache copy). Short enough to fit the ~30 s background-task window
+    /// iOS grants an app whose audio went quiet.
+    public static let stallReloadAfter: TimeInterval = 20
+    /// A load with play intent that has produced no audio after this long goes down the recovery ladder.
+    public static let loadTimeout: TimeInterval = 30
+    /// A load that failed because the device is offline waits this long for the network before the ladder.
+    public static let networkWait: TimeInterval = 15
+    /// A failed preload is tried again after this long (the boundary must not wait for a resolve).
+    public static let preloadRetryAfter: TimeInterval = 10
+    /// The prepared next item is not rebuilt for a new quality budget this close to the end of the current song.
+    public static let preloadKeepNearEnd: Double = 20
     /// A time observation this close to the pinned seek target means the player is at the new spot.
     public static let seekLandWindow: Double = 1
     /// Seek pin safety: after this long, an observation that is moving (the player plays somewhere) is believed.
@@ -132,6 +154,24 @@ public struct PlayerStateMachine: Sendable {
     var seekLanding: Double?
     /// A seek made while playing, still waiting to play at the new spot.
     var seekWaitSince: Date?
+    /// The player halted (see `BackendEvent.halted`) at this time; nudges so far for the current halt.
+    var haltedSince: Date?
+    var haltKicks = 0
+    /// The watchdog first flagged the current stall here (cleared when the position moves).
+    var stallSince: Date?
+    /// An audio-session interruption (call, Siri, another app) is in progress.
+    public private(set) var interrupted = false
+    /// Playback was wanted when the interruption began: it resumes when it ends with `shouldResume`.
+    public private(set) var resumeAfterInterruption = false
+    var online = true
+    /// A load failed offline: waiting for the network since then (once per item).
+    var networkWaitSince: Date?
+    var networkWaitUsed = false
+    /// No new preload before this time (after a failed one).
+    var preloadRetryAt = Date.distantPast
+    /// The pending index change is an advance (next / end of song), retried once if the index change fails.
+    var pendingAdvance = false
+    var advanceRetried = false
     let random: any RandomSource
 
     public init(random: any RandomSource = SystemRandom()) {
@@ -165,6 +205,8 @@ public struct PlayerStateMachine: Sendable {
         if let p = pending {
             if q.current?.uid == p.uid {
                 pending = nil
+                pendingAdvance = false
+                advanceRetried = false
                 autoplayOverride = p.autoplay
                 fade = p.fade
             } else if q.items.contains(where: { $0.uid == p.uid }) && !play {
@@ -172,6 +214,7 @@ public struct PlayerStateMachine: Sendable {
                 actions += reconcilePreload(now: now)
                 return actions
             } else {
+                // (`pendingAdvance` stays: if the index change then fails, the advance is worked out again.)
                 pending = nil
             }
         }
@@ -207,9 +250,16 @@ public struct PlayerStateMachine: Sendable {
         return actions
     }
 
-    /// The engine's `setIndex` failed: forget the pending follow.
-    public mutating func indexChangeFailed() {
+    /// The engine's `setIndex` failed (the queue changed under it): forget the pending follow. An advance (end of a
+    /// song, next) is worked out again once against the refreshed queue, so a song that ended never leaves the
+    /// player silent with the play intent on.
+    public mutating func indexChangeFailed(now: Date) -> [PlayerAction] {
+        let advance = pendingAdvance
         pending = nil
+        pendingAdvance = false
+        guard advance, snapshot.playing, !advanceRetried else { return [] }
+        advanceRetried = true
+        return next(auto: true, toastAtEnd: false, fade: 0, now: now)
     }
 
     /// Launch: the saved spot of the restored (paused, not loaded) current item. The first play starts there.
@@ -228,6 +278,11 @@ public struct PlayerStateMachine: Sendable {
     public mutating func userPlay(now: Date) -> [PlayerAction] {
         guard let cur = queue.current else { return [] }
         failedInARow = 0
+        // The user (or an interruption ending with shouldResume) decides now.
+        interrupted = false
+        resumeAfterInterruption = false
+        haltedSince = nil
+        haltKicks = 0
         if cur.uid != loadedUID || snapshot.phase == .failed {
             var actions = endSession()
             actions += beginSession(cur.track)
@@ -239,12 +294,61 @@ public struct PlayerStateMachine: Sendable {
         return [.play]
     }
 
+    /// A pause asked for by the user or a remote command (lock screen, CarPlay, AirPods, headphones out). It stays
+    /// paused: no internal transition turns it back on, and an interruption ending doesn't resume it.
     public mutating func userPause() -> [PlayerAction] {
+        resumeAfterInterruption = false
+        return pause()
+    }
+
+    /// An audio-session interruption began (phone call, Siri, an alarm, another app's audio): pause, remembering
+    /// whether playback was wanted. The play intent is read before the system's own pause can reach the machine.
+    public mutating func interruptionBegan() -> [PlayerAction] {
+        if !interrupted { resumeAfterInterruption = snapshot.playing }
+        interrupted = true
+        return pause()
+    }
+
+    /// The interruption ended: resume only when iOS says `shouldResume` and playback was wanted when it began.
+    public mutating func interruptionEnded(shouldResume: Bool, now: Date) -> [PlayerAction] {
+        let resume = resumeAfterInterruption && shouldResume
+        interrupted = false
+        resumeAfterInterruption = false
+        return resume ? userPlay(now: now) : []
+    }
+
+    /// The device went online or offline (path monitor). Back online: a load waiting for the network goes again at
+    /// the same spot, a stall from the outage gets a fresh chance (the stream resumes by itself), a failed preload
+    /// is tried at once.
+    public mutating func setOnline(_ isOnline: Bool, now: Date) -> [PlayerAction] {
+        let was = online
+        online = isOnline
+        guard isOnline, !was else { return [] }
+        if networkWaitSince != nil, let cur = queue.current, cur.uid == loadedUID, snapshot.playing {
+            networkWaitSince = nil
+            return beginLoad(cur, autoplay: true, startAt: realPosition, fade: 0, recovery: recoveries, now: now, keepRecoveries: true)
+        }
+        if stallSince != nil { stallSince = now }
+        preloadRetryAt = .distantPast
+        return preloadCheck(now: now)
+    }
+
+    mutating func pause() -> [PlayerAction] {
         snapshot.playing = false
         if snapshot.phase == .playing || snapshot.phase == .stalled { snapshot.phase = .paused }
         snapshot.buffering = false
         seekWaitSince = nil
         watchTime = -1
+        haltedSince = nil
+        haltKicks = 0
+        stallSince = nil
+        if networkWaitSince != nil {
+            // The failed load isn't retried while paused: the next play loads again at the same spot.
+            networkWaitSince = nil
+            loadedUID = nil
+            pendingStart = realPosition
+            snapshot.phase = .paused
+        }
         return [.pause]
     }
 
@@ -268,6 +372,7 @@ public struct PlayerStateMachine: Sendable {
         let target = queue.index - 1
         guard queue.items.indices.contains(target) else { return userSeek(to: 0, now: now) }
         pending = (queue.items[target].uid, true, 0)
+        pendingAdvance = false
         return [.setIndex(target)]
     }
 
@@ -348,6 +453,9 @@ public struct PlayerStateMachine: Sendable {
             snapshot.buffering = false
             // Playing again after waiting (a seek into a range still downloading): no loading state from the seek.
             seekWaitSince = nil
+            haltedSince = nil
+            haltKicks = 0
+            stallSince = nil
             if audioSince == nil { audioSince = now }
             var actions: [PlayerAction] = []
             if var s = session, let e = s.start(now: now, position: realPosition, duration: snapshot.duration, source: snapshot.source) {
@@ -362,6 +470,17 @@ public struct PlayerStateMachine: Sendable {
             seekWaitSince = nil
             snapshot.phase = .paused
             watchTime = -1
+            haltedSince = nil
+            stallSince = nil
+            return []
+        case .halted(let g):
+            // Not a pause: keep the intent and show buffering; `tick` nudges the player, then reloads it. During a
+            // load only once the item is ready (before that the backend holds it paused on purpose).
+            // Not while a queue hop is on its way (the old item ended; the next one is about to load).
+            guard g == generation, snapshot.playing, pending == nil, snapshot.phase != .loading || audioSince != nil else { return [] }
+            snapshot.buffering = true
+            if snapshot.phase == .playing { snapshot.phase = .stalled }
+            if haltedSince == nil { haltedSince = now }
             return []
         case .waiting(let g):
             guard g == generation, snapshot.playing else { return [] }
@@ -400,6 +519,35 @@ public struct PlayerStateMachine: Sendable {
             warmed = true
             if let n = nextCandidate(), preloaded?.uid != n.uid { actions.append(.warm(n.track)) }
         }
+        if let since = networkWaitSince {
+            // Offline after a failed load: `setOnline` retries; past the wait the recovery ladder takes over (it may
+            // skip to a song that plays offline: cached, music folder).
+            if now.timeIntervalSince(since) >= Self.networkWait {
+                networkWaitSince = nil
+                actions += loadFailed(.network("Still offline"), now: now)
+            }
+            return actions
+        }
+        if snapshot.playing, snapshot.phase == .loading, audioSince == nil, loadedUID != nil, let started = loadStartedAt,
+           now.timeIntervalSince(started) >= Self.loadTimeout {
+            Log.info("player: no audio \(Int(Self.loadTimeout)) s into the load; recovering")
+            loadStartedAt = now
+            actions += loadFailed(.network("The song took too long to load"), now: now)
+            return actions
+        }
+        if let since = haltedSince, snapshot.playing, !interrupted, pending == nil, now.timeIntervalSince(since) >= Self.haltKickAfter {
+            if haltKicks < Self.maxHaltKicks {
+                haltKicks += 1
+                haltedSince = now
+                actions.append(.play)
+            } else {
+                Log.info("player: still halted after \(haltKicks) nudges; reloading at the same spot")
+                haltedSince = nil
+                haltKicks = 0
+                actions += itemFailed(now: now)
+            }
+            return actions
+        }
         guard let position, loadedUID != nil, snapshot.playing,
               snapshot.phase == .playing || snapshot.phase == .stalled || snapshot.phase == .loading
         else {
@@ -410,9 +558,11 @@ public struct PlayerStateMachine: Sendable {
             if watchTime >= 0, snapshot.phase == .stalled, position > watchTime {
                 snapshot.phase = .playing
                 snapshot.buffering = false
+                stallSince = nil
             }
             watchTime = position
             watchSince = now
+            stallSince = nil
             return actions
         }
         if now < quietUntil { return actions }
@@ -426,7 +576,16 @@ public struct PlayerStateMachine: Sendable {
             watchSince = now
             snapshot.buffering = true
             if snapshot.phase == .playing { snapshot.phase = .stalled }
+            if stallSince == nil { stallSince = now }
             actions.append(.stalled(streamKbps: snapshot.streamKbps))
+        }
+        if let s = stallSince, !sourceIsLocal, now.timeIntervalSince(s) >= Self.stallReloadAfter {
+            // Stuck for good (a dead URL, a stream that stopped answering): reload at the same spot. The outage was
+            // waited for already, so a failing load goes straight down the ladder.
+            Log.info("player: stalled \(Int(Self.stallReloadAfter)) s; reloading at the same spot")
+            stallSince = nil
+            networkWaitUsed = true
+            actions += itemFailed(now: now)
         }
         return actions
     }
@@ -475,6 +634,7 @@ public struct PlayerStateMachine: Sendable {
 
     mutating func ended(advancedTo: String?, now: Date) -> [PlayerAction] {
         failedInARow = 0
+        clearTransitions()
         var actions = endSession(position: snapshot.duration > 0 ? snapshot.duration : realPosition)
         guard let cur = queue.current, cur.uid == loadedUID else { return actions }
         if queue.repeatMode == .one {
@@ -514,12 +674,14 @@ public struct PlayerStateMachine: Sendable {
             preloaded = nil
             preloadDownloaded = false
             pending = (item.uid, true, 0)
+            pendingAdvance = true
             actions += beginSession(item.track)
             actions.append(.adoptPreloaded(uid: item.uid, generation: generation))
             actions.append(.setIndex(target))
             return actions
         }
         pending = (item.uid, true, 0)
+        pendingAdvance = true
         actions.append(.setIndex(target))
         return actions
     }
@@ -548,6 +710,7 @@ public struct PlayerStateMachine: Sendable {
             return actions
         }
         pending = (item.uid, true, fade)
+        pendingAdvance = true
         return [.setIndex(target)]
     }
 
@@ -603,6 +766,15 @@ public struct PlayerStateMachine: Sendable {
             snapshot.buffering = false
             return []
         }
+        if case .network = error, !online, !networkWaitUsed {
+            // Offline (airplane mode, a tunnel): keep the play intent and wait for the network rather than burning
+            // the ladder; `setOnline` loads again at the same spot, `tick` gives up after `networkWait`.
+            networkWaitUsed = true
+            networkWaitSince = now
+            snapshot.phase = .loading
+            snapshot.buffering = true
+            return []
+        }
         switch error {
         case .network, .http, .urlRejected, .unavailable, .decoding:
             if recoveries < Self.maxRecoveries {
@@ -631,6 +803,7 @@ public struct PlayerStateMachine: Sendable {
     }
 
     mutating func stopAfterFailure() {
+        clearTransitions()
         snapshot.playing = false
         snapshot.buffering = false
         snapshot.phase = .failed
@@ -647,11 +820,24 @@ public struct PlayerStateMachine: Sendable {
         guard fullyLoaded || nearEnd else { return [] }
         let key = "\(n.uid)|\(budget.map(String.init) ?? "-")"
         if let p = preloaded, p.uid == n.uid {
-            if p.key == key || preloadDownloaded { return [] }
+            // A new budget rebuilds the prepared item, but never once it's downloaded or the boundary is close (the
+            // pre-inserted item must be there and buffered when the song ends, above all in the background).
+            if p.key == key || preloadDownloaded || d - realPosition < Self.preloadKeepNearEnd { return [] }
+        } else if now < preloadRetryAt {
+            return []
         }
         preloaded = (n.uid, key)
         preloadDownloaded = false
         return [.preload(n.track, uid: n.uid, key: key)]
+    }
+
+    /// Preparing the next item failed (resolve or item): forget it, so it is tried again after `preloadRetryAfter`
+    /// instead of leaving the boundary to a cold load.
+    public mutating func preloadFailed(uid: String, now: Date) {
+        guard preloaded?.uid == uid else { return }
+        preloaded = nil
+        preloadDownloaded = false
+        preloadRetryAt = now.addingTimeInterval(Self.preloadRetryAfter)
     }
 
     /// The next item changed (queue edit): drop a stale preload, maybe prepare the new one.
@@ -705,6 +891,11 @@ public struct PlayerStateMachine: Sendable {
 
     mutating func resetForNewItem(_ item: QueueItem, now: Date, keepRecoveries: Bool = false) {
         if !keepRecoveries { recoveries = 0 }
+        if item.uid != loadedUID { networkWaitUsed = false }
+        haltedSince = nil
+        haltKicks = 0
+        stallSince = nil
+        networkWaitSince = nil
         loadedUID = item.uid
         track = item.track
         // Nothing of the previous item carries over: no seek pin, no buffered ranges, position 0, its own duration
@@ -727,6 +918,7 @@ public struct PlayerStateMachine: Sendable {
 
     /// The current item is shown paused without loading anything (launch, queue edits while paused).
     mutating func showLazy(_ item: QueueItem, now: Date) {
+        clearTransitions()
         loadedUID = nil
         track = item.track
         clearSeek()
@@ -744,7 +936,17 @@ public struct PlayerStateMachine: Sendable {
         snapshot.currentUID = item.uid
     }
 
+    /// Forgets halts, stalls and network waits (nothing is loaded any more).
+    mutating func clearTransitions() {
+        haltedSince = nil
+        haltKicks = 0
+        stallSince = nil
+        networkWaitSince = nil
+    }
+
     mutating func goIdle() {
+        clearTransitions()
+        pendingAdvance = false
         generation += 1
         loadedUID = nil
         track = nil
@@ -819,5 +1021,6 @@ public struct PlayerStateMachine: Sendable {
     mutating func resetWatch(_ now: Date) {
         watchTime = -1
         watchSince = now
+        stallSince = nil
     }
 }

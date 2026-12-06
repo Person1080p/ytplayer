@@ -18,6 +18,7 @@ final class QueuePlayerBackend: PlaybackBackend {
     private var wantsPlay = false
     private var timer: Timer?
     private var endObserver: NSObjectProtocol?
+    private var failObserver: NSObjectProtocol?
     private let chaser = SeekChaser()
     private weak var reportedDownloaded: PreparedItem?
 
@@ -33,6 +34,14 @@ final class QueuePlayerBackend: PlaybackBackend {
             let ended = note.object.map { ObjectIdentifier($0 as AnyObject) }
             MainActor.assumeIsolated { self?.itemEnded(ended) }
         }
+        // A stream that breaks mid-song (expired URL, dropped connection) often ends here without the item's status
+        // changing: without this the player would just sit at rate 0 instead of going down the recovery ladder.
+        failObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: nil,
+                                                              queue: .main) { [weak self] note in
+            let failed = note.object.map { ObjectIdentifier($0 as AnyObject) }
+            let message = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
+            MainActor.assumeIsolated { self?.itemFailedToEnd(failed, message: message) }
+        }
         let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
@@ -46,7 +55,9 @@ final class QueuePlayerBackend: PlaybackBackend {
         timer?.invalidate()
         timer = nil
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        if let failObserver { NotificationCenter.default.removeObserver(failObserver) }
         endObserver = nil
+        failObserver = nil
     }
 
     var currentTime: Double? {
@@ -63,7 +74,13 @@ final class QueuePlayerBackend: PlaybackBackend {
         player.removeAllItems()
         player.insert(item.item, after: nil)
         if let pre = preloaded, pre !== item {
-            if player.canInsert(pre.item, after: item.item) { player.insert(pre.item, after: item.item) }
+            if pre.uid == item.uid || pre.item.status == .failed {
+                // A prepared copy of the item now loading (or a broken one) must not follow it in the queue.
+                preloaded = nil
+                pre.release()
+            } else if player.canInsert(pre.item, after: item.item) {
+                player.insert(pre.item, after: item.item)
+            }
         } else if preloaded === item {
             preloaded = nil
         }
@@ -71,7 +88,8 @@ final class QueuePlayerBackend: PlaybackBackend {
         currentGeneration = generation
         pendingStart = startAt > 0.5 ? startAt : nil
         wantsPlay = autoplay
-        if autoplay && pendingStart == nil { player.play() } else { player.pause() }
+        // The rate goes to 1 right away (the intent), or after the start seek landed (`poll`).
+        if autoplay && pendingStart == nil { ItemWatcher.start(player, item: item.item) } else { player.pause() }
         poll()
     }
 
@@ -92,6 +110,8 @@ final class QueuePlayerBackend: PlaybackBackend {
         player.remove(pre.item)
         return pre
     }
+
+    func detachPreloaded(uid: String) -> PreparedItem? { takePreloaded(uid: uid) }
 
     func cancelPreload() {
         guard let pre = preloaded else { return }
@@ -115,7 +135,7 @@ final class QueuePlayerBackend: PlaybackBackend {
             player.insert(cur, after: nil)
             cur.seek(to: .zero, completionHandler: nil)
         }
-        if pendingStart == nil { player.play() }
+        if pendingStart == nil { ItemWatcher.start(player, item: player.currentItem) }
     }
 
     func pause() {
@@ -173,6 +193,12 @@ final class QueuePlayerBackend: PlaybackBackend {
         onEvent?(.ended(generation: g, advancedTo: advanced))
     }
 
+    private func itemFailedToEnd(_ id: ObjectIdentifier?, message: String?) {
+        guard let cur = current, let g = currentGeneration, g == cur.generation, id == ObjectIdentifier(cur.prepared.item),
+              cur.takeFailure() else { return }
+        onEvent?(.failed(generation: g, message: message ?? "The song stopped playing"))
+    }
+
     private func poll() {
         guard let cur = current else { return }
         let isCurrent = player.currentItem === cur.prepared.item
@@ -185,13 +211,14 @@ final class QueuePlayerBackend: PlaybackBackend {
                         guard let self, self.current?.prepared.item === item else { return }
                         // A seek made before the item was ready ends here: unpin the engine's seek target.
                         if finished, let g = self.currentGeneration { self.onEvent?(.seekCompleted(generation: g, target: start)) }
-                        if self.wantsPlay { self.player.play() }
+                        if self.wantsPlay { ItemWatcher.start(self.player, item: item) }
                     }
                 }
             }
         }
         guard let g = currentGeneration, g == cur.generation else { return }
-        for e in cur.poll(player: player, isCurrent: isCurrent, suppressTime: pendingStart != nil) { onEvent?(e) }
+        for e in cur.poll(player: player, isCurrent: isCurrent, suppressTime: pendingStart != nil, wantsPlay: wantsPlay,
+                          holding: pendingStart != nil) { onEvent?(e) }
         if let pre = preloaded, reportedDownloaded !== pre, pre.item.status == .readyToPlay {
             if let d = pre.checkedDuration(), let last = ItemWatcher.buffered(pre.item).last, last.upperBound >= d - 1 {
                 reportedDownloaded = pre

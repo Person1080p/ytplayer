@@ -58,6 +58,9 @@ final class PreparedItem {
         return nil
     }
 
+    /// The cache entry this item reads, kept out of the purge while it plays or waits as the next item.
+    var protectedVideoId: String? { cacheVideoId ?? ItemFactory.protectedVideoId(source) }
+
     /// Stops the downloader; temporary buffers are deleted (cache parts are kept).
     func release() {
         guard !released else { return }
@@ -154,6 +157,15 @@ final class ItemFactory {
         item.preferredForwardBufferDuration = 0
         return PreparedItem(uid: uid, track: track, item: item, source: source, cacheVideoId: cacheVideoId, stream: stream, cache: cache,
                             knownDuration: knownDuration)
+    }
+
+    /// The video id whose cache copy or stream a source uses (purge protection), nil for folder and library songs.
+    nonisolated static func protectedVideoId(_ source: PlayableSource) -> String? {
+        switch source {
+        case .youtube(let r): return r.videoId
+        case .cachedFile(let url, _): return CacheNaming.cachedId(fileName: url.lastPathComponent)
+        case .localFile, .library: return nil
+        }
     }
 
     /// The length fix for a finished file (off the main thread; a no-op read for files already fixed or not MP4).

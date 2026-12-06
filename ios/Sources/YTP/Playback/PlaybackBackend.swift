@@ -16,6 +16,9 @@ protocol PlaybackBackend: AnyObject {
     func preload(_ item: PreparedItem)
     /// Hands out the prepared next item for a regular load (no gapless advance happened).
     func takePreloaded(uid: String) -> PreparedItem?
+    /// Hands the prepared next item over to another backend (crossfade ↔ gapless switch at a track boundary): it is
+    /// taken out of this backend's players without being released.
+    func detachPreloaded(uid: String) -> PreparedItem?
     func cancelPreload()
     func adoptPreloaded(uid: String, generation: Int) -> PreparedItem?
     func play()
@@ -41,8 +44,10 @@ final class ItemWatcher {
         self.generation = generation
     }
 
-    /// Events for this poll. `isCurrent`: the player's current item is this one.
-    func poll(player: AVPlayer, isCurrent: Bool, suppressTime: Bool) -> [BackendEvent] {
+    /// Events for this poll. `isCurrent`: the player's current item is this one. `wantsPlay`: the backend was asked to
+    /// play (a rate of 0 is then not a pause). `holding`: the backend keeps the item paused on purpose until its start
+    /// seek has landed.
+    func poll(player: AVPlayer, isCurrent: Bool, suppressTime: Bool, wantsPlay: Bool, holding: Bool) -> [BackendEvent] {
         let item = prepared.item
         var out: [BackendEvent] = []
         if item.status != lastStatus {
@@ -59,11 +64,26 @@ final class ItemWatcher {
             }
         }
         guard isCurrent else { return out }
-        if player.timeControlStatus != lastControl {
-            lastControl = player.timeControlStatus
-            switch player.timeControlStatus {
+        let control = player.timeControlStatus
+        // Held paused until the start seek lands: not recorded, so the state after the hold is reported fresh.
+        if control != lastControl, !(control == .paused && holding) {
+            lastControl = control
+            switch control {
             case .playing: out.append(.playing(generation: generation))
-            case .paused: out.append(.paused(generation: generation))
+            case .paused:
+                if !wantsPlay {
+                    // Asked for (user, remote command, interruption, headphones out).
+                    out.append(.paused(generation: generation))
+                } else if item.status == .failed || item.error != nil {
+                    // The item stopped with an error without a status change (e.g. failed to play to its end).
+                    if takeFailure() {
+                        out.append(.failed(generation: generation, message: item.error?.localizedDescription ?? "The song stopped playing"))
+                    }
+                } else if !prepared.isAtEnd {
+                    // Nobody asked for this pause (an item swap, a route change settling): not a pause. At the end
+                    // of the item the end-of-item notification drives what happens next.
+                    out.append(.halted(generation: generation))
+                }
             case .waitingToPlayAtSpecifiedRate:
                 if player.reasonForWaitingToPlay == .toMinimizeStalls || player.reasonForWaitingToPlay == .evaluatingBufferingRate {
                     out.append(.waiting(generation: generation))
@@ -84,6 +104,24 @@ final class ItemWatcher {
     func resetControl() { lastControl = nil }
 
     func markFailedReported() { reportedFailure = true }
+
+    /// True the first time a failure of this item is reported (the poll and the failed-to-end notification share it).
+    func takeFailure() -> Bool {
+        guard !reportedFailure else { return false }
+        reportedFailure = true
+        return true
+    }
+
+    /// Starts the player: at once for a local file or an item that has enough buffered (`playImmediately`, no
+    /// waiting to minimise stalls), else `play()` (the rate is 1 either way, so the play intent holds while it buffers).
+    static func start(_ player: AVPlayer, item: AVPlayerItem?) {
+        let isFile = (item?.asset as? AVURLAsset)?.url.isFileURL ?? false
+        if let item, isFile || (item.status == .readyToPlay && item.isPlaybackLikelyToKeepUp) {
+            player.playImmediately(atRate: 1)
+        } else {
+            player.play()
+        }
+    }
 
     static func buffered(_ item: AVPlayerItem) -> [ClosedRange<Double>] {
         item.loadedTimeRanges.compactMap { v in

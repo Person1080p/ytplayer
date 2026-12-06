@@ -162,3 +162,11 @@ One command builds the sideloadable IPA:
   - `YTPBuiltAt` = the commit time in epoch seconds, which keeps the IPA deterministic.
 - Each IPA is newer than the previous one, so installers update in place. iOS still refuses an in-place update when the signing team or certificate changes, so KravaSign must sign with the same certificate and keep the bundle id `com.ytp.music`.
 - The source Info.plist keeps `1.0.0` / `1`: the stamp is applied only to the packaged copy.
+
+## GitHub releases (2026-12-06)
+- `./scripts/release-ipa.sh` builds with package-ipa.sh and publishes the IPA as a GitHub release `ios-v1.0.N`:
+  - `YTP-1.0.N.ipa`, plus `YTP.ipa` under a fixed name, so `https://github.com/Person1080p/ytplayer/releases/latest/download/YTP.ipa` always gives the newest build;
+  - notes are the commit subjects under ios/ since the previous `ios-v*` tag, plus the SHA-256.
+- It refuses to run with uncommitted changes in ios/, when the tag already exists, or when the IPA's stamp doesn't match HEAD.
+- Flags: `--no-build` releases the IPA already built for this commit; `--draft` makes a draft release.
+- Needs gh (installed at ~/.local/bin/gh) signed in once with `gh auth login`.
