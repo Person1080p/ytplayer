@@ -61,7 +61,9 @@ COMMIT=$(git rev-parse --short HEAD)
 if [[ -n "$(git status --porcelain -- . 2>/dev/null)" ]]; then BUILD=$((BUILD + 1)); COMMIT="$COMMIT+"; fi
 BUILT_AT=$(git log -1 --format=%ct)   # epoch seconds, as the Settings version line expects
 
-python3 -I scripts/repack_ipa.py \
+# The embedded CPython is 3.13, so its bytecode must be compiled by a 3.13 host (Ubuntu 24.04 ships 3.12 as python3).
+PY=$(command -v python3.13 || command -v python3)
+"$PY" -I scripts/repack_ipa.py \
   --ipa xtool/YTP.ipa \
   --out xtool/YTP.ipa \
   --stage .build-ipa \

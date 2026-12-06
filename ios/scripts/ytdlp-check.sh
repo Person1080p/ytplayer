@@ -14,7 +14,9 @@ STATE=$(mktemp -d)
 trap 'rm -rf "$STATE"' EXIT
 [[ $# -gt 0 ]] || set -- dQw4w9WgXcQ fJ9rUzIMcZQ aaaaaaaaaaa
 
-python3 -I -S - "$APP" "$STATE" "$@" <<'EOF'
+# The embedded CPython is 3.13, so its bytecode must be compiled by a 3.13 host (Ubuntu 24.04 ships 3.12 as python3).
+PY=$(command -v python3.13 || command -v python3)
+"$PY" -I -S - "$APP" "$STATE" "$@" <<'EOF'
 import json, os, sys, sysconfig
 app, state, ids = os.path.abspath(sys.argv[1]), sys.argv[2], sys.argv[3:]
 dynload = sysconfig.get_config_var('DESTSHARED') or os.path.join(sys.base_prefix, 'lib', 'python3.13', 'lib-dynload')
