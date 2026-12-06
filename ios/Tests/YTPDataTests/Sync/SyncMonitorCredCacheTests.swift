@@ -103,6 +103,9 @@ struct SyncMonitorCredCacheTests {
         // Reachable: the check ran alongside but doesn't matter.
         server.reachable = true
         #expect(await m.probe().state == .reachable)
+        // The reachable probe's check runs alongside without being awaited: let it land first, or a slow machine
+        // counts it after `before` and the prompt check below looks like two (seen on the Proxmox container).
+        for _ in 0..<50 where net.checks.count < 3 { try await Task.sleep(nanoseconds: 10_000_000) }
         // Save fires the check (iOS prompt) for the LAN address right away.
         let before = net.checks.count
         await m.triggerLocalNetworkPrompt()
