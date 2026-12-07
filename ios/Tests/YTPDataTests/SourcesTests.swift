@@ -217,6 +217,31 @@ import YTPCore
         #expect(StreamMath.plexBitrate(nil) == 320 && StreamMath.plexBitrate(200) == 192 && StreamMath.plexBitrate(96) == 96 && StreamMath.plexBitrate(10) == 64)
     }
 
+    /// After a YouTube song the quality budget is YouTube's (one stall caps it near 48 kbps): a LAN Plex server still
+    /// plays the original file (byte ranges, a length, a preroll the queue player can hold); a transcode is HLS.
+    @Test func plexOnTheLocalNetworkPlaysDirectAndTranscodesAreHLS() throws {
+        let flac = LibraryItem(source: .plex, itemId: "42", title: "Song", artist: "Band", codec: "flac", partKey: "/library/parts/9/file.flac")
+        let lan = PlexClient.streamURL(base: "http://192.168.0.243:32400", token: "tok", clientId: "cid", item: flac, budget: 48)
+        #expect(!lan.isTranscode && lan.url.absoluteString == "http://192.168.0.243:32400/library/parts/9/file.flac?X-Plex-Token=tok")
+        #expect(lan.headers["X-Plex-Token"] == "tok")
+        for host in ["http://10.0.0.2:32400", "http://172.20.1.1:32400", "https://192-168-1-5.abc123.plex.direct:32400", "http://nas.local:32400"] {
+            #expect(PlexClient.isLocalNetwork(host), "\(host)")
+            #expect(!PlexClient.streamURL(base: host, token: "t", clientId: "c", item: flac, budget: 96).isTranscode)
+        }
+        for host in ["https://plex.example.com", "http://8.8.8.8:32400", "https://1-2-3-4.abc.plex.direct:32400", "http://172.32.0.1"] {
+            #expect(!PlexClient.isLocalNetwork(host), "\(host)")
+        }
+        // Remote with a tight budget: an HLS transcode with its own session, the token in the query and the headers.
+        let remote = PlexClient.streamURL(base: "https://plex.example.com", token: "tok", clientId: "cid", item: flac, budget: 128, session: "s1")
+        let u = remote.url.absoluteString
+        #expect(remote.isTranscode && remote.kbps == 128 && remote.headers["X-Plex-Token"] == "tok")
+        #expect(u.hasPrefix("https://plex.example.com/music/:/transcode/universal/start.m3u8?") && u.contains("protocol=hls") && u.contains("session=s1"))
+        #expect(!u.contains("start.mp3"))
+        // A codec AVPlayer can't play is transcoded even on the LAN.
+        var opus = flac; opus.codec = "opus"
+        #expect(PlexClient.streamURL(base: "http://192.168.0.243:32400", token: "t", clientId: "c", item: opus, budget: nil).isTranscode)
+    }
+
     @Test func jellyfinParsingIdsAndStreams() throws {
         #expect(JellyfinClient.normalizeItemID("ABCDEF01-2345-6789-abcd-ef0123456789") == "abcdef0123456789abcdef0123456789")
         #expect(JellyfinClient.normalizeItemID("short") == nil)

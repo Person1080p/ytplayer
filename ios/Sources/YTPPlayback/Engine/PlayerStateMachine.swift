@@ -27,6 +27,9 @@ public enum BackendEvent: Hashable, Sendable {
     case failed(generation: Int, message: String)
     /// The pre-inserted next item finished downloading (no need to redo it when the budget changes).
     case preloadDownloaded(uid: String)
+    /// The prepared next item failed while it waited (status failed, a folder file that can't be opened, a library
+    /// URL that errored) before its turn came: it is prepared again from the next source, ahead of the boundary.
+    case preloadFailed(uid: String, source: AudioSource?, message: String)
 }
 
 /// One load the engine carries out: resolve the source walk, build the item, hand it to the backend.
@@ -46,6 +49,8 @@ public struct LoadRequest: Hashable, Sendable {
     /// Tear the audio pipeline down first (new players, nothing prepared reused): a user play or the watchdog found
     /// the player wedged, halted, failed or without a usable item. The item is rebuilt through the source walk.
     public var rebuild: Bool = false
+    /// Sources whose copy of this song failed this session: the source walk skips them (Plex → folder → YouTube).
+    public var skipSources: Set<SourceId> = []
 }
 
 /// Decisions the state machine asks the engine to carry out.
@@ -86,7 +91,16 @@ public struct PlayerStateMachine: Sendable {
     public static let previousRestartAfter: Double = 4
     public static let maxFailedInARow = 3
     public static let maxRecoveries = 2
-    public static let preloadWindow: Double = 30
+    /// The next item is resolved and pre-inserted this long before the end of the current one (at the latest; a
+    /// fully buffered or local current song, or an up next that changed while playing, prepares it at once). Wide
+    /// enough that a slow library lookup, a failed preparation and a fallback all fit before the boundary.
+    public static let preloadWindow: Double = 60
+    /// From this long before the end until the next song is audibly playing the engine holds a background task, so a
+    /// boundary that needs app code (a fallback, a cold load, the queue hop) never finds the app suspended.
+    public static let boundaryLead: Double = 15
+    /// A Plex/Jellyfin item that hasn't produced audio this long after it became due (its source resolved, or the
+    /// gapless advance into it) falls back to the next source for that song, within the background time iOS gives.
+    public static let libraryStartTimeout: TimeInterval = 12
     public static let warmDelay: TimeInterval = 8
     public static let failuresResetAfter: Double = 30
     /// A halted player (rate 0 without a pause) is told to play again after this long, at most `maxHaltKicks` times,
@@ -196,12 +210,69 @@ public struct PlayerStateMachine: Sendable {
     var preloadRetryAt = Date.distantPast
     /// The pending index change is an advance (next / end of song), retried once if the index change fails.
     var pendingAdvance = false
+    /// The loaded item has really played (its position moved while playing) since it was loaded or advanced to.
+    public private(set) var audioConfirmed = false
+    /// Since when the loaded item is due to play: its source resolved (or the gapless advance handed it over), or
+    /// the last user play on it.
+    var sourceAt: Date?
+    /// Per song: sources whose copy failed this session (see `LoadRequest.skipSources`).
+    public private(set) var sourceSkips: [String: Set<SourceId>] = [:]
+    /// The next candidate last seen for the loaded item: a change while it plays prepares the new one at once.
+    var lastNext: (loaded: String, next: String?)?
+    var eagerPreload: String?
     var advanceRetried = false
     let random: any RandomSource
 
     public init(random: any RandomSource = SystemRandom()) {
         self.random = random
     }
+
+    /// Whether the app must not be suspended now: playback is wanted and either no audio is flowing (a load, a
+    /// buffer, a halt, the queue hop, a next item that hasn't played yet) or the current song ends within
+    /// `boundaryLead` seconds. The engine holds a `UIApplication` background task while this is true, so it is begun
+    /// BEFORE the song ends and ends only once the next song is audibly playing.
+    public var needsBackgroundTime: Bool {
+        guard snapshot.playing else { return pending != nil }
+        if pending != nil { return true }
+        if snapshot.phase != .playing || snapshot.buffering { return true }
+        if loadedUID != nil && !audioConfirmed { return true }
+        let d = snapshot.duration
+        if loadedUID != nil, d > 0, !snapshot.isLive, d - realPosition <= Self.boundaryLead { return true }
+        return false
+    }
+
+    /// Sources the walk must skip for `videoId` (failed copies this session).
+    public func skippedSources(for videoId: String) -> Set<SourceId> {
+        sourceSkips[videoId] ?? []
+    }
+
+    /// A copy of `videoId` from `source` failed (item failed, never started, file unreadable): later walks for the
+    /// song go to the next source. Returns whether anything new was learned.
+    @discardableResult
+    public mutating func sourceFailed(videoId: String, source: AudioSource?) -> Bool {
+        switch source {
+        case .local?:
+            return skipLocal.insert(videoId).inserted
+        case .plex?, .jellyfin?:
+            let id: SourceId = source == .plex ? .plex : .jellyfin
+            if sourceSkips.count > 300 { sourceSkips = [:] }
+            return sourceSkips[videoId, default: []].insert(id).inserted
+        default:
+            return false
+        }
+    }
+
+    /// The item whose audio is loaded: the current queue item, or (between a gapless advance and the queue hop
+    /// arriving) the item the backend already moved to.
+    func loadedItem() -> QueueItem? {
+        if let cur = queue.current, cur.uid == loadedUID { return cur }
+        if let p = pending, p.uid == loadedUID { return queue.items.first { $0.uid == p.uid } }
+        return nil
+    }
+
+    /// A queue hop is under way to an item that isn't loaded yet (the old song ended; the next one is about to load).
+    /// After a gapless advance the hop is only bookkeeping: the loaded item is the new one and its events count.
+    var hopToUnloaded: Bool { pending != nil && pending?.uid != loadedUID }
 
     // MARK: settings
 
@@ -332,6 +403,7 @@ public struct PlayerStateMachine: Sendable {
         resetWatch(now)
         markProgress(now)
         verifyPlaySince = now
+        if sourceAt != nil { sourceAt = now }
         return [.play]
     }
 
@@ -487,6 +559,7 @@ public struct PlayerStateMachine: Sendable {
     public mutating func reloadSource(videoId: String, now: Date) -> [PlayerAction] {
         var actions: [PlayerAction] = []
         skipLocal.remove(videoId)
+        sourceSkips[videoId] = nil
         if let p = preloaded, queue.items.first(where: { $0.uid == p.uid })?.track.videoId == videoId {
             preloaded = nil
             actions.append(.cancelPreload)
@@ -510,12 +583,22 @@ public struct PlayerStateMachine: Sendable {
         case .preloadDownloaded(let uid):
             if preloaded?.uid == uid { preloadDownloaded = true }
             return []
+        case .preloadFailed(let uid, let source, _):
+            guard preloaded?.uid == uid else { return [] }
+            let videoId = queue.items.first { $0.uid == uid }?.track.videoId
+            let learned = videoId.map { sourceFailed(videoId: $0, source: source) } ?? false
+            preloaded = nil
+            preloadDownloaded = false
+            // With a source to skip the next copy is prepared at once; otherwise after the usual pause.
+            preloadRetryAt = learned ? .distantPast : now.addingTimeInterval(Self.preloadRetryAfter)
+            return preloadCheck(now: now)
         case .sourceResolved(let g, let source, let kbps, let isLive, let isLocal):
             guard g == generation else { return [] }
             snapshot.source = source
             snapshot.streamKbps = kbps ?? QualityController.typicalKbps(source, budget: budget)
             snapshot.isLive = isLive
             sourceIsLocal = isLocal
+            sourceAt = now
             if isLive { snapshot.duration = 0 }
             return []
         case .loadFailed(let g, let error):
@@ -566,7 +649,7 @@ public struct PlayerStateMachine: Sendable {
             // Not a pause: keep the intent and show buffering; `tick` nudges the player, then reloads it. During a
             // load only once the item is ready (before that the backend holds it paused on purpose).
             // Not while a queue hop is on its way (the old item ended; the next one is about to load).
-            guard g == generation, snapshot.playing, pending == nil, snapshot.phase != .loading || audioSince != nil else { return [] }
+            guard g == generation, snapshot.playing, !hopToUnloaded, snapshot.phase != .loading || audioSince != nil else { return [] }
             snapshot.buffering = true
             if snapshot.phase == .playing { snapshot.phase = .stalled }
             if haltedSince == nil { haltedSince = now }
@@ -617,6 +700,15 @@ public struct PlayerStateMachine: Sendable {
             }
             return actions
         }
+        if snapshot.playing, !interrupted, !audioConfirmed, loadedUID != nil, let s = sourceAt,
+           snapshot.source == .plex || snapshot.source == .jellyfin,
+           now.timeIntervalSince(s) >= Self.libraryStartTimeout, let item = loadedItem() {
+            // A library item that never started (an unreachable server, a transcode that never answered, a dead
+            // pre-inserted item after the boundary): the next source plays this song, right away.
+            sourceAt = nil
+            return actions + [.log("\(snapshot.source?.rawValue ?? "library") item silent \(Int(Self.libraryStartTimeout)) s after it was due; next source for \(item.track.videoId)")]
+                + fallBack(item, now: now)
+        }
         if snapshot.playing, snapshot.phase == .loading, audioSince == nil, loadedUID != nil, let started = loadStartedAt,
            now.timeIntervalSince(started) >= Self.loadTimeout {
             Log.info("player: no audio \(Int(Self.loadTimeout)) s into the load; recovering")
@@ -624,7 +716,7 @@ public struct PlayerStateMachine: Sendable {
             actions += loadFailed(.network("The song took too long to load"), now: now)
             return actions
         }
-        if let since = haltedSince, snapshot.playing, !interrupted, pending == nil, now.timeIntervalSince(since) >= Self.haltKickAfter {
+        if let since = haltedSince, snapshot.playing, !interrupted, !hopToUnloaded, now.timeIntervalSince(since) >= Self.haltKickAfter {
             if haltKicks < Self.maxHaltKicks {
                 haltKicks += 1
                 haltedSince = now
@@ -638,6 +730,9 @@ public struct PlayerStateMachine: Sendable {
             return actions
         }
         if let position, loadedUID != nil, abs(position - lastProgressPosition) > 0.05 {
+            if snapshot.playing, snapshot.phase == .playing, lastProgressPosition >= 0, position > lastProgressPosition, seekTarget == nil {
+                audioConfirmed = true
+            }
             lastProgressPosition = position
             if snapshot.playing { progressAt = now }
         }
@@ -690,7 +785,7 @@ public struct PlayerStateMachine: Sendable {
     /// that is genuinely under way explains it. A stuck queue hop is worked out again once; otherwise the current item
     /// is rebuilt from scratch at the last known spot; after `maxWatchdogRebuilds` without progress it is skipped.
     mutating func watchdog(now: Date) -> [PlayerAction]? {
-        guard snapshot.playing, !interrupted, networkWaitSince == nil, let cur = queue.current else { return nil }
+        guard snapshot.playing, !interrupted, networkWaitSince == nil, let cur = loadedItem() ?? queue.current else { return nil }
         let limit = verifyPlaySince != nil ? Self.playCheckAfter : Self.watchdogAfter
         let quietFor = now.timeIntervalSince(progressAt)
         guard quietFor >= limit else { return nil }
@@ -698,12 +793,12 @@ public struct PlayerStateMachine: Sendable {
         // time (the stall reload takes over), halt nudges (they reload by themselves).
         if snapshot.phase == .loading, audioSince == nil, let s = loadStartedAt, now.timeIntervalSince(s) < Self.loadTimeout { return nil }
         if let s = stallSince, !sourceIsLocal, now.timeIntervalSince(s) < Self.stallReloadAfter + 1, verifyPlaySince == nil { return nil }
-        if haltedSince != nil, pending == nil { return nil }
+        if haltedSince != nil, !hopToUnloaded { return nil }
         markProgress(now)
         verifyPlaySince = nil
         watchdogRebuilds += 1
         let at = Int(lastKnownPosition)
-        if pending != nil, pendingAdvance, watchdogRebuilds == 1 {
+        if hopToUnloaded, pendingAdvance, watchdogRebuilds == 1 {
             // The song ended and the hop to the next one never arrived: work the advance out again.
             pending = nil
             pendingAdvance = false
@@ -739,6 +834,7 @@ public struct PlayerStateMachine: Sendable {
                 // Real playback: the watchdog's budget starts again.
                 watchdogRebuilds = 0
                 verifyPlaySince = nil
+                if lastProgressPosition >= 0 { audioConfirmed = true }
             }
             lastProgressPosition = position
             if snapshot.playing { progressAt = now }
@@ -869,7 +965,9 @@ public struct PlayerStateMachine: Sendable {
     }
 
     mutating func itemFailed(now: Date) -> [PlayerAction] {
-        guard let cur = queue.current, cur.uid == loadedUID else { return [] }
+        // The loaded item (also right after a gapless advance, before the queue hop arrived: a failure of the item
+        // the player just moved to must not be dropped).
+        guard let cur = loadedItem() else { return [] }
         guard snapshot.playing else {
             // A paused player whose copy failed stays quiet (and never skips); the next play reloads.
             loadedUID = nil
@@ -878,9 +976,8 @@ public struct PlayerStateMachine: Sendable {
             snapshot.buffering = false
             return []
         }
-        if snapshot.source == .local {
-            skipLocal.insert(cur.track.videoId)
-            return beginLoad(cur, autoplay: true, startAt: 0, fade: 0, recovery: recoveries, now: now, keepRecoveries: true)
+        if snapshot.source == .local || snapshot.source == .plex || snapshot.source == .jellyfin {
+            return fallBack(cur, now: now)
         }
         if snapshot.source == .cache, skipCacheFor != cur.track.videoId {
             skipCacheFor = cur.track.videoId
@@ -894,7 +991,7 @@ public struct PlayerStateMachine: Sendable {
     }
 
     mutating func loadFailed(_ error: YTPError, now: Date) -> [PlayerAction] {
-        guard error != .cancelled, let cur = queue.current, cur.uid == loadedUID else { return [] }
+        guard error != .cancelled, let cur = loadedItem() else { return [] }
         if case .notConfigured(let m) = error, m.hasPrefix("No audio source is on") {
             stopAfterFailure()
             return [.pause, .toast(m)]
@@ -924,6 +1021,15 @@ public struct PlayerStateMachine: Sendable {
             break
         }
         return giveUp(cur, now: now)
+    }
+
+    /// The loaded copy from a folder or a library failed: the same song plays from the next source (at the same spot
+    /// for a library stream; a folder file may be another cut, so from the start), keeping the recovery budget.
+    mutating func fallBack(_ cur: QueueItem, now: Date) -> [PlayerAction] {
+        let source = snapshot.source
+        sourceFailed(videoId: cur.track.videoId, source: source)
+        let at = source == .local ? 0 : realPosition
+        return beginLoad(cur, autoplay: true, startAt: at, fade: 0, recovery: recoveries, now: now, keepRecoveries: true)
     }
 
     mutating func giveUp(_ cur: QueueItem, now: Date) -> [PlayerAction] {
@@ -956,7 +1062,8 @@ public struct PlayerStateMachine: Sendable {
         guard d > 0, !snapshot.isLive else { return [] }
         let fullyLoaded = sourceIsLocal || (snapshot.buffered.last.map { $0.upperBound >= d - 1 } ?? false)
         let nearEnd = d - realPosition < Self.preloadWindow + crossfadeSeconds
-        guard fullyLoaded || nearEnd else { return [] }
+        let eager = eagerPreload == n.uid && audioSince != nil
+        guard fullyLoaded || nearEnd || eager else { return [] }
         let key = "\(n.uid)|\(budget.map(String.init) ?? "-")"
         if let p = preloaded, p.uid == n.uid {
             // A new budget rebuilds the prepared item, but never once it's downloaded or the boundary is close (the
@@ -967,6 +1074,7 @@ public struct PlayerStateMachine: Sendable {
         }
         preloaded = (n.uid, key)
         preloadDownloaded = false
+        eagerPreload = nil
         return [.preload(n.track, uid: n.uid, key: key)]
     }
 
@@ -982,6 +1090,13 @@ public struct PlayerStateMachine: Sendable {
     /// The next item changed (queue edit): drop a stale preload, maybe prepare the new one.
     mutating func reconcilePreload(now: Date) -> [PlayerAction] {
         var actions: [PlayerAction] = []
+        if let loaded = loadedUID {
+            // Up next changed under the song that is playing (radio, play next, a queue edit): prepare the new next
+            // song now rather than in the last minute.
+            let next = nextCandidate()?.uid
+            if let last = lastNext, last.loaded == loaded, last.next != next, let next { eagerPreload = next }
+            lastNext = (loaded, next)
+        }
         if let p = preloaded, p.uid != nextCandidate()?.uid {
             preloaded = nil
             preloadDownloaded = false
@@ -1024,7 +1139,8 @@ public struct PlayerStateMachine: Sendable {
         if preloaded?.uid == item.uid || rebuild { preloaded = nil; preloadDownloaded = false }
         let req = LoadRequest(track: item.track, uid: item.uid, generation: generation, autoplay: autoplay, startAt: startAt,
                               fadeSeconds: fade, recovery: recovery, skipLocal: skipLocal.contains(item.track.videoId),
-                              skipCache: skipCacheFor == item.track.videoId, rebuild: rebuild)
+                              skipCache: skipCacheFor == item.track.videoId, rebuild: rebuild,
+                              skipSources: skippedSources(for: item.track.videoId))
         return [.load(req)]
     }
 
@@ -1044,6 +1160,9 @@ public struct PlayerStateMachine: Sendable {
         networkWaitSince = nil
         loadedUID = item.uid
         track = item.track
+        audioConfirmed = false
+        sourceAt = nil
+        eagerPreload = nil
         // Nothing of the previous item carries over: no seek pin, no buffered ranges, position 0, its own duration
         // (from the track until the player reports the real one). Observations tagged with an older generation
         // are dropped in `handle`.

@@ -87,7 +87,15 @@ final class ItemFactory {
         self.resolver = resolver
     }
 
-    func make(_ source: PlayableSource, track: Track, uid: String, budget: Int?, downloadFirst: Bool) async throws -> PreparedItem {
+    /// Where copies of upcoming picked-folder songs go (`FolderStaging`): the app's caches, readable while locked.
+    static let stagingDirectory: URL = (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        ?? URL(fileURLWithPath: NSTemporaryDirectory())).appendingPathComponent("folder-staging", isDirectory: true)
+
+    /// `stage`: a music-folder file outside the app's container is copied into the app's storage first (the next
+    /// song, prepared ahead of the boundary; any load while in the background), so playing it never depends on the
+    /// file provider or on data protection while the phone is locked.
+    func make(_ source: PlayableSource, track: Track, uid: String, budget: Int?, downloadFirst: Bool,
+              stage: Bool = false) async throws -> PreparedItem {
         switch source {
         case .cachedFile(let url, _):
             // Copies saved before the length fix get it now (in place, once; see `Mp4FileRepair`).
@@ -95,7 +103,20 @@ final class ItemFactory {
             return prepared(Self.fileAsset(url), source: source, track: track, uid: uid, cacheVideoId: nil, stream: nil,
                             knownDuration: fix?.duration)
         case .localFile(let url, _):
-            return prepared(AVURLAsset(url: url), source: source, track: track, uid: uid, cacheVideoId: nil, stream: nil)
+            var play = url
+            let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+            if stage, !FolderStaging.isInside(url, container: home) {
+                let dir = Self.stagingDirectory
+                let started = Date()
+                do {
+                    play = try await Task.detached(priority: .userInitiated) { try FolderStaging.stage(url, in: dir) }.value
+                    PlaybackTrace.record("folder", "staged …/\(url.lastPathComponent) in the app's storage (\(Int(Date().timeIntervalSince(started) * 1000)) ms)")
+                } catch {
+                    PlaybackTrace.record("folder", "can't stage …/\(url.lastPathComponent): \(YTPError.wrap(error).message)")
+                    throw error
+                }
+            }
+            return prepared(AVURLAsset(url: play), source: source, track: track, uid: uid, cacheVideoId: nil, stream: nil)
         case .library(let stream, _):
             let options: [String: Any] = stream.headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": stream.headers]
             return prepared(AVURLAsset(url: stream.url, options: options), source: source, track: track, uid: uid,

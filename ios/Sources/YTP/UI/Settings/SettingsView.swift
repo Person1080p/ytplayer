@@ -151,7 +151,7 @@ struct SettingsNavRow: View {
 }
 
 enum SettingsPage: Hashable {
-    case sources, youtube, plex, jellyfin, lastfm, scrobbling, listenbrainz, librefm, customScrobble, folder, playback, offline, server, backup, ytdlp, requestLog
+    case sources, youtube, plex, jellyfin, lastfm, scrobbling, listenbrainz, librefm, customScrobble, folder, playback, offline, server, backup, ytdlp, requestLog, playbackDiagnostics
 }
 
 struct SettingsPageView: View {
@@ -174,6 +174,7 @@ struct SettingsPageView: View {
         case .backup: BackupSection()
         case .ytdlp: SettingsYtDlpSection()
         case .requestLog: RequestLogPanel()
+        case .playbackDiagnostics: PlaybackDiagnosticsPanel()
         }
     }
 }
@@ -216,6 +217,7 @@ struct SettingsView: View {
                 .accessibilityHint("Listen as a brand-new user: no listening history, not signed in to YouTube, no scrobbling")
                 SettingsNavRow(icon: "terminal.fill", tint: .gray, title: "yt-dlp", value: ytdlp, page: .ytdlp)
                 SettingsNavRow(icon: "list.bullet.rectangle", tint: .gray, title: "YouTube request log", value: model.prefs.logYoutube ? "On" : "Off", page: .requestLog)
+                SettingsNavRow(icon: "waveform.path.ecg", tint: .gray, title: "Playback diagnostics", value: "", page: .playbackDiagnostics)
                 if st.profile.freshPlays > 0 || st.profile.active == .fresh {
                     Button(role: .destructive) { confirmReset = true } label: {
                         Text("Reset Fresh start history (\(st.profile.freshPlays) play\(st.profile.freshPlays == 1 ? "" : "s"))")

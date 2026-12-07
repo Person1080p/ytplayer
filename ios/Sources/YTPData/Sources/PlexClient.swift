@@ -184,19 +184,53 @@ public final class PlexClient: PlexService, MatchedLibrary, Sendable {
         return Self.streamURL(base: url, token: token, clientId: clientID(), item: item, budget: budgetKbps)
     }
 
-    static func streamURL(base: String, token: String, clientId: String, item: LibraryItem, budget: Int?) -> LibraryStream {
+    /// The URL AVPlayer gets for a Plex track.
+    ///
+    /// - **Direct play** (`{base}{partKey}`, the original file: Plex answers byte ranges with a Content-Length, so
+    ///   AVPlayer can probe, preroll as the queue player's next item, seek and resume a dropped connection) whenever
+    ///   the codec plays natively and either there is no budget, the budget covers it, or the server is on the local
+    ///   network. The budget comes from YouTube's measured speed and stall feedback (one YouTube stall caps it near
+    ///   48 kbps), which says nothing about a LAN server: before, a song after a YouTube song got a transcode.
+    /// - **Transcode** otherwise, as **HLS** (`/music/:/transcode/universal/start.m3u8`, protocol `hls`): a playlist of
+    ///   segments with a known length that AVPlayer handles natively, instead of `start.mp3`, an endless progressive
+    ///   MP3 without Content-Length or range support that can't be resumed (a pre-inserted item whose connection went
+    ///   idle until the boundary was dead). Each stream gets its own transcode `session`, so preparing the next song
+    ///   doesn't end the current one's.
+    ///
+    /// The token is sent both in the query and as `X-Plex-Token` header (AVURLAsset headers also reach HLS segments).
+    static func streamURL(base: String, token: String, clientId: String, item: LibraryItem, budget: Int?,
+                          session: String = UUID().uuidString.lowercased()) -> LibraryStream {
         let codec = item.codec?.lowercased()
         let direct = codec == nil || directCodecs.contains(codec!)
         let original = codec.map { lossless.contains($0) } == true ? 1000 : 320
-        if direct, budget == nil || budget! >= original, let part = item.partKey,
+        let headers = ["X-Plex-Token": token, "X-Plex-Client-Identifier": clientId, "X-Plex-Product": product]
+        if direct, budget == nil || budget! >= original || isLocalNetwork(base), let part = item.partKey,
            let url = URL(string: "\(base)\(part)?X-Plex-Token=\(percentEncode(token))") {
-            return LibraryStream(url: url, kbps: original, isTranscode: false)
+            return LibraryStream(url: url, kbps: original, isTranscode: false, headers: headers)
         }
         let rate = StreamMath.plexBitrate(budget)
         let path = percentEncode("/library/metadata/\(item.itemId)")
-        let s = "\(base)/music/:/transcode/universal/start.mp3?path=\(path)&mediaIndex=0&partIndex=0&protocol=http"
-            + "&directPlay=0&directStream=0&musicBitrate=\(rate)&X-Plex-Product=\(product)&X-Plex-Platform=Chrome"
+        let s = "\(base)/music/:/transcode/universal/start.m3u8?path=\(path)&mediaIndex=0&partIndex=0&protocol=hls"
+            + "&directPlay=0&directStream=0&musicBitrate=\(rate)&session=\(percentEncode(session))"
+            + "&X-Plex-Session-Identifier=\(percentEncode(session))&X-Plex-Product=\(product)&X-Plex-Platform=Chrome"
             + "&X-Plex-Client-Identifier=\(percentEncode(clientId))&X-Plex-Token=\(percentEncode(token))"
-        return LibraryStream(url: URL(string: s) ?? URL(fileURLWithPath: "/"), kbps: rate, isTranscode: true)
+        return LibraryStream(url: URL(string: s) ?? URL(fileURLWithPath: "/"), kbps: rate, isTranscode: true, headers: headers)
+    }
+
+    /// The server is on the local network: a private/link-local/loopback IPv4 or IPv6 address, a `.local` name, or a
+    /// `*.plex.direct` name that encodes a private address (`192-168-0-5.<hash>.plex.direct`).
+    static func isLocalNetwork(_ base: String) -> Bool {
+        guard var host = URL(string: base)?.host?.lowercased() else { return false }
+        if host.hasSuffix(".local") || host == "localhost" { return true }
+        if host.hasSuffix(".plex.direct"), let first = host.split(separator: ".").first {
+            host = first.replacingOccurrences(of: "-", with: ".")
+        }
+        if host.contains(":") {
+            return host == "::1" || host.hasPrefix("fe80:") || host.hasPrefix("fc") || host.hasPrefix("fd")
+        }
+        let o = host.split(separator: ".").compactMap { Int($0) }
+        guard o.count == 4, o.allSatisfy({ (0...255).contains($0) }) else { return false }
+        return o[0] == 10 || o[0] == 127 || (o[0] == 192 && o[1] == 168) || (o[0] == 172 && (16...31).contains(o[1]))
+            || (o[0] == 169 && o[1] == 254)
     }
 }

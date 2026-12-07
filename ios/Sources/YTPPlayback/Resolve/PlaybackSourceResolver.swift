@@ -53,9 +53,12 @@ public struct SourceWalkOptions: Hashable, Sendable {
     public var skipLocal: Bool
     /// The cached copy failed to play: go to YouTube itself.
     public var skipCache: Bool
+    /// Sources whose copy of this song failed to play this session (a Plex/Jellyfin item that failed or never
+    /// started, an unreadable folder file): the walk goes on to the next source instead of trying them again.
+    public var skipSources: Set<SourceId>
 
-    public init(resolve: ResolveOptions = .default, skipLocal: Bool = false, skipCache: Bool = false) {
-        self.resolve = resolve; self.skipLocal = skipLocal; self.skipCache = skipCache
+    public init(resolve: ResolveOptions = .default, skipLocal: Bool = false, skipCache: Bool = false, skipSources: Set<SourceId> = []) {
+        self.resolve = resolve; self.skipLocal = skipLocal; self.skipCache = skipCache; self.skipSources = skipSources
     }
     public static let `default` = SourceWalkOptions()
 }
@@ -102,6 +105,12 @@ public final class PlaybackSourceResolver: Sendable {
         var failure: YTPError?
         for source in plan {
             try Task.checkCancellation()
+            if walk.skipSources.contains(source) {
+                // Skipped (its copy failed this session): a failure, never "not found" (the song isn't marked missing,
+                // and a song only in that library says it can't play right now).
+                if failure == nil { failure = unavailable(source, id: id) }
+                continue
+            }
             let tried: Tried
             switch source {
             case .youtube:
@@ -152,7 +161,13 @@ public final class PlaybackSourceResolver: Sendable {
         if item.source == .local {
             guard let root = await folder.rootURL(), let rel = item.relativePath else { return .notThere }
             let url = root.appendingPathComponent(rel)
-            guard FileManager.default.fileExists(atPath: url.path) else { return .failed(unavailable(source, id: track.videoId)) }
+            if let problem = Self.folderFileProblem(url) {
+                // Not readable now (an iCloud placeholder, a provider file that is locked by data protection while the
+                // phone is locked, a file that went away): the next source plays it, never a dead item at the boundary.
+                PlaybackDiagnostics.shared.record("folder", "\(track.videoId) \(url.lastPathComponent): \(problem); next source")
+                Log.warn("folder file unreadable for \(track.videoId): \(problem)")
+                return .failed(unavailable(source, id: track.videoId))
+            }
             return .played(.localFile(url, item: item))
         }
         do {
@@ -162,6 +177,34 @@ public final class PlaybackSourceResolver: Sendable {
             if YTPError.wrap(error) == .cancelled && Task.isCancelled { return .failed(.cancelled) }
             Log.warn("\(source.rawValue) stream failed for \(track.videoId): \(error)")
             return .failed(unavailable(source, id: track.videoId))
+        }
+    }
+
+    /// Why a music-folder file can't be played right now (nil: it opens and its first bytes read). Opening and reading
+    /// is the real test: `fileExists`/`isReadableFile` say yes for a file whose data protection class keeps it locked
+    /// while the phone is locked, or for a provider file whose extension can't run in the background. An evicted iCloud
+    /// file (only `.<name>.icloud` is there) is asked to download for next time.
+    public static func folderFileProblem(_ url: URL) -> String? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else {
+            let placeholder = url.deletingLastPathComponent().appendingPathComponent("." + url.lastPathComponent + ".icloud")
+            if fm.fileExists(atPath: placeholder.path) {
+                #if os(iOS) || os(macOS)
+                try? fm.startDownloadingUbiquitousItem(at: url)
+                #endif
+                return "an iCloud placeholder (not downloaded; asked to download)"
+            }
+            return "file not found"
+        }
+        do {
+            let h = try FileHandle(forReadingFrom: url)
+            defer { try? h.close() }
+            guard let d = try h.read(upToCount: 4), !d.isEmpty else { return "empty file" }
+            return nil
+        } catch {
+            let ns = error as NSError
+            let under = (ns.userInfo[NSUnderlyingErrorKey] as? NSError).map { " (\($0.domain) \($0.code))" } ?? ""
+            return "can't be read: \(ns.domain) \(ns.code)\(under)"
         }
     }
 

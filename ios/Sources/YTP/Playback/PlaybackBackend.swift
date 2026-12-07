@@ -62,6 +62,9 @@ final class ItemWatcher {
         }
         if item.status != lastStatus {
             lastStatus = item.status
+            PlaybackTrace.record("item", "gen \(generation) \(prepared.uid) status \(PlaybackTrace.status(item))"
+                + (item.status == .failed ? " · \(PlaybackTrace.describe(item.error))\(PlaybackTrace.errorLog(item))" : "")
+                + (isCurrent ? "" : " (waiting as next)"))
             switch item.status {
             case .readyToPlay where !reportedReady:
                 reportedReady = true
@@ -78,6 +81,8 @@ final class ItemWatcher {
         // Held paused until the start seek lands: not recorded, so the state after the hold is reported fresh.
         if control != lastControl, !(control == .paused && holding) {
             lastControl = control
+            PlaybackTrace.record("control", "gen \(generation) \(PlaybackTrace.control(player)) wantsPlay \(wantsPlay) item \(PlaybackTrace.status(item))"
+                + (item.error != nil ? " · \(PlaybackTrace.describe(item.error))" : ""))
             switch control {
             case .playing: out.append(.playing(generation: generation))
             case .paused:

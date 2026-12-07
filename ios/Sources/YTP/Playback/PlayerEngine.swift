@@ -86,6 +86,11 @@ final class PlayerEngine: PlayerControlling {
         // AppEnvironment is fully built by now (start() runs after its init).
         let env = AppEnvironment.shared
         kv = env.store.settings
+        let diag = PlaybackDiagnostics.shared
+        diag.attach(file: env.paths.base.appendingPathComponent("playback-diagnostics.log"))
+        for key in SecretKey.all { diag.addSecret(env.secrets.secret(key)) }
+        diag.setAppState(PlaybackTrace.appState == "fg" ? "fg" : "bg")
+        diag.record("app", "player started · app state \(PlaybackTrace.appState)")
         let artwork = env.data.artwork
         nowPlaying.artworkURL = { thumb in await artwork.url(for: thumb) }
         artwork.setFolderArtDirectory(env.paths.folderArt)
@@ -156,12 +161,25 @@ final class PlayerEngine: PlayerControlling {
         let nc = NotificationCenter.default
         lifecycle.append(nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
+                PlaybackDiagnostics.shared.setAppState("bg")
+                self?.trace("app", "entered background · \(self?.stateLine ?? "")")
                 self?.setForeground(false)
                 self?.savePosition(force: true)
+                PlaybackDiagnostics.shared.flush()
             }
         })
         lifecycle.append(nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.setForeground(true) }
+            MainActor.assumeIsolated {
+                PlaybackDiagnostics.shared.setAppState("fg")
+                self?.trace("app", "entering foreground · \(self?.stateLine ?? "")")
+                self?.setForeground(true)
+            }
+        })
+        lifecycle.append(nc.addObserver(forName: UIApplication.protectedDataWillBecomeUnavailableNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { PlaybackTrace.record("app", "device locking (protected data becomes unavailable)") }
+        })
+        lifecycle.append(nc.addObserver(forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { PlaybackTrace.record("app", "device unlocked (protected data available)") }
         })
 
         listener?.cancel()
@@ -249,6 +267,7 @@ final class PlayerEngine: PlayerControlling {
         let entry = YtLogEntry(ts: Int(Date().timeIntervalSince1970), kind: "player", endpoint: what, detail: detail,
                                origin: "player", outcome: outcome)
         AppEnvironment.shared.youtube.requestLog.record(entry)
+        PlaybackDiagnostics.shared.record(outcome == "ok" ? what : "\(what) [\(outcome)]", detail)
         Log.info("player/\(what) \(detail)")
     }
 
@@ -373,9 +392,10 @@ final class PlayerEngine: PlayerControlling {
             case .load(let req):
                 let kind = req.rebuild ? "rebuild" : req.recovery > 0 ? "recovery \(req.recovery)" : "load"
                 trace(kind, "\(req.track.videoId) uid \(req.uid) gen \(req.generation) at \(Int(req.startAt)) s"
-                      + (req.autoplay ? " playing" : " paused") + (req.skipLocal ? " skip-folder" : "") + (req.skipCache ? " skip-cache" : ""))
+                      + (req.autoplay ? " playing" : " paused") + (req.skipLocal ? " skip-folder" : "") + (req.skipCache ? " skip-cache" : "")
+                      + (req.skipSources.isEmpty ? "" : " skip-" + req.skipSources.map(\.rawValue).sorted().joined(separator: ",")))
                 load(req)
-            case .log(let line): trace("watchdog", line, outcome: "recover")
+            case .log(let line): trace("recover", line, outcome: "recover")
             case .play:
                 session.activate()
                 backend.play()
@@ -411,7 +431,9 @@ final class PlayerEngine: PlayerControlling {
             case .report(let e):
                 let reporter = self.reporter
                 Task { await reporter.handle(e) }
-            case .preload(let track, let uid, _): preload(track, uid: uid)
+            case .preload(let track, let uid, let key):
+                trace("preload", "\(track.videoId) uid \(uid) key \(key) · current @\(Int(machine.snapshot.position))/\(Int(machine.snapshot.duration)) s")
+                preload(track, uid: uid)
             case .cancelPreload:
                 preloadTask?.cancel()
                 backend.cancelPreload()
@@ -419,6 +441,7 @@ final class PlayerEngine: PlayerControlling {
                 updateProtected()
             case .adoptPreloaded(let uid, let generation):
                 if let item = backend.adoptPreloaded(uid: uid, generation: generation) {
+                    trace("gapless", "now \(uid) gen \(generation): \(PlaybackTrace.describe(item.source)) status \(PlaybackTrace.status(item.item))")
                     currentItem = item
                     preloadedVideoId = nil
                     sendSource(item.source, generation: generation)
@@ -441,8 +464,9 @@ final class PlayerEngine: PlayerControlling {
         if snapshot != machine.snapshot { snapshot = machine.snapshot }
         // Playback wanted but no audio flowing (loading, buffering, a halt, the queue hop after a song ended): hold a
         // background task so iOS doesn't suspend the app before the next audio starts.
-        let silentWithIntent = snapshot.playing && (snapshot.phase != .playing || snapshot.buffering)
-        transitionTask.update(needed: silentWithIntent || indexHops > 0)
+        // Also from `boundaryLead` seconds before the end until the next song really plays: begun while audio still
+        // flows, so whatever the boundary needs (a fallback, a cold load, the queue hop) runs before iOS could suspend.
+        transitionTask.update(needed: machine.needsBackgroundTime || indexHops > 0)
         syncNowPlaying()
         refreshLiked()
         refreshRemote()
@@ -489,7 +513,7 @@ final class PlayerEngine: PlayerControlling {
             rebuildPipeline(reason: req.rebuild ? "requested" : "the player failed")
         }
         let useCrossfade = req.fadeSeconds > 0 && crossfadeSetting > 0 && foreground
-        let reusable = req.recovery == 0 && !req.skipLocal && !req.skipCache && !req.rebuild
+        let reusable = req.recovery == 0 && !req.skipLocal && !req.skipCache && !req.rebuild && req.skipSources.isEmpty
         // A backend switch (crossfade is foreground-only) brings the prepared next item along, so a track boundary
         // in the background never waits for a fresh resolve.
         let carried = selectBackend(crossfade: crossfadeSetting > 0 && foreground, carrying: reusable ? req.uid : nil)
@@ -511,7 +535,7 @@ final class PlayerEngine: PlayerControlling {
         let budget = self.budget
         // A recovery doesn't skip the cache: a stream that broke mid-song continues from its now complete cache copy
         // at the same spot (only a cache copy that failed itself is skipped, `skipCache`).
-        var walk = SourceWalkOptions(skipLocal: req.skipLocal, skipCache: req.skipCache)
+        var walk = SourceWalkOptions(skipLocal: req.skipLocal, skipCache: req.skipCache, skipSources: req.skipSources)
         switch req.recovery {
         case 1: walk.resolve = ResolveOptions(bypassCache: true)
         case 2: walk.resolve = ResolveOptions(startAfter: lastClient, bypassCache: true)
@@ -520,7 +544,10 @@ final class PlayerEngine: PlayerControlling {
         let resolver = self.resolver
         let factory = self.factory
         let walkOptions = walk
+        // In the background a picked-folder file is copied into the app's storage first (data protection, providers).
+        let stage = !foreground
         loadTask = Task { [weak self] in
+            var resolved: PlayableSource?
             do {
                 if req.recovery > 0, let vid = MediaID.isYouTubeId(req.track.videoId) ? req.track.videoId : nil {
                     await resolver.invalidate(videoId: vid)
@@ -528,9 +555,11 @@ final class PlayerEngine: PlayerControlling {
                 let source = try await Self.playbackRequest { try await resolver.resolve(req.track, budgetKbps: budget, walk: walkOptions) }
                 try Task.checkCancellation()
                 guard let self, self.machine.generation == req.generation else { return }
-                self.trace("source", "\(req.track.videoId) gen \(req.generation): \(source.audioSource.rawValue)")
+                self.trace("source", "\(req.track.videoId) gen \(req.generation): \(PlaybackTrace.describe(source))")
+                resolved = source
                 self.sendSource(source, generation: req.generation)
-                let item = try await factory.make(source, track: req.track, uid: req.uid, budget: budget, downloadFirst: req.recovery >= 2)
+                let item = try await factory.make(source, track: req.track, uid: req.uid, budget: budget, downloadFirst: req.recovery >= 2,
+                                                  stage: stage)
                 guard !Task.isCancelled, self.machine.generation == req.generation else {
                     item.release()
                     return
@@ -554,24 +583,41 @@ final class PlayerEngine: PlayerControlling {
                 if Task.isCancelled || self.machine.generation != req.generation { return }
                 if e == .cancelled { e = .unavailable("The song stopped loading") }
                 if self.resolvingGeneration == req.generation { self.resolvingGeneration = nil }
+                // The item couldn't be built from the source the walk picked (a folder file unreadable while locked):
+                // the retry walks on to the next source.
+                if let r = resolved { self.machine.sourceFailed(videoId: req.track.videoId, source: r.audioSource) }
                 self.trace("load failed", "\(req.track.videoId) gen \(req.generation): \(e.message)", outcome: "error")
                 self.backendEvent(.loadFailed(generation: req.generation, error: e), from: self.backend)
             }
         }
     }
 
+    /// Prepares the next song fully ahead of the boundary: the source walk (Plex/Jellyfin lookup and stream URL, the
+    /// folder file opened and staged, the YouTube resolve), the `AVPlayerItem`, inserted after the current item so
+    /// the queue player advances into it natively, without app code at the boundary. Sources whose copy failed are
+    /// skipped; a failure is reported so the song is prepared again from the next source.
     private func preload(_ track: Track, uid: String) {
         preloadTask?.cancel()
         let budget = self.budget
         let resolver = self.resolver
         let factory = self.factory
+        let walk = SourceWalkOptions(skipLocal: machine.skipLocal.contains(track.videoId),
+                                     skipSources: machine.skippedSources(for: track.videoId))
         preloadTask = Task { [weak self] in
+            var resolved: PlayableSource?
             do {
-                let source = try await Self.playbackRequest { try await resolver.resolve(track, budgetKbps: budget) }
+                let source = try await Self.playbackRequest { try await resolver.resolve(track, budgetKbps: budget, walk: walk) }
                 try Task.checkCancellation()
+                resolved = source
+                self?.trace("preload", "\(track.videoId) uid \(uid) resolved: \(PlaybackTrace.describe(source))")
                 self?.preloadedVideoId = ItemFactory.protectedVideoId(source)
                 self?.updateProtected()
-                let item = try await factory.make(source, track: track, uid: uid, budget: budget, downloadFirst: false)
+                if case .library(let stream, _) = source, stream.isTranscode {
+                    // A transcode session that idles for minutes may be gone by the boundary: its item is made in the
+                    // last `transcodeLead` seconds (the lookup above is done already).
+                    try await self?.waitForBoundary(within: Self.transcodeLead)
+                }
+                let item = try await factory.make(source, track: track, uid: uid, budget: budget, downloadFirst: false, stage: true)
                 guard let self, !Task.isCancelled, self.machine.preloaded?.uid == uid else {
                     item.release()
                     return
@@ -581,11 +627,30 @@ final class PlayerEngine: PlayerControlling {
                 let e = YTPError.wrap(error)
                 guard !Task.isCancelled, let self else { return }
                 self.trace("preload failed", "\(track.videoId): \(e.message)", outcome: "error")
-                // Tried again shortly (the boundary must not have to start from nothing in the background); a
-                // prepared item for another song is dropped so the queue player can't advance into it.
-                self.machine.preloadFailed(uid: uid, now: Date())
                 if let held = self.backend.preloadedUID, held != uid { self.backend.cancelPreload() }
+                if let r = resolved {
+                    // The item couldn't be made from that source (an unreadable folder file): prepared again at once
+                    // from the next source.
+                    self.backendEvent(.preloadFailed(uid: uid, source: r.audioSource, message: e.message), from: self.backend)
+                } else {
+                    // Tried again shortly (the boundary must not have to start from nothing in the background); a
+                    // prepared item for another song is dropped so the queue player can't advance into it.
+                    self.machine.preloadFailed(uid: uid, now: Date())
+                }
             }
+        }
+    }
+
+    /// A transcoded next item is created at most this long before the boundary.
+    static let transcodeLead: Double = 40
+
+    /// Returns once the current song has at most `seconds` left (or nothing is playing any more).
+    private func waitForBoundary(within seconds: Double) async throws {
+        while true {
+            try Task.checkCancellation()
+            let s = machine.snapshot
+            if !s.playing || s.duration <= 0 || s.duration - s.position <= seconds { return }
+            try await Task.sleep(nanoseconds: 2_000_000_000)
         }
     }
 
@@ -603,6 +668,11 @@ final class PlayerEngine: PlayerControlling {
             trace("halted", "rate 0 without a pause · \(stateLine)")
         case .ended(let g, let advancedTo) where g == machine.generation:
             trace("ended", "\(machine.snapshot.currentUID ?? "-") → \(advancedTo.map { "gapless \($0)" } ?? "next load")")
+        case .preloadFailed(let uid, let source, let message):
+            trace("preload failed", "\(uid) from \(source?.rawValue ?? "?"): \(message); preparing it from the next source", outcome: "error")
+            preloadedVideoId = nil
+        case .readyToPlay(let g, let d) where g == machine.generation:
+            PlaybackTrace.record("ready", "gen \(g) duration \(d.map { String(Int($0)) } ?? "?") s")
         default: break
         }
         perform(machine.handle(e, now: Date()))

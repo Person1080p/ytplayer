@@ -268,6 +268,14 @@ final class CrossfadeBackend: PlaybackBackend {
                 }
             }
         }
+        if let s = spareItem, fade == nil, s.item.status == .failed || s.item.error != nil {
+            // The prepared next item failed while it waited: dropped and reported (prepared again from the next source).
+            spareItem = nil
+            if spare.currentItem === s.item { spare.replaceCurrentItem(with: nil) }
+            let message = PlaybackTrace.describe(s.item.error) + PlaybackTrace.errorLog(s.item)
+            s.release()
+            onEvent?(.preloadFailed(uid: s.uid, source: s.source.audioSource, message: message))
+        }
         let isCurrent = player.currentItem === cur.prepared.item
         for e in cur.poll(player: player, isCurrent: isCurrent, suppressTime: pendingStart != nil, wantsPlay: wantsPlay,
                           holding: pendingStart != nil) { onEvent?(e) }

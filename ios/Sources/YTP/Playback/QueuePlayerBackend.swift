@@ -109,6 +109,9 @@ final class QueuePlayerBackend: PlaybackBackend {
         preloaded = item
         if let cur = current?.prepared.item, player.items().contains(cur), player.canInsert(item.item, after: cur) {
             player.insert(item.item, after: cur)
+            PlaybackTrace.record("preload", "inserted \(item.uid) after the current item (\(PlaybackTrace.describe(item.source)))")
+        } else {
+            PlaybackTrace.record("preload", "held \(item.uid) (current item not in the queue player; inserted at the next load)")
         }
     }
 
@@ -188,6 +191,18 @@ final class QueuePlayerBackend: PlaybackBackend {
 
     // MARK: internals
 
+    /// The prepared next item failed while it waited (a URL that errored, a file that can't be opened): taken out of
+    /// the queue player (so it can't advance into a dead item) and reported, so the engine prepares the song again
+    /// from the next source before the boundary.
+    private func checkPreloaded() {
+        guard let pre = preloaded, pre.item.status == .failed || pre.item.error != nil else { return }
+        preloaded = nil
+        player.remove(pre.item)
+        let message = PlaybackTrace.describe(pre.item.error) + PlaybackTrace.errorLog(pre.item)
+        pre.release()
+        onEvent?(.preloadFailed(uid: pre.uid, source: pre.source.audioSource, message: message))
+    }
+
     private func itemEnded(_ id: ObjectIdentifier?) {
         guard let cur = current, let g = currentGeneration, id == ObjectIdentifier(cur.prepared.item) else { return }
         var advanced: String?
@@ -198,6 +213,7 @@ final class QueuePlayerBackend: PlaybackBackend {
             currentGeneration = nil
             preloaded = nil
         }
+        PlaybackTrace.record("boundary", "item ended gen \(g); queue player \(advanced.map { "advanced to \($0) (status \(PlaybackTrace.status(player.currentItem)))" } ?? "has no prepared next item")")
         onEvent?(.ended(generation: g, advancedTo: advanced))
     }
 
@@ -224,6 +240,7 @@ final class QueuePlayerBackend: PlaybackBackend {
                 }
             }
         }
+        checkPreloaded()
         guard let g = currentGeneration, g == cur.generation else { return }
         for e in cur.poll(player: player, isCurrent: isCurrent, suppressTime: pendingStart != nil, wantsPlay: wantsPlay,
                           holding: pendingStart != nil) { onEvent?(e) }

@@ -2,6 +2,7 @@
 import AVFoundation
 import Foundation
 import UIKit
+import YTPPlayback
 
 /// `AVAudioSession`: category `.playback` / mode `.default`, activated on the first play; interruptions (pause on
 /// begin, resume on end only with `.shouldResume`), route changes (pause when headphones go away), media services
@@ -33,6 +34,8 @@ final class AudioSessionController {
             let type = (info[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init(rawValue:))
             let options = (info[AVAudioSessionInterruptionOptionKey] as? UInt).map(AVAudioSession.InterruptionOptions.init(rawValue:)) ?? []
             MainActor.assumeIsolated {
+                PlaybackTrace.record("session", "interruption \(type == .began ? "began" : type == .ended ? "ended" : "?")"
+                    + (type == .ended ? " shouldResume \(options.contains(.shouldResume))" : ""))
                 switch type {
                 case .began?:
                     // The system deactivated the session: the next play must activate it again.
@@ -46,11 +49,14 @@ final class AudioSessionController {
         observers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: session, queue: .main) { [weak self] note in
             let reason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt).flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
             MainActor.assumeIsolated {
+                let out = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType.rawValue).joined(separator: ",")
+                PlaybackTrace.record("session", "route change reason \(reason.map { String($0.rawValue) } ?? "?") → \(out)")
                 if reason == .oldDeviceUnavailable { self?.onOldDeviceUnavailable?() }
             }
         })
         observers.append(nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
+                PlaybackTrace.record("session", "media services were reset")
                 guard let self else { return }
                 self.configured = false
                 self.active = false
@@ -73,9 +79,11 @@ final class AudioSessionController {
         configure()
         do {
             try AVAudioSession.sharedInstance().setActive(true)
+            if !active { PlaybackTrace.record("session", "activated") }
             active = true
         } catch {
             active = false
+            PlaybackTrace.record("session", "activate failed: \(PlaybackTrace.describe(error))")
             print("[warn] audio session activate: \(error)")
             onActivationError?(error.localizedDescription)
         }
@@ -100,16 +108,22 @@ final class PlaybackBackgroundTask {
         guard id == .invalid, !expiredInThisGap else { return }
         id = UIApplication.shared.beginBackgroundTask(withName: "ytp.playback.transition") { [weak self] in
             MainActor.assumeIsolated {
+                PlaybackTrace.record("bgtask", "EXPIRED (iOS ran out of background time for this gap)")
                 self?.expiredInThisGap = true
                 self?.end()
             }
         }
+        let left = UIApplication.shared.backgroundTimeRemaining
+        PlaybackTrace.record("bgtask", "begin \(id == .invalid ? "REFUSED" : "ok")" + (left < 1e6 ? " · \(Int(left)) s left" : ""))
     }
+
+    var isHeld: Bool { id != .invalid }
 
     private func end() {
         guard id != .invalid else { return }
         UIApplication.shared.endBackgroundTask(id)
         id = .invalid
+        PlaybackTrace.record("bgtask", "end")
     }
 }
 #endif

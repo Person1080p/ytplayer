@@ -149,9 +149,20 @@ Web behaviour **[code]** (`maybePreload`, `currentLoaded`, `setSrcDual`, `activa
   after: current)`). When the current item ends AVQueuePlayer advances with no gap and **keeps
   advancing in the background** (this is what the web could not do on iOS).
 - Trigger "prepare next" when either (a) the current track's audio is fully on disk/in cache
-  (download complete), or (b) `duration - currentTime < 30` (+ crossfade), whichever is first.
+  (download complete), or (b) `duration - currentTime < 60` (+ crossfade, `preloadWindow`), whichever is first,
+  or (c) at once when up next changes under the playing song (radio, play next). "Prepare" is the whole source
+  walk (Plex/Jellyfin lookup + stream URL, folder file opened and copied into the app's storage, YouTube resolve)
+  and the `AVPlayerItem` inserted after the current item, so the queue player advances natively at the boundary.
   Also re-run when the queue's next item changes (remove the stale queue item, insert the new
   one) and when the quality budget changed and the pre-inserted item isn't fully cached yet.
+- Device boundary rules (2026-12, background YouTube → Plex / Plex → folder stops): a prepared item that fails
+  while it waits is reported (`preloadFailed`) and prepared again from the next source at once; a Plex/Jellyfin or
+  folder copy that fails, or a library item that is silent 12 s after it was due, falls back to the next source
+  for that song (`skipSources` / `skipLocal`), never "skip the song"; failures of the item the queue player just
+  advanced to count even before the queue hop arrives; a background task is held from 15 s before the end until
+  the next song is audibly playing. Folder files outside the app are probed by opening them (data protection,
+  iCloud placeholders) and staged into Caches/folder-staging when prepared. Every step goes to the playback
+  diagnostics ring buffer (Settings → Advanced → Playback diagnostics, Share log).
 - Resolve the next track's stream URL at `T+8 s` after the current track starts (warm), cache the
   `ResolvedAudio` (URL, headers, expiry, kbps), and create the `AVURLAsset` only at the preload
   trigger.
@@ -492,8 +503,11 @@ Plex (`plex::stream_url`) and Jellyfin (`build_stream_url`) mapping, both identi
   fall back to transcode on `AVPlayerItem.failed`.
 - Otherwise transcode to MP3 at `rate = first of [320,256,192,128,96,64] that is <= budget (default 320 when nil; 64 if below all)`:
   - Plex: `GET {url}/music/:/transcode/universal/start.mp3?path=%2Flibrary%2Fmetadata%2F{ratingKey}&mediaIndex=0&partIndex=0&protocol=http&directPlay=0&directStream=0&musicBitrate={rate}&X-Plex-Product=ytp&X-Plex-Platform=Chrome&X-Plex-Client-Identifier={cid}&X-Plex-Token={token}`.
-    iOS: change `X-Plex-Platform` to `iOS` and use `protocol=hls` + `start.m3u8` **[external]** (no seeking over an MP3
-    stream without Content-Length; HLS gives seek + duration); keep MP3 as fallback. Verify against the user's Plex server.
+    iOS (implemented 2026-12): transcodes use `start.m3u8` with `protocol=hls` and a per-stream `session` (an endless
+    MP3 without Content-Length/ranges can't be prerolled as the next queue item and died while idle); the token also
+    goes as an `X-Plex-Token` header. A LAN server (private IP, `.local`, private `*.plex.direct`) direct-plays every
+    AVPlayer codec whatever the budget (the budget is YouTube's measured speed, meaningless for a LAN server).
+    Transcoded next items are created in the last 40 s before the boundary.
   - Jellyfin: `{base}/Audio/{id}/stream.mp3?audioCodec=mp3&audioBitRate={rate*1000}&deviceId={deviceId}&api_key={token}`.
     Direct: `{base}/Audio/{id}/stream?static=true&api_key={token}`. Jellyfin alternative on iOS: `/Audio/{id}/main.m3u8` HLS **[external]**.
   - Plex direct: `{url}{partKey}?X-Plex-Token={token}` where `partKey` comes from the metadata `Media[0].Part[0].key`.
@@ -1374,7 +1388,7 @@ Run them in a Swift package target `YTPCore` (macOS-runnable `swift test`) so CI
    - `file_stem`/`safe_name`: `Artist - Title [id]`, `/ \ |` → `-`, `:` → ` -`, `"` → `'`, drop `<>?*`, collapse whitespace, trim dots; 150-byte truncation at a UTF-8 char boundary; empty label → `[id]`; `cached_id` round-trip incl. titles containing brackets (`"Song [Live] [dQw4w9WgXcQ].m4a"` → id from the **last** `[`).
    - `cache_ok`: budget nil/128/130 true for a 130-kbps file; 96 false.
 4. **Queue ops** (port `queue.rs` tests and extend): `insert_positions` (`a,b` + auto `r1,r2` + `c` at end → `a,b,c,r1,r2`; `n` next → `a,n,b,c,r1,r2`; `now` sets current), `move_keeps_current` (index 1, move 2→0 → current `b`), plus: remove before/at/after index, remove the last item (index clamps), `clearUpcoming`, `shuffleUpcoming` leaves `items[0...index]` unchanged and is a permutation (seeded RNG injection), `append_auto` dedupes by videoId, `autoplay(false)` drops only pending auto items after the current one, `autofill` trigger table (remaining 0,1,2 → fill; 3 → no; autoplay off → no; empty queue → no), `recommend` interleave (2:1) with exclusions and `name_key` dedupe, radio seeds `[track] + 30`.
-5. **Player state machine** (`PlayerEngine` with a fake `AudioBackend` protocol): `previous()` 4 s rule; `next` at end → pause + toast only if `!auto`; `failedInARow` reaches 3 → stops (not skips); resets at `currentTime >= 30` / ended / user action; recovery ladder order (step 0 same URL at same position, step 1 other client, then skip); a paused player never skips on error; stale callbacks (old `loadToken`) ignored; `seekTarget` shown during seek; stall thresholds (2 s mid, 5 s at start, quiet 4 s); watchdog count-once; `switchQuality` cooldown 20 s and `currentTime > 10` rule; preload triggers (fully loaded or `< 30 s` remaining); preload not redone for the same key.
+5. **Player state machine** (`PlayerEngine` with a fake `AudioBackend` protocol): `previous()` 4 s rule; `next` at end → pause + toast only if `!auto`; `failedInARow` reaches 3 → stops (not skips); resets at `currentTime >= 30` / ended / user action; recovery ladder order (step 0 same URL at same position, step 1 other client, then skip); a paused player never skips on error; stale callbacks (old `loadToken`) ignored; `seekTarget` shown during seek; stall thresholds (2 s mid, 5 s at start, quiet 4 s); watchdog count-once; `switchQuality` cooldown 20 s and `currentTime > 10` rule; preload triggers (fully loaded, `< 60 s` remaining, or up next changed while playing); preload not redone for the same key.
 6. **Resolver plan** (`SourcePlan`): port `plan` cases: own source first even when off; library-only never gets youtube; `local` excluded server-side but included client-side at its position; `complete()` appends missing sources on; legacy prefer-plex; `validate` rejects duplicates/missing; `not_found_message` formatting ("Not found in Plex, Jellyfin or YouTube").
 7. **Error classifiers**: `video_gone`/`rate_limited` strings from `missing.rs` (and the InnerTube `playabilityStatus` mapping 3.2.4) including the "Video unavailable. This content isn't available, try again later." case → rate limited, not gone.
 8. **Parsers**: `Mp4Index.parse`/`playlist` against the Rust fixture (`ftyp 24 + moov 108` → `init_len 132`, segments `[(188,5000,10.0),(5188,4000,9.5)]`, `index_end 188`, playlist lines, truncated sidx → nil, WebM header → nil); `simple_range`/`chunks`/`range_start` tables (including `bytes=-500` → nil, multi-range → nil, `9-3` → nil); live playlist rewriting and parsing (only if local HLS/live follow is implemented); `strip_id3` fixture.
@@ -1404,6 +1418,6 @@ Background auto-advance with screen locked for 5 tracks (AVQueuePlayer pre-inser
 
 1. Cold start of a YouTube track on Wi-Fi: tap → first audio `< 3 s` (median of 10), cellular `< 5 s`.
 2. Gapless: transition between two cached tracks has no audible gap (measure with a recorded tone test, < 50 ms).
-3. Next-track preload begins no later than 30 s before the end; no preload competes with the current track's download.
+3. Next-track preload begins no later than 60 s before the end; no preload competes with the current track's download.
 4. After `YTP_LIVE` passes, a 30 min soak plays 10 tracks with 0 stalls on a stable network and recovers from a forced network drop of 10 s without skipping.
 5. Cache: after a full play at High, the file exists with exact `contentLength`, replays offline, and is deleted between `ttl` and `ttl + 30 min` (+ next purge tick, max 10 min), never while playing.
