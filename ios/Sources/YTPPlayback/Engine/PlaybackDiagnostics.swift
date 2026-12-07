@@ -5,8 +5,14 @@ import YTPCore
 /// small text file so the events before a suspension or a relaunch survive. Independent of the YouTube request log.
 /// Settings → Advanced → Playback diagnostics shows it and shares it as a .txt (tokens redacted).
 ///
-/// Cost: one lock + one array write per event; the file is rewritten at most every `flushInterval` seconds on a
-/// utility queue (≈ 500 short lines).
+/// The file is append-only: an important event (app state changes, track boundaries, loads, background-task begin/end,
+/// errors; `isImportant`) is written synchronously together with everything recorded before it, so the last events
+/// before the process dies are on disk (device crash 2026-12: the events before the abort were lost when the file was
+/// only rewritten every 5 s). Other events are appended within `flushInterval`. The file is compacted back to the last
+/// `capacity` events (an atomic rewrite) once it holds twice that.
+///
+/// At `attach`, a previous session that ended without a clean stop while playback was wanted is reported
+/// (`uncleanEnd`): "previous session ended unexpectedly at …".
 public final class PlaybackDiagnostics: @unchecked Sendable {
     public static let shared = PlaybackDiagnostics()
 
@@ -22,7 +28,12 @@ public final class PlaybackDiagnostics: @unchecked Sendable {
     }
 
     public let capacity: Int
-    public static let flushInterval: TimeInterval = 5
+    public static let flushInterval: TimeInterval = 1
+    /// Text of the `app` event that marks a deliberate end (app terminating): a session ending on it ended cleanly.
+    public static let cleanStopPrefix = "clean stop"
+    /// Kind of the play-intent events (`on …` / `off …`): a session whose last intent was `off` may be suspended and
+    /// ended by iOS at any time without that being unexpected.
+    public static let intentKind = "intent"
 
     private let lock = NSLock()
     private var ring: [Event] = []
@@ -30,6 +41,12 @@ public final class PlaybackDiagnostics: @unchecked Sendable {
     private var head = 0
     private var file: URL?
     private var flushPending = false
+    /// Events recorded but not in the file yet (oldest first).
+    private var unwritten: [Event] = []
+    /// Serialises file writes (taken before `lock`, never inside it).
+    private let fileLock = NSLock()
+    private var handle: FileHandle?
+    private var linesInFile = 0
     private var appState = "fg"
     private var secrets: [String] = []
     private let io = DispatchQueue(label: "ytp.playback-diagnostics", qos: .utility)
@@ -41,14 +58,54 @@ public final class PlaybackDiagnostics: @unchecked Sendable {
     /// Mirrors the buffer to `url` (the events already there from earlier runs are loaded first).
     public func attach(file url: URL) {
         let previous = (try? String(contentsOf: url, encoding: .utf8)).map(Self.parse) ?? []
-        lock.withLock {
-            file = url
-            let current = orderedLocked()
-            ring = Array((previous + current).suffix(capacity))
-            head = 0
+        let unclean = Self.uncleanEnd(previous)
+        fileLock.withLock {
+            lock.withLock {
+                file = url
+                let current = orderedLocked()
+                ring = Array((previous + current).suffix(capacity))
+                head = 0
+                // Events recorded before the attach go to the file with the next write.
+                unwritten = current
+            }
+            linesInFile = previous.count
+            closeHandleLocked()
         }
         record("app", "diagnostics attached")
+        if let e = unclean {
+            record("app", "previous session ended unexpectedly at \(Self.timeFormatter.string(from: e.at)) while playback was wanted "
+                + "(no clean stop; last event: [\(e.state)] \(e.kind) \(e.text.prefix(160))). A crash report follows if MetricKit has one.")
+        }
     }
+
+    /// The last event of a previous session that ended without a clean stop while playback was wanted (its last play
+    /// intent was on), nil when it ended cleanly, paused (iOS may suspend and end a paused app at will), never played
+    /// or is empty. Only the last session counts (from its `diagnostics attached`).
+    public static func uncleanEnd(_ previous: [Event]) -> Event? {
+        guard let last = previous.last else { return nil }
+        if last.kind == "app" && last.text.hasPrefix(cleanStopPrefix) { return nil }
+        let start = previous.lastIndex { $0.kind == "app" && $0.text.hasPrefix("diagnostics attached") } ?? previous.startIndex
+        let session = previous[start...]
+        if let intent = session.last(where: { $0.kind == intentKind }) {
+            return intent.text.hasPrefix("off") ? nil : last
+        }
+        // A log from a build without intent events: playing if a song was loaded with play intent after the last pause.
+        guard let load = session.lastIndex(where: { ($0.kind == "load" || $0.kind == "gapless") && !$0.text.hasSuffix(" paused") })
+        else { return nil }
+        if let pause = session.lastIndex(where: { $0.kind == "pause" }), pause > load { return nil }
+        return last
+    }
+
+    /// Events written synchronously with everything before them (see the type's comment).
+    public static func isImportant(kind: String) -> Bool {
+        if kind.contains("[") || kind.contains("failed") { return true }
+        return importantKinds.contains(kind)
+    }
+
+    static let importantKinds: Set<String> = [
+        "app", "boundary", "ended", "bgtask", "advance", "gapless", "load", "rebuild", "recovery", "recover", "pipeline",
+        "session", "queue", "intent", "halted", "crash", "metrickit", "item failed", "load failed", "preload failed",
+    ]
 
     /// The app moved to the foreground (`fg`) or the background (`bg`): stamped on every later event.
     public func setAppState(_ state: String) {
@@ -61,7 +118,9 @@ public final class PlaybackDiagnostics: @unchecked Sendable {
         lock.withLock { if !secrets.contains(value) { secrets.append(value) } }
     }
 
-    public func record(_ kind: String, _ text: String, at: Date = Date()) {
+    /// `important`: write it (and everything before it) to the file before returning; nil decides by `isImportant`.
+    public func record(_ kind: String, _ text: String, at: Date = Date(), important: Bool? = nil) {
+        let now = important ?? Self.isImportant(kind: kind)
         let schedule: Bool = lock.withLock {
             let e = Event(at: at, state: appState, kind: kind, text: Self.oneLine(text))
             if ring.count < capacity {
@@ -70,12 +129,16 @@ public final class PlaybackDiagnostics: @unchecked Sendable {
                 ring[head] = e
                 head = (head + 1) % capacity
             }
-            guard file != nil, !flushPending else { return false }
+            guard file != nil else { return false }
+            unwritten.append(e)
+            guard !now, !flushPending else { return false }
             flushPending = true
             return true
         }
-        if schedule {
-            io.asyncAfter(deadline: .now() + Self.flushInterval) { [weak self] in self?.writeFile() }
+        if now {
+            writePending()
+        } else if schedule {
+            io.asyncAfter(deadline: .now() + Self.flushInterval) { [weak self] in self?.writePending() }
         }
     }
 
@@ -85,16 +148,19 @@ public final class PlaybackDiagnostics: @unchecked Sendable {
     }
 
     public func clear() {
-        lock.withLock {
-            ring = []
-            head = 0
+        fileLock.withLock {
+            lock.withLock {
+                ring = []
+                head = 0
+                unwritten = []
+            }
+            rewriteLocked()
         }
-        io.async { [weak self] in self?.writeFile() }
     }
 
-    /// Writes the file now (on the way to the background, before a possible suspension).
+    /// Writes what is pending now, synchronously (on the way to the background, before a possible suspension).
     public func flush() {
-        io.async { [weak self] in self?.writeFile() }
+        writePending()
     }
 
     /// The whole log as text for sharing: a header, then one line per event, oldest first, secrets redacted.
@@ -157,19 +223,64 @@ public final class PlaybackDiagnostics: @unchecked Sendable {
         ring.count < capacity ? ring : Array(ring[head...] + ring[..<head])
     }
 
-    private func writeFile() {
+    /// Appends the events not in the file yet; compacts the file once it holds twice the capacity.
+    private func writePending() {
+        fileLock.withLock {
+            let (url, batch, secrets): (URL?, [Event], [String]) = lock.withLock {
+                flushPending = false
+                let b = unwritten
+                unwritten = []
+                return (file, b, self.secrets)
+            }
+            guard let url, !batch.isEmpty else { return }
+            if linesInFile + batch.count > capacity * 2 {
+                rewriteLocked()
+                return
+            }
+            if handle == nil {
+                if !FileManager.default.fileExists(atPath: url.path) {
+                    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    _ = FileManager.default.createFile(atPath: url.path, contents: nil)
+                    linesInFile = 0
+                }
+                handle = try? FileHandle(forWritingTo: url)
+                _ = try? handle?.seekToEnd()
+            }
+            guard let handle else { return }
+            do {
+                try handle.write(contentsOf: Data(Self.fileText(batch, secrets: secrets).utf8))
+                linesInFile += batch.count
+            } catch {
+                closeHandleLocked()
+            }
+        }
+    }
+
+    /// Rewrites the file atomically with the ring (fileLock held).
+    private func rewriteLocked() {
         let (url, list, secrets): (URL?, [Event], [String]) = lock.withLock {
-            flushPending = false
+            unwritten = []
             return (file, orderedLocked(), self.secrets)
         }
         guard let url else { return }
+        closeHandleLocked()
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? Data(Self.fileText(list, secrets: secrets).utf8).write(to: url, options: .atomic)
+        linesInFile = list.count
+    }
+
+    private func closeHandleLocked() {
+        try? handle?.close()
+        handle = nil
+    }
+
+    static func fileText(_ list: [Event], secrets: [String]) -> String {
         var text = ""
         text.reserveCapacity(list.count * 120)
         for e in list {
             text += "\(Int64((e.at.timeIntervalSince1970 * 1000).rounded()))\t\(e.state)\t\(e.kind)\t\(Self.redact(e.text, secrets: secrets))\n"
         }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? Data(text.utf8).write(to: url, options: .atomic)
+        return text
     }
 
     /// Lines written by `writeFile` back into events (malformed lines are skipped).

@@ -21,6 +21,11 @@ final class QueuePlayerBackend: PlaybackBackend {
     private var failObserver: NSObjectProtocol?
     private let chaser = SeekChaser()
     private weak var reportedDownloaded: PreparedItem?
+    /// Test hook (`scripts/mac-sim-run.sh --boundary-race`, launch argument `-ytpBoundaryRace YES`): the end-of-item
+    /// handler acts as if the queue player hadn't advanced yet (the iOS 27 device case: mediaplaybackd's queue
+    /// mid-update), so the engine's load of the next song meets the item the queue player already plays. Inert unless
+    /// the argument is passed.
+    private let simulateBoundaryRace = UserDefaults.standard.bool(forKey: "ytpBoundaryRace")
 
     init() {
         player.automaticallyWaitsToMinimizeStalling = true
@@ -79,15 +84,23 @@ final class QueuePlayerBackend: PlaybackBackend {
     func load(_ item: PreparedItem, generation: Int, autoplay: Bool, startAt: Double, fadeSeconds: Double) {
         if let old = current?.prepared, old !== item { old.release() }
         chaser.reset()
-        player.removeAllItems()
-        player.insert(item.item, after: nil)
+        if ItemAttachPlan.plan(isCurrent: player.currentItem === item.item, isQueued: false, everAttached: item.everAttached) == .keepCurrent {
+            // The queue player already advanced into this item by itself (the end-of-item notification and the engine's
+            // load raced at the boundary): adopt it. Inserting it again would raise an Objective-C exception and abort.
+            for other in player.items() where other !== item.item && other !== preloaded?.item { player.remove(other) }
+            PlaybackTrace.record("queue", "load \(item.uid): already the queue player's current item; adopted (nothing inserted)")
+        } else {
+            player.removeAllItems()
+            attach(item, after: nil)
+        }
         if let pre = preloaded, pre !== item {
             if pre.uid == item.uid || pre.item.status == .failed {
                 // A prepared copy of the item now loading (or a broken one) must not follow it in the queue.
                 preloaded = nil
+                player.remove(pre.item)
                 pre.release()
-            } else if player.canInsert(pre.item, after: item.item) {
-                player.insert(pre.item, after: item.item)
+            } else if player.currentItem === item.item || player.items().contains(item.item) {
+                attach(pre, after: item.item)
             }
         } else if preloaded === item {
             preloaded = nil
@@ -107,9 +120,9 @@ final class QueuePlayerBackend: PlaybackBackend {
             old.release()
         }
         preloaded = item
-        if let cur = current?.prepared.item, player.items().contains(cur), player.canInsert(item.item, after: cur) {
-            player.insert(item.item, after: cur)
-            PlaybackTrace.record("preload", "inserted \(item.uid) after the current item (\(PlaybackTrace.describe(item.source)))")
+        if let cur = current?.prepared.item, player.items().contains(cur), attach(item, after: cur) {
+            PlaybackTrace.record("preload", "inserted \(item.uid) after the current item (\(PlaybackTrace.describe(item.source)))"
+                + (item.renewals > 0 ? " · fresh item #\(item.renewals)" : ""))
         } else {
             PlaybackTrace.record("preload", "held \(item.uid) (current item not in the queue player; inserted at the next load)")
         }
@@ -118,11 +131,18 @@ final class QueuePlayerBackend: PlaybackBackend {
     func takePreloaded(uid: String) -> PreparedItem? {
         guard let pre = preloaded, pre.uid == uid, pre.item.status != .failed else { return nil }
         preloaded = nil
-        player.remove(pre.item)
+        // Already playing (the queue player advanced into it): left where it is, `load` adopts it.
+        if player.currentItem !== pre.item { player.remove(pre.item) }
         return pre
     }
 
-    func detachPreloaded(uid: String) -> PreparedItem? { takePreloaded(uid: uid) }
+    /// For another backend: taken out of this player entirely (the other backend inserts a fresh item on its asset).
+    func detachPreloaded(uid: String) -> PreparedItem? {
+        guard let pre = preloaded, pre.uid == uid, pre.item.status != .failed else { return nil }
+        preloaded = nil
+        player.remove(pre.item)
+        return pre
+    }
 
     func cancelPreload() {
         guard let pre = preloaded else { return }
@@ -141,10 +161,10 @@ final class QueuePlayerBackend: PlaybackBackend {
 
     func play() {
         wantsPlay = true
-        if let cur = current?.prepared.item, player.currentItem == nil {
-            // The last item ended and was removed: play it again from the start.
-            player.insert(cur, after: nil)
-            cur.seek(to: .zero, completionHandler: nil)
+        if let cur = current?.prepared, player.currentItem == nil {
+            // The last item ended and was removed: play it again from the start (a fresh item: the ended one was
+            // attached already).
+            if attach(cur, after: nil) { cur.item.seek(to: .zero, completionHandler: nil) }
         }
         if pendingStart == nil { ItemWatcher.start(player, item: player.currentItem) }
     }
@@ -164,14 +184,14 @@ final class QueuePlayerBackend: PlaybackBackend {
     }
 
     func restartCurrent() {
-        guard let cur = current?.prepared.item else { return }
-        if player.currentItem !== cur {
+        guard let prepared = current?.prepared else { return }
+        if player.currentItem !== prepared.item {
             player.removeAllItems()
-            player.insert(cur, after: nil)
+            attach(prepared, after: nil)
         }
         // Through the chaser, so its completion unpins the engine's 0 (the end-of-song observations are ignored).
         chaser.reset()
-        chaser.seek(cur, to: 0)
+        chaser.seek(prepared.item, to: 0)
         wantsPlay = true
         player.play()
     }
@@ -191,6 +211,35 @@ final class QueuePlayerBackend: PlaybackBackend {
 
     // MARK: internals
 
+    /// Inserts `prepared` after `after` (nil: at the head) without ever inserting an item twice (`ItemAttachPlan`):
+    /// nothing when it is already in the queue, else the item itself or, if it was attached before, a fresh item on
+    /// the same asset. `canInsert` guards every insert (a refusal gets one fresh item, then gives up). Returns whether
+    /// the item is in the queue player afterwards.
+    @discardableResult
+    private func attach(_ prepared: PreparedItem, after: AVPlayerItem?) -> Bool {
+        let queued = player.items()
+        let plan = ItemAttachPlan.plan(isCurrent: player.currentItem === prepared.item,
+                                       isQueued: queued.contains { $0 === prepared.item }, everAttached: prepared.everAttached)
+        switch plan {
+        case .keepCurrent, .keepQueued: return true
+        case .insert, .insertFresh: break
+        }
+        let anchor = after.flatMap { a in queued.contains { $0 === a } ? a : nil }
+        var item = prepared.itemForInserting()
+        if !player.canInsert(item, after: anchor) {
+            item = prepared.itemForInserting(fresh: true)
+            guard player.canInsert(item, after: anchor) else {
+                PlaybackTrace.record("queue", "can't insert \(prepared.uid) (the queue player refused a fresh item too)")
+                return false
+            }
+        }
+        player.insert(item, after: anchor)
+        if plan == .insertFresh || prepared.renewals > 0 {
+            PlaybackTrace.record("queue", "\(prepared.uid): fresh player item #\(prepared.renewals) on the same asset (the old one was attached before)")
+        }
+        return true
+    }
+
     /// The prepared next item failed while it waited (a URL that errored, a file that can't be opened): taken out of
     /// the queue player (so it can't advance into a dead item) and reported, so the engine prepares the song again
     /// from the next source before the boundary.
@@ -206,7 +255,9 @@ final class QueuePlayerBackend: PlaybackBackend {
     private func itemEnded(_ id: ObjectIdentifier?) {
         guard let cur = current, let g = currentGeneration, id == ObjectIdentifier(cur.prepared.item) else { return }
         var advanced: String?
-        if let pre = preloaded, pre.item.status != .failed, player.items().contains(pre.item) {
+        if let pre = preloaded, !simulateBoundaryRace, ItemAttachPlan.advancedInto(isCurrent: player.currentItem === pre.item,
+                                                            isQueued: player.items().contains(pre.item),
+                                                            failed: pre.item.status == .failed) {
             advanced = pre.uid
             cur.prepared.release()
             current = ItemWatcher(prepared: pre, generation: -1)

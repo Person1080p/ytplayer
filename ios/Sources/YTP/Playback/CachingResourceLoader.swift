@@ -9,7 +9,9 @@ import YTPPlayback
 final class PreparedItem {
     let uid: String
     let track: Track
-    let item: AVPlayerItem
+    /// The player item. Replaced by a fresh one on the same asset (`itemForInserting`) when this one was attached to a
+    /// player before: AVFoundation never lets an item be associated with a player twice (see `ItemAttachPlan`).
+    private(set) var item: AVPlayerItem
     let source: PlayableSource
     /// The YouTube video whose cache file backs this item (protected from purge while in use).
     let cacheVideoId: String?
@@ -19,6 +21,10 @@ final class PreparedItem {
     /// The real length when known up front: a YouTube file's `sidx` sum, else the resolver's duration.
     private let knownDuration: Double?
     private var endClamped = false
+    /// `item` has been handed to a player (inserted or set as its current item) at least once.
+    private(set) var everAttached = false
+    /// Fresh items made so far (diagnostics).
+    private(set) var renewals = 0
 
     init(uid: String, track: Track, item: AVPlayerItem, source: PlayableSource, cacheVideoId: String?,
          stream: StreamSession?, cache: AudioCacheStore, knownDuration: Double? = nil) {
@@ -44,6 +50,21 @@ final class PreparedItem {
             Log.warn("player: \(cacheVideoId ?? uid) reports \(Int(d)) s for a \(Int(real)) s song; ending it at the real end")
         }
         return real
+    }
+
+    /// The item to insert into a player now: `item` itself the first time, else a fresh `AVPlayerItem` on the same
+    /// asset (`fresh` forces one, e.g. when the player refuses `item`). The old item is left to its player.
+    func itemForInserting(fresh: Bool = false) -> AVPlayerItem {
+        if everAttached || fresh {
+            let old = item
+            let renewed = AVPlayerItem(asset: old.asset)
+            renewed.preferredForwardBufferDuration = old.preferredForwardBufferDuration
+            if endClamped { renewed.forwardPlaybackEndTime = old.forwardPlaybackEndTime }
+            item = renewed
+            renewals += 1
+        }
+        everAttached = true
+        return item
     }
 
     /// Played to the (checked) end.

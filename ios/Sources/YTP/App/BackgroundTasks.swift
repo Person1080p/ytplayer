@@ -20,7 +20,14 @@ enum BackgroundJobs {
 
     /// Must run before `application(_:didFinishLaunchingWithOptions:)` returns.
     @MainActor static func register() {
-        let scheduler = BGTaskScheduler.shared
+        registerHandlers(BGTaskScheduler.shared)
+    }
+
+    /// BGTaskScheduler runs the launch handlers on a background queue (`using: nil`) and the handler type isn't
+    /// `@Sendable`: closures written in a @MainActor function would be inferred main-actor isolated and trap
+    /// (`_dispatch_assert_queue_fail`) when iOS launches the task. Written here, nonisolated, they only start a
+    /// main-actor `Task` (`run`).
+    nonisolated private static func registerHandlers(_ scheduler: BGTaskScheduler) {
         scheduler.register(forTaskWithIdentifier: retry, using: nil) { task in
             run(task, reschedule: { scheduleRetry() }) { env in await env.data.reporter.retryPending() }
         }

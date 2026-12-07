@@ -179,6 +179,7 @@ The M2 Mac mini (`ssh mac`, Xcode 27.0, iOS 17.0 + 27.0 simulator runtimes, no H
 | `mac-sync.sh` | rsync `ios/` to `mac:~/ytp-ci/ios` (excludes `.build*`, `xtool/`, `.build-vendor`, `.build-ipa`, `.sim-shots`; falls back to `tar \| ssh`) |
 | `mac-sim-build.sh [--no-sync] [--release]` | sync + build for the iOS Simulator (arm64) and assemble `~/ytp-ci/out/YTP.app` |
 | `mac-sim-run.sh [--device N] [--os 27.0\|17.0] [--url ytp://...]... [--shots DIR] [--wait S]` | fresh-boot a simulator, status bar 9:41, install + launch, one screenshot per deep link, copy PNGs + `app.log` to `ios/.sim-shots/<os>/` (gitignored) |
+| `mac-sim-run.sh ... --url https://youtu.be/ID --background-after S --wait-after S --collect-crashes [--crossfade N] [--boundary-race]` | playback repro: open a video (song radio), send YTP to the background after S s (launches Settings), wait, then copy new `YTP-*.ips` crash reports (`crash-N.ips`), the app's `playback-diagnostics.log` and `alive.txt` (YTP pid every 5 s). `--crossfade N` / `--boundary-race` set the crossfade pref / force the iOS 27 boundary race through launch arguments. The app is uninstalled first (fresh data) unless `--keep-data`. `jNQXAC9IVRw` (19 s) resolves anonymously and makes a quick boundary. |
 | `mac-test.sh [--no-sync] [--macos-only\|--ios-only] [--device N --os V]` | `swift test` on macOS, then `xcodebuild test` on an iOS simulator runtime |
 
 Typical loop: `ios/scripts/mac-sim-build.sh && ios/scripts/mac-sim-run.sh --os 27.0 --url ytp://home --url ytp://queue`, then Read the PNGs in `ios/.sim-shots/27-0/`.

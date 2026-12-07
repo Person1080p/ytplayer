@@ -79,6 +79,14 @@ final class NowPlayingCenter {
         center.playbackState = snapshot.playing ? .playing : .paused
     }
 
+    /// MediaPlayer calls the request handler on its own queue (`_onQueue_pushNowPlayingInfoAndRetry`). A closure
+    /// written inside this @MainActor class would be inferred main-actor isolated, and Swift 6 traps
+    /// (`_dispatch_assert_queue_fail`) the moment it is called off the main thread: the handler is made here, in a
+    /// nonisolated context, so it is a plain closure that only returns the image.
+    nonisolated static func makeArtwork(_ image: UIImage) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: CGSize(width: 544, height: 544)) { @Sendable _ in image }
+    }
+
     private func loadArtwork(_ track: Track) {
         artworkTask?.cancel()
         guard let thumb = track.thumbnail else { return }
@@ -86,7 +94,7 @@ final class NowPlayingCenter {
         artworkTask = Task { [weak self] in
             guard let url = await resolve(thumb), let image = await ImageCache.shared.image(for: url), !Task.isCancelled else { return }
             guard let self, self.last?.uid != nil else { return }
-            let art = MPMediaItemArtwork(boundsSize: CGSize(width: 544, height: 544)) { _ in image }
+            let art = Self.makeArtwork(image)
             self.artwork = art
             self.artworkFor = thumb
             var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]

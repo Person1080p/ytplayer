@@ -386,3 +386,145 @@ import YTPCore
         #expect(b.events().contains { $0.kind == "ended" && $0.text == "u0 → gapless u1" })
     }
 }
+
+/// Device crash 2026-12 (build 1.0.57, iOS 27): `-[AVPlayerItem _attachToPlayer:]` aborted the app at background song
+/// changes, the prepared next item being inserted again (queue player's own advance raced the engine's load; the
+/// crossfade spare's item handed to the queue player). The backends follow `ItemAttachPlan`.
+@Suite struct ItemAttachPlanTests {
+    /// A tiny model of AVFoundation's rule: an item object may be attached to a player only once, ever.
+    struct FakePlayers {
+        var attached: Set<Int> = []
+        var current: Int?
+        var queue: [Int] = []
+        var nextObject = 100
+        /// Inserts per the plan; returns the object that went in (nil: nothing inserted). Traps like AVFoundation would.
+        mutating func put(_ object: inout Int, everAttached: inout Bool) -> Int? {
+            switch ItemAttachPlan.plan(isCurrent: current == object, isQueued: queue.contains(object), everAttached: everAttached) {
+            case .keepCurrent, .keepQueued: return nil
+            case .insert: break
+            case .insertFresh:
+                nextObject += 1
+                object = nextObject
+            }
+            precondition(!attached.contains(object), "AVPlayerItem attached twice")
+            attached.insert(object)
+            everAttached = true
+            queue.append(object)
+            if current == nil { current = queue.first }
+            return object
+        }
+    }
+
+    @Test func neverInsertsAnItemTwice() {
+        #expect(ItemAttachPlan.plan(isCurrent: true, isQueued: true, everAttached: true) == .keepCurrent)
+        #expect(ItemAttachPlan.plan(isCurrent: false, isQueued: true, everAttached: true) == .keepQueued)
+        #expect(ItemAttachPlan.plan(isCurrent: false, isQueued: false, everAttached: false) == .insert)
+        #expect(ItemAttachPlan.plan(isCurrent: false, isQueued: false, everAttached: true) == .insertFresh)
+    }
+
+    @Test func boundaryRaceAdoptsTheAdvancedItem() {
+        // Song 1 playing, song 2 prepared and queued after it.
+        var p = FakePlayers()
+        var song1 = 1, song2 = 2, a1 = false, a2 = false
+        _ = p.put(&song1, everAttached: &a1)
+        _ = p.put(&song2, everAttached: &a2)
+        // The queue player advances by itself at the end of song 1.
+        p.queue.removeFirst()
+        p.current = song2
+        // The engine's load for song 2 arrives (the end notification lost the race): nothing is inserted.
+        #expect(p.put(&song2, everAttached: &a2) == nil)
+        #expect(song2 == 2 && p.current == 2)
+    }
+
+    @Test func handoverAndReplayUseFreshItems() {
+        // The crossfade spare held song 2 (attached there), then the queue player takes it: a fresh item.
+        var p = FakePlayers()
+        p.attached = [2]
+        var song2 = 2, a2 = true
+        let inserted = p.put(&song2, everAttached: &a2)
+        #expect(inserted != nil && inserted != 2 && song2 == inserted)
+        // It ends and is dropped by the queue player; play again → another fresh item.
+        p.queue = []
+        p.current = nil
+        let again = p.put(&song2, everAttached: &a2)
+        #expect(again != nil && again != inserted)
+    }
+
+    @Test func advanceDetection() {
+        #expect(ItemAttachPlan.advancedInto(isCurrent: true, isQueued: false, failed: false))
+        #expect(ItemAttachPlan.advancedInto(isCurrent: false, isQueued: true, failed: false))
+        #expect(!ItemAttachPlan.advancedInto(isCurrent: false, isQueued: false, failed: false))
+        #expect(!ItemAttachPlan.advancedInto(isCurrent: true, isQueued: true, failed: true))
+    }
+}
+
+@Suite struct CrashVisibilityTests {
+    typealias E = PlaybackDiagnostics.Event
+    func e(_ kind: String, _ text: String, _ t: Double = 0) -> E { E(at: Date(timeIntervalSince1970: t), state: "bg", kind: kind, text: text) }
+
+    @Test func unexpectedEndOnlyWhilePlaybackWanted() {
+        let attached = e("app", "diagnostics attached")
+        // Died at the boundary with the play intent on.
+        let died = [attached, e("intent", "on · playing"), e("bgtask", "begin ok", 5)]
+        #expect(PlaybackDiagnostics.uncleanEnd(died)?.kind == "bgtask")
+        // Paused, then suspended and ended by iOS: not unexpected.
+        #expect(PlaybackDiagnostics.uncleanEnd([attached, e("intent", "on · x"), e("intent", "off · x"), e("app", "entered background")]) == nil)
+        // Terminated cleanly.
+        #expect(PlaybackDiagnostics.uncleanEnd([attached, e("intent", "on · x"), e("app", "clean stop: app will terminate")]) == nil)
+        // An older session played; the last one never did.
+        #expect(PlaybackDiagnostics.uncleanEnd([attached, e("intent", "on · x"), attached, e("app", "player started")]) == nil)
+        // A log from a build without intent events (the 1.0.57 export): load playing, no pause after it.
+        let old = [attached, e("load", "LdRrrW55YIE uid 740a gen 1 at 0 s playing"), e("bgtask", "begin ok")]
+        #expect(PlaybackDiagnostics.uncleanEnd(old)?.text == "begin ok")
+        #expect(PlaybackDiagnostics.uncleanEnd(old + [e("pause", "app · playing")]) == nil)
+        #expect(PlaybackDiagnostics.uncleanEnd([]) == nil)
+    }
+
+    @Test func importantEventsReachTheFileAtOnce() throws {
+        let file = tempDir().appendingPathComponent("diag.log")
+        let a = PlaybackDiagnostics(capacity: 20)
+        a.attach(file: file)
+        a.record("control", "gen 1 playing")
+        a.record("bgtask", "begin ok")
+        // No flush, no wait: the process could die right here.
+        let b = PlaybackDiagnostics(capacity: 20)
+        b.attach(file: file)
+        let kinds = b.events().map(\.kind)
+        #expect(kinds.contains("control") && kinds.contains("bgtask"))
+        // The play intent wasn't recorded on, so the relaunch doesn't call it unexpected; with it on, it does.
+        #expect(!b.events().contains { $0.text.hasPrefix("previous session ended unexpectedly") })
+        b.record("intent", "on · playing")
+        let c = PlaybackDiagnostics(capacity: 20)
+        c.attach(file: file)
+        #expect(c.events().contains { $0.text.hasPrefix("previous session ended unexpectedly") })
+    }
+
+    @Test func fileIsCompacted() throws {
+        let file = tempDir().appendingPathComponent("diag.log")
+        let a = PlaybackDiagnostics(capacity: 10)
+        a.attach(file: file)
+        for i in 0..<45 { a.record("ended", "event \(i)") }
+        let lines = try String(contentsOf: file, encoding: .utf8).split(separator: "\n").count
+        #expect(lines <= 20)
+        let b = PlaybackDiagnostics(capacity: 10)
+        b.attach(file: file)
+        #expect(b.events().contains { $0.text == "event 44" })
+    }
+
+    @Test func callStackDigest() throws {
+        let json = #"""
+        {"callStackPerThread":true,"callStacks":[
+          {"threadAttributed":false,"callStackRootFrames":[{"binaryName":"libsystem_kernel.dylib","offsetIntoBinaryTextSegment":10}]},
+          {"threadAttributed":true,"callStackRootFrames":[{"binaryName":"libsystem_kernel.dylib","offsetIntoBinaryTextSegment":4242,
+            "subFrames":[{"binaryName":"AVFCore","offsetIntoBinaryTextSegment":777,
+              "subFrames":[{"binaryName":"YTP","offsetIntoBinaryTextSegment":1234}]}]}]}]}
+        """#
+        let frames = CrashDigest.topFrames(callStackTreeJSON: Data(json.utf8), limit: 5)
+        #expect(frames == ["libsystem_kernel.dylib +4242", "AVFCore +777", "YTP +1234"])
+        #expect(CrashDigest.topFrames(callStackTreeJSON: Data(json.utf8), limit: 2).count == 2)
+        #expect(CrashDigest.topFrames(callStackTreeJSON: Data("nope".utf8)).isEmpty)
+        #expect(CrashDigest.exceptionName(10) == "EXC_CRASH" && CrashDigest.signalName(6) == "SIGABRT")
+        #expect(CrashDigest.exitLine([("memory limit", 2), ("watchdog", 0)]) == "memory limit 2")
+        #expect(CrashDigest.exitLine([("watchdog", 0)]) == nil)
+    }
+}

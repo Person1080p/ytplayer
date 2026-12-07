@@ -78,6 +78,13 @@ final class AppEnvironment {
     func start() {
         guard !started else { return }
         started = true
+        // Test hook for scripts/mac-sim-run.sh (`--crossfade N`): `simctl launch ... -ytpCrossfade 4` sets the
+        // crossfade before the player starts. Inert unless the launch argument is passed.
+        if let n = UserDefaults.standard.string(forKey: "ytpCrossfade").flatMap(Int.init) {
+            var d = data.settings.devicePrefs()
+            d.crossfadeSeconds = n
+            _ = data.settings.update(d)
+        }
         player.start()
         model.attach(environment: self)
         let sync = self.sync

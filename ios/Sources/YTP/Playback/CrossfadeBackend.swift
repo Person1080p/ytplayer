@@ -88,10 +88,10 @@ final class CrossfadeBackend: PlaybackBackend {
         if spare.currentItem === item.item {
             active = 1 - active
         } else if canFade {
-            spare.replaceCurrentItem(with: item.item)
+            set(item, on: spare)
             active = 1 - active
         } else {
-            player.replaceCurrentItem(with: item.item)
+            set(item, on: player)
         }
         if spareItem === item { spareItem = nil }
         current = ItemWatcher(prepared: item, generation: generation)
@@ -119,7 +119,19 @@ final class CrossfadeBackend: PlaybackBackend {
         spareItem = item
         spare.pause()
         spare.volume = 1
-        spare.replaceCurrentItem(with: item.item)
+        set(item, on: spare)
+    }
+
+    /// Makes `prepared` the current item of `p` without ever handing AVFoundation an item that was attached before
+    /// (the queue player's prepared next song after a background → foreground switch, the other player of this
+    /// backend): such an item is replaced by a fresh one on the same asset (`ItemAttachPlan`).
+    private func set(_ prepared: PreparedItem, on p: AVPlayer) {
+        let plan = ItemAttachPlan.plan(isCurrent: p.currentItem === prepared.item, isQueued: false, everAttached: prepared.everAttached)
+        guard plan != .keepCurrent else { return }
+        p.replaceCurrentItem(with: prepared.itemForInserting())
+        if plan == .insertFresh {
+            PlaybackTrace.record("queue", "\(prepared.uid): fresh player item #\(prepared.renewals) for the crossfade player (the old one was attached before)")
+        }
     }
 
     func takePreloaded(uid: String) -> PreparedItem? {

@@ -63,6 +63,7 @@ final class PlayerEngine: PlayerControlling {
     /// The saved queue has been restored (a remote play that arrives before, on a cold background launch, waits).
     @ObservationIgnored private var queueRestored = false
     @ObservationIgnored private var playWhenRestored = false
+    @ObservationIgnored private var loggedIntent = false
 
     init(queue: any QueueService, resolver: PlaybackSourceResolver, reporter: any PlaybackReporting,
          settings: any SettingsService, library: any LibraryService, cache: AudioCacheStore,
@@ -91,6 +92,7 @@ final class PlayerEngine: PlayerControlling {
         for key in SecretKey.all { diag.addSecret(env.secrets.secret(key)) }
         diag.setAppState(PlaybackTrace.appState == "fg" ? "fg" : "bg")
         diag.record("app", "player started · app state \(PlaybackTrace.appState)")
+        MetricKitReporter.shared.start()
         let artwork = env.data.artwork
         nowPlaying.artworkURL = { thumb in await artwork.url(for: thumb) }
         artwork.setFolderArtDirectory(env.paths.folderArt)
@@ -173,6 +175,11 @@ final class PlayerEngine: PlayerControlling {
                 PlaybackDiagnostics.shared.setAppState("fg")
                 self?.trace("app", "entering foreground · \(self?.stateLine ?? "")")
                 self?.setForeground(true)
+            }
+        })
+        lifecycle.append(nc.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated {
+                PlaybackDiagnostics.shared.record("app", "\(PlaybackDiagnostics.cleanStopPrefix): app will terminate", important: true)
             }
         })
         lifecycle.append(nc.addObserver(forName: UIApplication.protectedDataWillBecomeUnavailableNotification, object: nil, queue: .main) { _ in
@@ -462,6 +469,11 @@ final class PlayerEngine: PlayerControlling {
 
     private func publish() {
         if snapshot != machine.snapshot { snapshot = machine.snapshot }
+        if snapshot.playing != loggedIntent {
+            // The play intent, for the next launch's "previous session ended unexpectedly" check (PlaybackDiagnostics).
+            loggedIntent = snapshot.playing
+            PlaybackDiagnostics.shared.record(PlaybackDiagnostics.intentKind, "\(snapshot.playing ? "on" : "off") · \(stateLine)")
+        }
         // Playback wanted but no audio flowing (loading, buffering, a halt, the queue hop after a song ended): hold a
         // background task so iOS doesn't suspend the app before the next audio starts.
         // Also from `boundaryLead` seconds before the end until the next song really plays: begun while audio still
@@ -667,7 +679,9 @@ final class PlayerEngine: PlayerControlling {
         case .halted(let g) where g == machine.generation:
             trace("halted", "rate 0 without a pause · \(stateLine)")
         case .ended(let g, let advancedTo) where g == machine.generation:
-            trace("ended", "\(machine.snapshot.currentUID ?? "-") → \(advancedTo.map { "gapless \($0)" } ?? "next load")")
+            let left = UIApplication.shared.backgroundTimeRemaining
+            trace("ended", "\(machine.snapshot.currentUID ?? "-") → \(advancedTo.map { "gapless \($0)" } ?? "next load") · backend \(backend === queueBackend ? "queue" : "crossfade")"
+                  + (foreground ? "" : left < 1e6 ? " · bg time left \(Int(left)) s" : " · bg time unlimited (audio)"))
         case .preloadFailed(let uid, let source, let message):
             trace("preload failed", "\(uid) from \(source?.rawValue ?? "?"): \(message); preparing it from the next source", outcome: "error")
             preloadedVideoId = nil
