@@ -14,6 +14,14 @@ struct YTPApp: App {
                 .preferredColorScheme(.dark)
                 .tint(Theme.accent)
                 .onOpenURL { AppEnvironment.shared.model.handle(url: $0) }
+                .task {
+                    // Test hook for scripts/mac-sim-run.sh: `simctl launch ... -ytpOpenURL ytp://queue` opens a
+                    // deep link without the simulator's "Open in ...?" prompt that `simctl openurl` triggers.
+                    if let s = UserDefaults.standard.string(forKey: "ytpOpenURL"), let url = URL(string: s) {
+                        try? await Task.sleep(for: .seconds(1))
+                        AppEnvironment.shared.model.handle(url: url)
+                    }
+                }
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {

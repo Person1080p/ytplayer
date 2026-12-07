@@ -218,7 +218,7 @@ struct SearchView: View {
             if let route = itemRoute(item) {
                 NavigationLink(value: route) { inner }.buttonStyle(.plain)
             } else {
-                inner.pressMenu(track: item.track) { if let t = item.track { Task { await player.playRadio(from: t) } } }
+                inner.pressMenu(track: item.track) { focused = false; if let t = item.track { Task { await player.playRadio(from: t) } } }
             }
         }
     }
@@ -237,7 +237,7 @@ struct SearchView: View {
         }
         let shown = limit.map { Array(songs.prefix($0)) } ?? songs
         ForEach(shown, id: \.videoId) { t in
-            TrackRow(track: t) { Task { await player.playRadio(from: t) } }
+            TrackRow(track: t) { focused = false; Task { await player.playRadio(from: t) } }
         }
     }
 

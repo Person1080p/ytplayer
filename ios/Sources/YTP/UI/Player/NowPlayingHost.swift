@@ -102,6 +102,7 @@ struct NowPlayingDragGesture: ViewModifier {
             }
         }
         .onChange(of: active) { _, now in
+            if now, !startOpen { dismissKeyboard() }   // swiping Now Playing up: the search keyboard goes away
             if !now { panel.settleIfInterrupted() }
         }
     }
@@ -148,6 +149,11 @@ struct NowPlayingHost: View {
         .preferredColorScheme(.dark)
         .onChange(of: player.queue.current == nil) { _, none in
             if none { model.nowPlayingOpen = false; panel.reset() }
+        }
+        // Opening Now Playing by any route (mini player tap, a search result, CarPlay hand-off) closes a keyboard
+        // left open by the screen underneath, e.g. Search.
+        .onChange(of: model.nowPlayingOpen) { _, open in
+            if open { dismissKeyboard() }
         }
     }
 

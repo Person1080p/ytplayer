@@ -1,3 +1,4 @@
+#if !os(iOS)   // uses Process (unavailable on iOS); opt-in live test anyway
 import Foundation
 import Testing
 import YTPCore
@@ -130,3 +131,4 @@ private let mp4HTTP = URLSessionTransport()   // process-wide (FoundationNetwork
         try await check(mix.videoId, label: "mix", whole: false)
     }
 }
+#endif

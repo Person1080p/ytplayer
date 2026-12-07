@@ -20,7 +20,18 @@ public enum YouTubeLinks {
     public static func parse(_ text: String) -> YouTubeLink? {
         let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty, !s.contains(where: { $0.isWhitespace }) else { return nil }
-        let withScheme = s.range(of: "^https?://", options: [.regularExpression, .caseInsensitive]) != nil ? s : "https://" + s
+        // Lowercase the scheme and host ourselves (both are case-insensitive; the path and query are not, video ids
+        // are case-sensitive): the iOS 17 URLComponents returns no host for "HTTPS://WWW.YOUTUBE.COM/…", although
+        // Linux/macOS Foundation accept it (LinkTests.table failed only on the iOS simulator).
+        // No regex here: on the iOS 17 runtime `range(of:options: [.regularExpression, .caseInsensitive])` did not
+        // match "HTTPS://", so the scheme was taken for the host.
+        var rest = Substring(s)
+        for scheme in ["https://", "http://"] where s.lowercased().hasPrefix(scheme) {
+            rest = s.dropFirst(scheme.count)
+            break
+        }
+        let authorityEnd = rest.firstIndex(where: { "/?#".contains($0) }) ?? rest.endIndex
+        let withScheme = "https://" + rest[..<authorityEnd].lowercased() + rest[authorityEnd...]
         guard let comps = URLComponents(string: withScheme), var host = comps.host?.lowercased() else { return nil }
         if host.hasPrefix("www.") { host.removeFirst(4) } else if host.hasPrefix("m.") { host.removeFirst(2) }
         guard hosts.contains(host) else { return nil }

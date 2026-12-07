@@ -170,3 +170,34 @@ One command builds the sideloadable IPA:
 - It refuses to run with uncommitted changes in ios/, when the tag already exists, or when the IPA's stamp doesn't match HEAD.
 - Flags: `--no-build` releases the IPA already built for this commit; `--draft` makes a draft release.
 - Needs gh (installed at ~/.local/bin/gh) signed in once with `gh auth login`.
+
+## Mac mini (simulator + tests)
+The M2 Mac mini (`ssh mac`, Xcode 27.0, iOS 17.0 + 27.0 simulator runtimes, no Homebrew) is used to see the app and to run the tests on Apple platforms. Everything lives under `~/ytp-ci/` on the Mac (`ios/` mirror, `dd/` DerivedData, `out/YTP.app`, `shots/`). Nothing is signed with a real identity and no secrets go to the Mac. Scripts (all in `ios/scripts/`, run from Linux):
+
+| script | what it does |
+|---|---|
+| `mac-sync.sh` | rsync `ios/` to `mac:~/ytp-ci/ios` (excludes `.build*`, `xtool/`, `.build-vendor`, `.build-ipa`, `.sim-shots`; falls back to `tar \| ssh`) |
+| `mac-sim-build.sh [--no-sync] [--release]` | sync + build for the iOS Simulator (arm64) and assemble `~/ytp-ci/out/YTP.app` |
+| `mac-sim-run.sh [--device N] [--os 27.0\|17.0] [--url ytp://...]... [--shots DIR] [--wait S]` | fresh-boot a simulator, status bar 9:41, install + launch, one screenshot per deep link, copy PNGs + `app.log` to `ios/.sim-shots/<os>/` (gitignored) |
+| `mac-test.sh [--no-sync] [--macos-only\|--ios-only] [--device N --os V]` | `swift test` on macOS, then `xcodebuild test` on an iOS simulator runtime |
+
+Typical loop: `ios/scripts/mac-sim-build.sh && ios/scripts/mac-sim-run.sh --os 27.0 --url ytp://home --url ytp://queue`, then Read the PNGs in `ios/.sim-shots/27-0/`.
+
+### How the simulator build works
+- `xcodebuild -scheme YTP -destination 'generic/platform=iOS Simulator'` builds, but SwiftPM's only product is a *library*, so xcodebuild stops at relocatable objects (`YTP.o`, `YTPCore.o`, ... in `dd/Build/Products/<cfg>-iphonesimulator/`). There is no `.app`. `YTP.o` already contains the SwiftUI `@main` (`_main`).
+- The script passes `ARCHS=arm64 CLANG_ENABLE_CODE_COVERAGE=NO`, thins the objects to arm64, and links them itself with `swiftc -target arm64-apple-ios17.0-simulator -sdk <iphonesimulator sdk> *.o -lsqlite3 -profile-generate` (`-profile-generate` only because the SwiftPM scheme compiles with coverage instrumentation; harmless).
+- It then builds `YTP.app`: Info.plist from `ios/Info.plist` plus CFBundleExecutable=YTP, CFBundleIdentifier=com.ytp.music, CFBundlePackageType=APPL, CFBundleVersion, MinimumOSVersion, CFBundleSupportedPlatforms=iPhoneSimulator, UIDeviceFamily, UILaunchScreen, CFBundleIconFile; `AppIcon.png`; any SwiftPM `*.bundle` (none today); ad-hoc `codesign -s -`.
+- App entitlements are NOT applied: the simulator refuses to spawn an ad-hoc-signed app with the restricted `com.apple.developer.carplay-audio` entitlement ("Security policy issue"). CarPlay is therefore not testable in the simulator.
+- The embedded Python/yt-dlp payload is skipped; the app falls back to the InnerTube resolver. Playback is not exercised by the screenshots anyway. The Info.plist has no `$(VAR)` build settings, so nothing needs resolving.
+- Deep links: `simctl openurl` shows a SpringBoard "Open in YTP Music?" alert that cannot be dismissed from the CLI (and survives relaunches until the simulator is rebooted). `mac-sim-run.sh` therefore terminates + relaunches the app per URL with `-ytpOpenURL <url>`; `YTPApp.swift` has a small `.task` that reads that UserDefaults launch argument and calls `model.handle(url:)` after 1 s. It is inert unless the argument is passed. The simulator is shut down + rebooted at the start of each run for the same reason.
+- Default devices: iPhone 18 Pro on iOS 27.0, iPhone 15 Pro on iOS 17.0 (there is no iPhone 17 Pro in these runtimes). A missing device is created with `simctl create`.
+- Debug builds only so far (`--release` is accepted but unverified). First build is about 2 minutes, incremental is quicker.
+
+### Tests
+- `swift test` on macOS (real Foundation): all five test targets run (YTPCore, YTPYouTube, YTPData, YTPIntegration, YTPPlayback; about 480 Swift Testing tests, a few XCTest-style suites with 0 tests). The `YTP` app target is `#if os(iOS)`, so it is empty on macOS.
+- `xcodebuild test -scheme YTP -destination 'platform=iOS Simulator,name=iPhone 15 Pro,OS=17.0'` runs the same targets on an iOS runtime. `Tests/YTPIntegrationTests/Mp4DurationLiveTests.swift` (opt-in live test using `Process`) is wrapped in `#if !os(iOS)` so the test bundle compiles for iOS.
+- Results (2026-12-07): macOS 479 tests all pass. iOS 17.0 simulator: 478 pass, 1 real failure: `LinkTests.table()` (YTPYouTubeTests/LinkTests.swift:32), `YouTubeLinks.parse("HTTPS://WWW.YOUTUBE.COM/watch?v=...")` returns nil on iOS (passes on Linux/macOS Foundation). The iOS run takes about 8 minutes, mostly simulator boot + test host start; the full log is `mac:~/ytp-ci/test-ios.log`.
+- No UI tests exist; the app target has no unit tests.
+
+### Things the user may need to do on the Mac
+Nothing so far (Xcode first-launch checks pass; no sudo was needed). If macOS ever shows a "developer tools access" or license prompt, run `sudo xcodebuild -license accept` and `sudo xcodebuild -runFirstLaunch` once. `pkg-config` is absent, so `xcodebuild -list` prints a harmless sqlite3 pkg-config warning (iOS/macOS use the SDK's SQLite).

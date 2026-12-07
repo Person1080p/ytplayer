@@ -10,3 +10,4 @@ DerivedData/
 .netrc
 .build-*/
 __pycache__/
+.sim-shots/
