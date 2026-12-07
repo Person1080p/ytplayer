@@ -36,10 +36,11 @@ struct HomeCard: View {
     private func card(_ isArtist: Bool) -> some View {
         VStack(alignment: isArtist ? .center : .leading, spacing: 6) {
             CoverView(src: item.thumbnail, size: width, round: isArtist, videoId: item.track?.videoId, radius: 8)
-            Text(item.title).font(.ytp(14, .semibold)).foregroundStyle(Theme.text).lineLimit(2, reservesSpace: true)
+            Text(item.title).font(.ytp(14, .semibold)).foregroundStyle(Theme.text).lineLimit(2)
                 .multilineTextAlignment(isArtist ? .center : .leading)
-            // Always present and reserved, so every card has the same height whatever its data.
-            Text(item.subtitle).font(.ytp(12)).foregroundStyle(Theme.muted).lineLimit(1, reservesSpace: true)
+            // Directly under the title, like Spotify/YouTube Music/Apple Music. The row is a non-lazy HStack, so its height
+            // (the tallest card) is known before it is drawn and cards of different heights cannot make the shelf jump.
+            Text(item.subtitle).font(.ytp(12)).foregroundStyle(Theme.muted).lineLimit(1)
                 .multilineTextAlignment(isArtist ? .center : .leading)
         }
         .frame(width: width, alignment: isArtist ? .center : .leading)

@@ -74,7 +74,9 @@ struct LibraryView: View {
         // list is replaced by a centred empty state, so nothing is height-sensitive.
         Group {
             if showEmpty {
-                VStack {
+                // A List like the non-empty state: only a List made iOS show the large "Library" title here (a plain
+                // view or a ScrollView left a small inline title in the simulator screenshots).
+                List {
                     ContentUnavailableView {
                         Label("Your library is empty", systemImage: "heart.slash")
                     } description: {
@@ -82,9 +84,12 @@ struct LibraryView: View {
                     } actions: {
                         Button("Import songs") { importOpen = true }.buttonStyle(.pill(.primary))
                     }
-                    ForEach(lib.recentJobs) { JobCard(job: $0).padding(.horizontal, Metrics.page).padding(.bottom, 8) }
+                    .padding(.top, 80)
+                    .listRowBackground(Color.clear).listRowSeparator(.hidden)
+                    ForEach(lib.recentJobs) { JobCard(job: $0).listRowBackground(Color.clear).listRowSeparator(.hidden) }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
             } else {
                 list
             }
