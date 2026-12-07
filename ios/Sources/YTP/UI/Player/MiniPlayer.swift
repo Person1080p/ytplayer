@@ -40,7 +40,7 @@ struct MiniPlayerBar: View {
                 if dx < -50 { player.next() } else if dx > 50 { player.previous() }
             })
             .contextMenu {
-                Button { model.sheet = .queue } label: { Label("Show queue", systemImage: "list.bullet") }
+                Button { model.openQueue() } label: { Label("Show queue", systemImage: "list.bullet") }
             }
             .padding(.horizontal, 6).padding(.bottom, 4)
             .accessibilityElement(children: .contain)

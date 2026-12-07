@@ -72,6 +72,13 @@ final class CrossfadeBackend: PlaybackBackend {
 
     var preloadedUID: String? { spareItem?.uid }
 
+    var isBroken: Bool { players.contains { $0.status == .failed } }
+
+    func isUsable(generation: Int) -> Bool {
+        guard let cur = current, cur.generation == generation, player.currentItem === cur.prepared.item else { return false }
+        return ItemWatcher.playable(cur.prepared.item, in: player)
+    }
+
     func load(_ item: PreparedItem, generation: Int, autoplay: Bool, startAt: Double, fadeSeconds: Double) {
         chaser.reset()
         let canFade = fadeSeconds > 0 && autoplay && player.timeControlStatus == .playing && current != nil

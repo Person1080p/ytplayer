@@ -134,7 +134,7 @@ private struct AppSheets: ViewModifier {
     func body(content: Content) -> some View {
         content.sheet(item: Binding(
             get: { model.sheet },
-            set: { if $0 == nil { model.sheet = nil } }
+            set: { model.sheet = $0 }
         )) { sheet in
             switch sheet {
             case .queue:

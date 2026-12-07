@@ -40,6 +40,20 @@ public extension Queue {
         self.index = max(0, min(index, max(items.count - 1, 0)))
     }
 
+    /// Song radio on the song that is playing: the current item (same uid, so the player keeps it untouched) and what
+    /// came before it stay; everything after it becomes `tracks` (the seed and repeats dropped).
+    mutating func replaceUpcoming(with tracks: [Track], uid: () -> String) {
+        guard items.indices.contains(index) else {
+            replace(tracks, index: 0, uid: uid)
+            return
+        }
+        if items.count > index + 1 { items.removeSubrange((index + 1)...) }
+        var seen: Set<String> = [items[index].track.videoId]
+        for t in tracks where seen.insert(t.videoId).inserted {
+            items.append(Queue.item(t, auto: false, uid: uid))
+        }
+    }
+
     /// Appends auto items, skipping tracks whose videoId is already queued.
     mutating func appendAuto(_ tracks: [Track], uid: () -> String) {
         var existing = Set(items.map(\.track.videoId))

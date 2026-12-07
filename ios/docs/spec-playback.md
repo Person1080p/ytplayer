@@ -265,6 +265,18 @@ the InnerTube `playabilityStatus` instead, see 3.2.4):
 rate-limited; `rate_limited`: contains "try again later", "429", "too many requests", "rate-limit",
 "rate limit", "sign in to confirm".
 
+**No state needs a relaunch (iOS, device report on 1.0.53).** A user play (in-app, lock screen, headphones'
+togglePlayPause, CarPlay) on a player that is wedged, halted, failed, empty, or shows the play intent without the
+position moving for 8 s rebuilds the pipeline from scratch (fresh `AVQueuePlayer`, nothing prepared reused, a new
+item through the source walk) for the current queue item at the last known spot (`LoadRequest.rebuild`); toggle on
+such a player plays instead of pausing. Watchdog: play intent on, no position progress and nothing genuinely under
+way (a load within its 30 s timeout, a network wait, a remote stall within its 20 s reload, halt nudges) for 15 s
+(6 s after a play handed to a loaded player) → the same rebuild; a stuck queue hop is advanced again once first; after
+2 silent rebuilds the song is skipped. A dead `AVPlayer` (`status == .failed`) is reported as an item failure and
+replaced on the reload. A `.cancelled` that wasn't a newer load replacing this one is a failure (resolver legs, the
+engine's load), never swallowed; a Plex/Jellyfin leg that doesn't answer in 12 s moves the walk on. Every transition
+goes to the in-app request log (kind `player`).
+
 ### 1.7 Reporting (history, scrobble) — port as local services
 
 `report(event: start|progress|end)`: body `{sessionId, track, event, position, duration?, source}`.
@@ -329,7 +341,10 @@ Port `services/queue.rs` verbatim into a Swift `QueueStore` (persist as JSON in 
   lock (queue may have changed); `append_auto(recs)`; save; publish. Runs in the background; never
   blocks playback.
 - **Radio** (`playRadio(track)` → `POST /queue/radio`): `exclude = recent_video_ids(20)`; `tracks =
-  [track] + for_track(track, 30, exclude)`; `replace(tracks, 0)`; `autoplay = true`.
+  [track] + for_track(track, 30, exclude)`; `replace(tracks, 0)`; `autoplay = true`. **iOS:** when the seed is
+  the current song, the current queue item (same uid) and what came before stay and only up next is replaced
+  (`Queue.replaceUpcoming`), so the song keeps playing untouched; an empty or failed fetch changes nothing (toast
+  "Couldn't start the radio right now"). The player isn't touched while the radio is fetched.
 - `recommend.for_track(seed, limit, exclude)` (YouTube on): `youtube_seed` (the seed's own video;
   for a library-only song, search YT Music for `"<primaryArtist> <title>"` limit 5 and accept the best
   `matching.score >= 0.6`; for deferred ids the matched video), then run **in parallel**: YT Music
@@ -380,6 +395,12 @@ Native:
   `skipForward/BackwardCommand` with `preferredIntervals = [10]` exist in web (`seekbackward/forward`) but
   on iOS enabling both pairs shows only one pair; default **off** so prev/next show. Disable next
   when no `items[index+1]` and autoplay is off.
+- Keeping the headphone / car play button on YTP (iOS routes it to the most recent Now Playing app): the commands
+  are registered at launch (`didFinishLaunching` → `AppEnvironment.start` → `PlayerEngine.start`) and play / pause /
+  toggle / previous are never disabled; Now Playing info is never cleared (a pause, stop or queue end keeps the last
+  song at rate 0) and is published paused as soon as the restored queue is back; the audio session is never
+  deactivated by the app. A play command that arrives before the queue is restored (iOS cold-launching YTP in the
+  background) plays once it is.
 - CarPlay uses the same `MPNowPlayingInfoCenter` + `MPRemoteCommandCenter` (+ `CPNowPlayingTemplate`);
   see the CarPlay spec.
 - Livestreams: `isLiveStream = true`, no scrubbing, no duration.

@@ -11,6 +11,11 @@ protocol PlaybackBackend: AnyObject {
     /// The current item's time, nil when nothing is loaded.
     var currentTime: Double? { get }
     var preloadedUID: String? { get }
+    /// The AVPlayer itself failed (`status == .failed`): it can't play anything any more and must be replaced.
+    var isBroken: Bool { get }
+    /// The item of `generation` is in the player in a state that can play (not failed, the player not dead, the item
+    /// in the player or ended and re-insertable). A user play on an unusable backend rebuilds the pipeline.
+    func isUsable(generation: Int) -> Bool
 
     func load(_ item: PreparedItem, generation: Int, autoplay: Bool, startAt: Double, fadeSeconds: Double)
     func preload(_ item: PreparedItem)
@@ -50,6 +55,11 @@ final class ItemWatcher {
     func poll(player: AVPlayer, isCurrent: Bool, suppressTime: Bool, wantsPlay: Bool, holding: Bool) -> [BackendEvent] {
         let item = prepared.item
         var out: [BackendEvent] = []
+        if player.status == .failed, takeFailure() {
+            // The player itself died (it can't play any item now): the engine rebuilds it on the reload.
+            out.append(.failed(generation: generation, message: "player failed: " + (player.error?.localizedDescription ?? "unknown error")))
+            return out
+        }
         if item.status != lastStatus {
             lastStatus = item.status
             switch item.status {
@@ -114,6 +124,11 @@ final class ItemWatcher {
 
     /// Starts the player: at once for a local file or an item that has enough buffered (`playImmediately`, no
     /// waiting to minimise stalls), else `play()` (the rate is 1 either way, so the play intent holds while it buffers).
+    /// The item can still be played by its player (no failure, no error).
+    static func playable(_ item: AVPlayerItem, in player: AVPlayer) -> Bool {
+        player.status != .failed && item.status != .failed && item.error == nil
+    }
+
     static func start(_ player: AVPlayer, item: AVPlayerItem?) {
         let isFile = (item?.asset as? AVURLAsset)?.url.isFileURL ?? false
         if let item, isFile || (item.status == .readyToPlay && item.isPlaybackLikelyToKeepUp) {

@@ -5,13 +5,28 @@ import YTPCore
 /// The queue as a sheet (`AppSheet.queue`): inline title and a Done button.
 struct QueueSheet: View {
     @Environment(AppModel.self) private var model
+    @State private var reordering = false
 
     var body: some View {
         NavigationStack {
             QueueView()
                 .navigationTitle("Queue").navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { model.sheet = nil } } }
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(reordering ? "Finish reordering" : "Reorder") { reordering.toggle() }
+                    }
+                    ToolbarItem(placement: .confirmationAction) { Button("Done") { model.sheet = nil } }
+                }
+                .environment(\.queueReordering, reordering)
         }
+    }
+}
+
+private struct QueueReorderingKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    var queueReordering: Bool {
+        get { self[QueueReorderingKey.self] }
+        set { self[QueueReorderingKey.self] = newValue }
     }
 }
 
@@ -21,6 +36,7 @@ struct QueueView: View {
 
     @Environment(AppModel.self) private var model
     @Environment(PlayerEngine.self) private var player
+    @Environment(\.queueReordering) private var reordering
     @State private var mode: Mode = .upNext
     @State private var items: [QueueItem] = []
     @State private var history: [HistoryEntry] = []
@@ -36,7 +52,9 @@ struct QueueView: View {
             if mode == .upNext { upNext } else { historyList }
         }
         .pageList()
-        .environment(\.editMode, .constant(mode == .upNext ? .active : .inactive))
+        // Edit mode only while reordering: an always-active edit mode makes the table swallow the rows' tap gestures
+        // (`TrackRow` uses onTapGesture), which killed jump-to-track.
+        .environment(\.editMode, .constant(mode == .upNext && reordering ? .active : .inactive))
         .onChange(of: queue, initial: true) { _, q in items = q.items }
         .task(id: mode) { if mode == .history { await loadHistory() } }
     }

@@ -61,6 +61,9 @@ final class RemoteCommands {
             MainActor.assumeIsolated { h.shuffle() }
             return .success
         }
+        // Enabled from launch for the app's lifetime (iOS routes headphone / car play buttons to the app that owns
+        // Now Playing and has these handlers).
+        for cmd in [c.playCommand, c.pauseCommand, c.togglePlayPauseCommand, c.previousTrackCommand] { cmd.isEnabled = true }
         c.skipForwardCommand.isEnabled = false
         c.skipBackwardCommand.isEnabled = false
         c.seekForwardCommand.isEnabled = false
@@ -73,11 +76,13 @@ final class RemoteCommands {
     func refresh(queue: Queue, snapshot: PlayerSnapshot, liked: Bool) {
         let c = MPRemoteCommandCenter.shared()
         let hasItem = queue.current != nil
-        c.playCommand.isEnabled = hasItem
-        c.pauseCommand.isEnabled = hasItem
-        c.togglePlayPauseCommand.isEnabled = hasItem
+        // Play / pause / toggle / previous are never disabled (an empty or not yet restored queue just ignores them):
+        // a disabled play command lets iOS give the button to another app.
+        c.playCommand.isEnabled = true
+        c.pauseCommand.isEnabled = true
+        c.togglePlayPauseCommand.isEnabled = true
         c.nextTrackCommand.isEnabled = hasItem && (queue.nextItem != nil || queue.autoplay || queue.repeatMode == .all)
-        c.previousTrackCommand.isEnabled = hasItem
+        c.previousTrackCommand.isEnabled = true
         c.changePlaybackPositionCommand.isEnabled = hasItem && !snapshot.isLive && snapshot.duration > 0
         c.likeCommand.isEnabled = hasItem
         c.likeCommand.isActive = liked

@@ -167,7 +167,8 @@ import YTPCore
         }
         #expect(reload.count == 1 && reload[0].autoplay && reload[0].startAt == 90 && reload[0].recovery == 1)
         #expect(h.m.snapshot.playing)
-        // A local file is never reloaded for a stall.
+        // A local file is never reloaded (or skipped) for a stall; only the watchdog rebuilds it, from the same source,
+        // once it has been silent for `watchdogAfter`.
         var l = Harness()
         l.setQueue(3, play: true)
         l.event(.sourceResolved(generation: l.gen, source: .local, kbps: nil, isLive: false, isLocal: true))
@@ -176,11 +177,14 @@ import YTPCore
         l.event(.time(generation: l.gen, position: 10, buffered: []))
         l.advance(5)
         var any: [LoadRequest] = []
-        for _ in 0..<80 {
+        for _ in 0..<18 {
             l.advance(0.5)
             any += loads(l.m.tick(now: l.now, position: 10))
         }
         #expect(any.isEmpty)
+        l.advance(PlayerStateMachine.watchdogAfter - 14)
+        any = loads(l.m.tick(now: l.now, position: 10))
+        #expect(any.count == 1 && any[0].rebuild && !any[0].skipLocal && any[0].startAt == 10 && any[0].autoplay)
     }
 
     @Test func aLoadThatNeverProducesAudioRecovers() {

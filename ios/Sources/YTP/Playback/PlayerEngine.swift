@@ -60,6 +60,9 @@ final class PlayerEngine: PlayerControlling {
     @ObservationIgnored private var pendingSeek: Double?
     @ObservationIgnored private var restoredPosition = false
     @ObservationIgnored private var lastPositionSave = Date.distantPast
+    /// The saved queue has been restored (a remote play that arrives before, on a cold background launch, waits).
+    @ObservationIgnored private var queueRestored = false
+    @ObservationIgnored private var playWhenRestored = false
 
     init(queue: any QueueService, resolver: PlaybackSourceResolver, reporter: any PlaybackReporting,
          settings: any SettingsService, library: any LibraryService, cache: AudioCacheStore,
@@ -104,6 +107,7 @@ final class PlayerEngine: PlayerControlling {
         Task { await cache.setOnChange { changes.publish(.audioCache) } }
 
         session.configure()
+        session.onActivationError = { [weak self] message in self?.trace("session", "activate failed: \(message)", outcome: "error") }
         // The machine remembers the play intent at the start of an interruption (the system's own pause of the
         // player may reach us first; it is a halt, not a pause, so the intent is still there).
         session.onInterruptionBegan = { [weak self] in
@@ -118,10 +122,13 @@ final class PlayerEngine: PlayerControlling {
         session.onOldDeviceUnavailable = { [weak self] in self?.pause() }
         session.onMediaServicesReset = { [weak self] in self?.mediaServicesReset() }
 
+        // Remote commands are registered here, synchronously from `application(_:didFinishLaunchingWithOptions:)`
+        // (AppDelegate → AppEnvironment.start → start), before any UI, and stay for the app's lifetime: a cold launch
+        // that iOS makes for a headphone / car play press finds its handler.
         remote.install(.init(
-            play: { [weak self] in self?.play() },
-            pause: { [weak self] in self?.pause() },
-            toggle: { [weak self] in self?.toggle() },
+            play: { [weak self] in self?.play(from: "remote") },
+            pause: { [weak self] in self?.pause(from: "remote") },
+            toggle: { [weak self] in self?.toggle(from: "remote") },
             next: { [weak self] in self?.remoteNext() },
             previous: { [weak self] in self?.previous() },
             seek: { [weak self] t in self?.seek(to: t) },
@@ -164,6 +171,13 @@ final class PlayerEngine: PlayerControlling {
                 self?.apply(q)
                 self?.restoreSavedPosition()
             }
+            // The restored song is published to Now Playing (paused) right away by `apply`; a play command that
+            // came before the queue was back (cold launch from the lock screen / headphones) starts it now.
+            self?.queueRestored = true
+            if self?.playWhenRestored == true {
+                self?.playWhenRestored = false
+                self?.play(from: "remote (queued at launch)")
+            }
             for await change in stream {
                 guard let self else { return }
                 switch change {
@@ -179,17 +193,64 @@ final class PlayerEngine: PlayerControlling {
 
     // MARK: PlayerControlling
 
-    func play() {
+    func play() { play(from: "app") }
+
+    func pause() { pause(from: "app") }
+
+    func toggle() { toggle(from: "app") }
+
+    /// A user play from anywhere. From every state it ends in a play or a load: a wedged, failed or empty player is
+    /// rebuilt for the current item at the last known spot (`PlayerStateMachine.userPlay`).
+    func play(from origin: String) {
+        guard queueRestored else {
+            playWhenRestored = true
+            trace("play", "\(origin): queue not restored yet; plays once it is")
+            return
+        }
         session.activate()
-        perform(machine.userPlay(now: Date()))
+        trace("play", "\(origin) · \(stateLine)")
+        perform(machine.userPlay(now: Date(), backendUsable: backendUsable))
     }
 
-    func pause() {
+    func pause(from origin: String) {
+        playWhenRestored = false
+        trace("pause", "\(origin) · \(stateLine)")
         perform(machine.userPause())
         savePosition(force: true)
     }
 
-    func toggle() { snapshot.playing ? pause() : play() }
+    /// Play/pause (wired headphones send togglePlayPause). A player that shows playing but is wedged plays (rebuilds).
+    func toggle(from origin: String) {
+        guard queueRestored else {
+            playWhenRestored.toggle()
+            trace("toggle", "\(origin): queue not restored yet")
+            return
+        }
+        let wasPlaying = machine.snapshot.playing
+        let actions = machine.userToggle(now: Date(), backendUsable: backendUsable)
+        if machine.snapshot.playing || !wasPlaying { session.activate() }
+        trace("toggle", "\(origin) · was \(wasPlaying ? "playing" : "paused") · \(stateLine)")
+        perform(actions)
+        if !machine.snapshot.playing { savePosition(force: true) }
+    }
+
+    /// The backend holds the current item in a state that can play (or the item is still being resolved).
+    private var backendUsable: Bool {
+        resolvingGeneration == machine.generation || backend.isUsable(generation: machine.generation)
+    }
+
+    private var stateLine: String {
+        let s = machine.snapshot
+        return "\(s.phase.rawValue)\(s.playing ? "+intent" : "") \(s.currentUID ?? "-") @\(Int(s.position)) s src \(s.source?.rawValue ?? "-") gen \(machine.generation)"
+    }
+
+    /// One line in the in-app request/debug log (Settings → request log, kind "player"), so a stop can be reported.
+    private func trace(_ what: String, _ detail: String, outcome: String = "ok") {
+        let entry = YtLogEntry(ts: Int(Date().timeIntervalSince1970), kind: "player", endpoint: what, detail: detail,
+                               origin: "player", outcome: outcome)
+        AppEnvironment.shared.youtube.requestLog.record(entry)
+        Log.info("player/\(what) \(detail)")
+    }
 
     func next() { perform(machine.userNext(toastAtEnd: true, now: Date())) }
 
@@ -213,14 +274,27 @@ final class PlayerEngine: PlayerControlling {
         apply(q, play: true)
     }
 
+    /// Song radio. On the song that is playing (Now Playing / CarPlay radio button, or a menu on the current row) the
+    /// song keeps playing untouched (same queue item: no reload, seek, pause or Now Playing reset) and only up next is
+    /// replaced; on another song that song plays from 0 followed by its radio. The player isn't touched while the
+    /// radio is fetched, and a failed fetch leaves playback and the queue as they were.
     func playRadio(from track: Track) async {
-        session.activate()
+        let wasCurrent = queue.current?.uid
+        let onCurrent = queue.current?.track.videoId == track.videoId
+        trace("radio", "\(track.videoId)\(onCurrent ? " (current song, keeps playing)" : "")")
         do {
             let q = try await queueService.startRadio(from: track)
-            apply(q, play: true)
+            if wasCurrent != nil, q.current?.uid == wasCurrent {
+                apply(q)
+            } else {
+                session.activate()
+                apply(q, play: true)
+            }
         } catch {
             let e = YTPError.wrap(error)
-            if e != .cancelled { notifier.toast(e.message) }
+            guard e != .cancelled else { return }
+            trace("radio", "\(track.videoId) failed: \(e.message)", outcome: "error")
+            notifier.toast(e.isOffline ? "Couldn't start the radio while offline" : "Couldn't start the radio right now")
         }
     }
 
@@ -296,7 +370,12 @@ final class PlayerEngine: PlayerControlling {
     private func perform(_ actions: [PlayerAction]) {
         for a in actions {
             switch a {
-            case .load(let req): load(req)
+            case .load(let req):
+                let kind = req.rebuild ? "rebuild" : req.recovery > 0 ? "recovery \(req.recovery)" : "load"
+                trace(kind, "\(req.track.videoId) uid \(req.uid) gen \(req.generation) at \(Int(req.startAt)) s"
+                      + (req.autoplay ? " playing" : " paused") + (req.skipLocal ? " skip-folder" : "") + (req.skipCache ? " skip-cache" : ""))
+                load(req)
+            case .log(let line): trace("watchdog", line, outcome: "recover")
             case .play:
                 session.activate()
                 backend.play()
@@ -323,6 +402,7 @@ final class PlayerEngine: PlayerControlling {
                         apply(try await queueService.setIndex(i))
                     } catch {
                         // The queue changed under us: follow the real one, and an advance is worked out again on it.
+                        trace("advance", "index \(i) failed: \(YTPError.wrap(error).message)", outcome: "error")
                         apply(await queueService.current())
                         perform(machine.indexChangeFailed(now: Date()))
                     }
@@ -400,11 +480,16 @@ final class PlayerEngine: PlayerControlling {
     private var budget: Int? { quality.budget(now: Date()) }
 
     private func load(_ req: LoadRequest) {
+        let lastClient = currentItem?.uid == req.uid ? currentItem?.client : nil
         loadTask?.cancel()
         resolvingGeneration = nil
         pendingSeek = nil
+        if req.rebuild || backend.isBroken {
+            // From scratch: new players, nothing prepared reused (a wedged, halted or dead pipeline).
+            rebuildPipeline(reason: req.rebuild ? "requested" : "the player failed")
+        }
         let useCrossfade = req.fadeSeconds > 0 && crossfadeSetting > 0 && foreground
-        let reusable = req.recovery == 0 && !req.skipLocal && !req.skipCache
+        let reusable = req.recovery == 0 && !req.skipLocal && !req.skipCache && !req.rebuild
         // A backend switch (crossfade is foreground-only) brings the prepared next item along, so a track boundary
         // in the background never waits for a fresh resolve.
         let carried = selectBackend(crossfade: crossfadeSetting > 0 && foreground, carrying: reusable ? req.uid : nil)
@@ -427,7 +512,6 @@ final class PlayerEngine: PlayerControlling {
         // A recovery doesn't skip the cache: a stream that broke mid-song continues from its now complete cache copy
         // at the same spot (only a cache copy that failed itself is skipped, `skipCache`).
         var walk = SourceWalkOptions(skipLocal: req.skipLocal, skipCache: req.skipCache)
-        let lastClient = currentItem?.uid == req.uid ? currentItem?.client : nil
         switch req.recovery {
         case 1: walk.resolve = ResolveOptions(bypassCache: true)
         case 2: walk.resolve = ResolveOptions(startAfter: lastClient, bypassCache: true)
@@ -444,6 +528,7 @@ final class PlayerEngine: PlayerControlling {
                 let source = try await Self.playbackRequest { try await resolver.resolve(req.track, budgetKbps: budget, walk: walkOptions) }
                 try Task.checkCancellation()
                 guard let self, self.machine.generation == req.generation else { return }
+                self.trace("source", "\(req.track.videoId) gen \(req.generation): \(source.audioSource.rawValue)")
                 self.sendSource(source, generation: req.generation)
                 let item = try await factory.make(source, track: req.track, uid: req.uid, budget: budget, downloadFirst: req.recovery >= 2)
                 guard !Task.isCancelled, self.machine.generation == req.generation else {
@@ -463,9 +548,13 @@ final class PlayerEngine: PlayerControlling {
                 }
             } catch {
                 guard let self else { return }
-                let e = YTPError.wrap(error)
-                if e == .cancelled { return }
+                var e = YTPError.wrap(error)
+                // Only a load replaced by a newer one is quiet. A `.cancelled` from a transport or a stream while this
+                // load is still the wanted one is a failure: dropping it left the machine loading forever.
+                if Task.isCancelled || self.machine.generation != req.generation { return }
+                if e == .cancelled { e = .unavailable("The song stopped loading") }
                 if self.resolvingGeneration == req.generation { self.resolvingGeneration = nil }
+                self.trace("load failed", "\(req.track.videoId) gen \(req.generation): \(e.message)", outcome: "error")
                 self.backendEvent(.loadFailed(generation: req.generation, error: e), from: self.backend)
             }
         }
@@ -490,8 +579,8 @@ final class PlayerEngine: PlayerControlling {
                 self.backend.preload(item)
             } catch {
                 let e = YTPError.wrap(error)
-                guard e != .cancelled, let self else { return }
-                Log.info("preload of \(track.videoId) failed: \(e.message)")
+                guard !Task.isCancelled, let self else { return }
+                self.trace("preload failed", "\(track.videoId): \(e.message)", outcome: "error")
                 // Tried again shortly (the boundary must not have to start from nothing in the background); a
                 // prepared item for another song is dropped so the queue player can't advance into it.
                 self.machine.preloadFailed(uid: uid, now: Date())
@@ -507,6 +596,15 @@ final class PlayerEngine: PlayerControlling {
 
     private func backendEvent(_ e: BackendEvent, from origin: (any PlaybackBackend)?) {
         guard let origin, origin === backend else { return }
+        switch e {
+        case .failed(let g, let message):
+            trace("item failed", "gen \(g) (current \(machine.generation)): \(message) · \(stateLine)", outcome: "error")
+        case .halted(let g) where g == machine.generation:
+            trace("halted", "rate 0 without a pause · \(stateLine)")
+        case .ended(let g, let advancedTo) where g == machine.generation:
+            trace("ended", "\(machine.snapshot.currentUID ?? "-") → \(advancedTo.map { "gapless \($0)" } ?? "next load")")
+        default: break
+        }
         perform(machine.handle(e, now: Date()))
         if case .seekCompleted = e { syncNowPlaying(force: true) }
         if case .readyToPlay = e { syncNowPlaying(force: true) }
@@ -620,6 +718,14 @@ final class PlayerEngine: PlayerControlling {
 
     /// After a media-services reset every AVPlayer is dead (Apple: recreate them), so both backends are rebuilt.
     private func mediaServicesReset() {
+        rebuildPipeline(reason: "media services were reset")
+        perform(machine.mediaServicesReset(now: Date()))
+    }
+
+    /// Throws the whole audio pipeline away (both backends, their players, items and prepared next items, the load
+    /// in flight) and starts with a fresh gapless backend. The caller loads the current item into it.
+    private func rebuildPipeline(reason: String) {
+        trace("pipeline", "rebuilt: \(reason)", outcome: "recover")
         loadTask?.cancel()
         preloadTask?.cancel()
         resolvingGeneration = nil
@@ -633,7 +739,7 @@ final class PlayerEngine: PlayerControlling {
         backend = fresh
         currentItem = nil
         preloadedVideoId = nil
-        perform(machine.mediaServicesReset(now: Date()))
+        updateProtected()
     }
 }
 #endif

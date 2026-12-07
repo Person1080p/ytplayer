@@ -142,14 +142,20 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
     }
 
     /// Download-then-play (strategy B): fetch the whole file, return when it's complete.
+    /// Cancelling the calling task (a newer load) invalidates the session, which resumes the wait: the continuation is
+    /// never left hanging.
     func downloadAll() async throws {
-        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-            queue.async {
-                if self.part.isComplete { c.resume(); return }
-                if self.invalidated { c.resume(throwing: YTPError.cancelled); return }
-                self.waiters.append(c)
-                self.schedule()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                queue.async {
+                    if self.part.isComplete { c.resume(); return }
+                    if self.invalidated { c.resume(throwing: YTPError.cancelled); return }
+                    self.waiters.append(c)
+                    self.schedule()
+                }
             }
+        } onCancel: {
+            self.invalidate()
         }
     }
 

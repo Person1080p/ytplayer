@@ -7,7 +7,8 @@ import YTPCore
 /// `MPNowPlayingInfoCenter` (spec-playback 1.10): pushed on track selection, play/pause, seeks and duration changes,
 /// never every tick (iOS extrapolates from elapsed + rate). Elapsed time is the seek target while seeking, clamped to
 /// `[0, duration]`. Artwork loads asynchronously; the old artwork stays until the new one arrives (none for a new
-/// track without a thumbnail). Shared by the lock screen, Control Center and CarPlay.
+/// track without a thumbnail). Shared by the lock screen, Control Center and CarPlay. The info is never cleared: a
+/// paused or finished YTP keeps its last song (rate 0), so iOS keeps routing the play button to YTP.
 @MainActor
 final class NowPlayingCenter {
     private struct Pushed: Equatable {
@@ -32,12 +33,15 @@ final class NowPlayingCenter {
     func update(track: Track?, snapshot: PlayerSnapshot, queue: Queue, force: Bool = false) {
         let center = MPNowPlayingInfoCenter.default()
         guard let track else {
-            if last != nil {
-                center.nowPlayingInfo = nil
-                center.playbackState = .stopped
-                last = nil
-                artwork = nil
-                artworkFor = nil
+            // Never cleared (queue emptied, stopped): the last song stays with rate 0. Clearing it hands the
+            // headphone / car play button to the previous Now Playing app (Pocket Casts) instead of YTP.
+            if let l = last, l.playing || l.rolling {
+                last?.playing = false
+                last?.rolling = false
+                var info = center.nowPlayingInfo ?? [:]
+                info[MPNowPlayingInfoPropertyPlaybackRate] = 0.0
+                center.nowPlayingInfo = info
+                center.playbackState = .paused
             }
             return
         }

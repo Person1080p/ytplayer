@@ -147,6 +147,38 @@ import YTPCore
         #expect(q.items.allSatisfy { !$0.auto })
     }
 
+    @Test func radioOnTheCurrentSongKeepsItAndReplacesUpNext() async throws {
+        let h = try Harness()
+        let before = await h.services.queue.replace([T("aaaaaaaaaaa"), T("seedseedsee", "Seed", "Band"), T("ccccccccccc"), T("ddddddddddd")], index: 1)
+        let current = before.items[1]
+        // The fetched radio repeats the seed: it isn't queued twice.
+        h.youtube.radio["seedseedsee"] = [T("seedseedsee", "Seed", "Band")] + (0..<30).map { T("radio\(String(format: "%06d", $0))", "Song \($0)", "Artist \($0)") }
+        let q = try await h.services.queue.startRadio(from: T("seedseedsee", "Seed", "Band"))
+        #expect(q.index == 1 && q.current?.uid == current.uid, "the playing item is untouched (same uid)")
+        #expect(q.items[0].uid == before.items[0].uid, "what was played before stays")
+        #expect(q.items.count == 2 + 30 && q.items.dropFirst(2).allSatisfy { $0.track.videoId.hasPrefix("radio") })
+        #expect(q.items.filter { $0.track.videoId == "seedseedsee" }.count == 1)
+        #expect(q.autoplay && q.version > before.version)
+        // Persisted like any change.
+        #expect(await h.services.queue.current() == q)
+    }
+
+    @Test func radioOnAnotherSongPlaysItFirst() async throws {
+        let h = try Harness()
+        _ = await h.services.queue.replace([T("aaaaaaaaaaa"), T("bbbbbbbbbbb")], index: 0)
+        h.youtube.radio["seedseedsee"] = (0..<30).map { T("radio\(String(format: "%06d", $0))", "Song \($0)", "Artist \($0)") }
+        let q = try await h.services.queue.startRadio(from: T("seedseedsee", "Seed", "Band"))
+        #expect(q.index == 0 && q.current?.track.videoId == "seedseedsee" && q.items.count == 31)
+    }
+
+    @Test func aFailedRadioLeavesTheQueueAlone() async throws {
+        let h = try Harness()
+        let before = await h.services.queue.replace([T("aaaaaaaaaaa"), T("seedseedsee")], index: 1)
+        // The recommender swallows a failed fetch into an empty list: up next isn't wiped.
+        await #expect(throws: YTPError.self) { _ = try await h.services.queue.startRadio(from: T("seedseedsee")) }
+        #expect(await h.services.queue.current() == before)
+    }
+
     @Test func autofillTriggersWhenFewRemain() async throws {
         let h = try Harness()
         h.youtube.radio["lastlastlas"] = (0..<20).map { T("fill\(String(format: "%07d", $0))", "F\($0)", "Artist \($0)") }

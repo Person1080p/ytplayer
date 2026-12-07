@@ -43,6 +43,9 @@ public struct LoadRequest: Hashable, Sendable {
     public var recovery: Int
     public var skipLocal: Bool
     public var skipCache: Bool
+    /// Tear the audio pipeline down first (new players, nothing prepared reused): a user play or the watchdog found
+    /// the player wedged, halted, failed or without a usable item. The item is rebuilt through the source walk.
+    public var rebuild: Bool = false
 }
 
 /// Decisions the state machine asks the engine to carry out.
@@ -69,6 +72,8 @@ public enum PlayerAction: Hashable, Sendable {
     case warm(Track)
     /// A stall mid-song: feed the quality controller.
     case stalled(streamKbps: Int?)
+    /// A transition worth a line in the in-app debug log (watchdog, rebuilds), so a recurring problem can be reported.
+    case log(String)
 }
 
 /// The pure player logic of spec-playback 1 (states, loadToken, recoveries 0..2, failedInARow cap 3, quiet 4 s,
@@ -108,6 +113,19 @@ public struct PlayerStateMachine: Sendable {
     public static let seekPinHardTimeout: TimeInterval = 10
     /// A seek still not playing at the new spot after this long shows the loading state.
     public static let seekBufferingAfter: TimeInterval = 0.3
+    /// Watchdog: playback is wanted, the position hasn't moved for this long and nothing is genuinely in progress
+    /// (a load within its timeout, a network wait, a remote stall within its reload time, halt nudges): the pipeline
+    /// is rebuilt for the current item at the last known spot. No state may need a relaunch.
+    public static let watchdogAfter: TimeInterval = 15
+    /// After a user play was handed to a loaded player, it must be moving within this long (else rebuild).
+    public static let playCheckAfter: TimeInterval = 6
+    /// Watchdog rebuilds of one item without progress before it is skipped (recovery ladder's give-up).
+    public static let maxWatchdogRebuilds = 2
+    /// A user play/toggle while the play intent has produced no progress for this long is a wedged player: it
+    /// rebuilds instead of pausing (toggle) or nudging a dead player (play).
+    public static let stuckAfter: TimeInterval = 8
+    /// A load whose item hasn't produced audio after this long counts as stuck for a user play.
+    public static let stuckLoadAfter: TimeInterval = 10
     public static let endOfQueueToast = "End of queue"
     public static let stoppedToast = "Several songs in a row couldn't play, so playback stopped. YouTube may be limiting requests from this device for a while."
     public static func skippingToast(_ title: String) -> String { "Couldn't play “\(title)”, skipping" }
@@ -164,6 +182,13 @@ public struct PlayerStateMachine: Sendable {
     /// Playback was wanted when the interruption began: it resumes when it ends with `shouldResume`.
     public private(set) var resumeAfterInterruption = false
     var online = true
+    /// Last time the position moved (or a play/load/seek gave the player a fresh chance): the watchdog's clock.
+    var progressAt = Date.distantPast
+    var lastProgressPosition: Double = -1
+    /// A user play went to an already loaded player: it must move within `playCheckAfter`.
+    var verifyPlaySince: Date?
+    /// Watchdog rebuilds since the position last moved.
+    public private(set) var watchdogRebuilds = 0
     /// A load failed offline: waiting for the network since then (once per item).
     var networkWaitSince: Date?
     var networkWaitUsed = false
@@ -275,7 +300,11 @@ public struct PlayerStateMachine: Sendable {
 
     // MARK: user actions
 
-    public mutating func userPlay(now: Date) -> [PlayerAction] {
+    /// A user play (in-app, lock screen, headphones, CarPlay, an interruption ending with shouldResume).
+    /// `backendUsable`: the engine's player holds this item in a state that can play (not failed, not empty, not a dead
+    /// player). From EVERY state this leads to a load or a play: a wedged, halted, failed or empty player is rebuilt
+    /// for the current queue item at the last known spot instead of being nudged.
+    public mutating func userPlay(now: Date, backendUsable: Bool = true) -> [PlayerAction] {
         guard let cur = queue.current else { return [] }
         failedInARow = 0
         // The user (or an interruption ending with shouldResume) decides now.
@@ -284,14 +313,69 @@ public struct PlayerStateMachine: Sendable {
         haltedSince = nil
         haltKicks = 0
         if cur.uid != loadedUID || snapshot.phase == .failed {
+            // A queue hop that never arrived doesn't hold the user's play back.
+            pending = nil
+            pendingAdvance = false
+            networkWaitSince = nil
             var actions = endSession()
             actions += beginSession(cur.track)
             actions += beginLoad(cur, autoplay: true, startAt: pendingStart, fade: 0, recovery: 0, now: now)
             return actions
         }
+        if !backendUsable || isStuck(now: now) {
+            let why = !backendUsable ? "the player can't play its item" : "no progress for \(Int(now.timeIntervalSince(progressAt))) s"
+            watchdogRebuilds = 0
+            return [.log("play: \(why); rebuilding \(cur.track.videoId) at \(Int(lastKnownPosition)) s")]
+                + rebuild(cur, now: now)
+        }
         snapshot.playing = true
         resetWatch(now)
+        markProgress(now)
+        verifyPlaySince = now
         return [.play]
+    }
+
+    /// Whether the player looks wedged to a user action: a load that produced nothing for `stuckLoadAfter`, or the
+    /// play intent without the position moving for `stuckAfter` (outside a load still within its first seconds).
+    func isStuck(now: Date) -> Bool {
+        if networkWaitSince != nil || interrupted { return false }
+        if snapshot.phase == .loading, audioSince == nil, let s = loadStartedAt {
+            return now.timeIntervalSince(s) >= Self.stuckLoadAfter
+        }
+        guard snapshot.playing else { return false }
+        return now.timeIntervalSince(progressAt) >= Self.stuckAfter
+    }
+
+    /// Where a rebuild starts: the pinned seek target, else the real position of the loaded item, else the saved spot.
+    var lastKnownPosition: Double {
+        if let t = seekTarget { return t }
+        if loadedUID != nil { return realPosition }
+        return pendingStart
+    }
+
+    /// Builds the current item again from scratch (new players, a fresh resolve through the source walk) at the last
+    /// known spot, playing.
+    mutating func rebuild(_ cur: QueueItem, now: Date) -> [PlayerAction] {
+        var at = lastKnownPosition
+        let d = snapshot.duration
+        if d > 0, at > d - 1 { at = max(0, d - 1) }
+        let sameItem = loadedUID == cur.uid
+        pending = nil
+        pendingAdvance = false
+        advanceRetried = false
+        interrupted = false
+        var actions: [PlayerAction] = []
+        if !sameItem || session == nil {
+            actions += endSession()
+            actions += beginSession(cur.track)
+        }
+        actions += beginLoad(cur, autoplay: true, startAt: at, fade: 0, recovery: sameItem ? recoveries : 0, now: now,
+                             keepRecoveries: sameItem, rebuild: true)
+        return actions
+    }
+
+    mutating func markProgress(_ now: Date) {
+        progressAt = now
     }
 
     /// A pause asked for by the user or a remote command (lock screen, CarPlay, AirPods, headphones out). It stays
@@ -342,6 +426,7 @@ public struct PlayerStateMachine: Sendable {
         haltedSince = nil
         haltKicks = 0
         stallSince = nil
+        verifyPlaySince = nil
         if networkWaitSince != nil {
             // The failed load isn't retried while paused: the next play loads again at the same spot.
             networkWaitSince = nil
@@ -352,8 +437,11 @@ public struct PlayerStateMachine: Sendable {
         return [.pause]
     }
 
-    public mutating func userToggle(now: Date) -> [PlayerAction] {
-        snapshot.playing ? userPause() : userPlay(now: now)
+    /// Play/pause (in-app button, wired headphones' togglePlayPause, AirPods). A player that shows the play intent but
+    /// is wedged (no progress for `stuckAfter`) gets a play (a rebuild), not a pause: the press is meant to get sound.
+    public mutating func userToggle(now: Date, backendUsable: Bool = true) -> [PlayerAction] {
+        if snapshot.playing && !isStuck(now: now) && (backendUsable || snapshot.phase == .loading) { return userPause() }
+        return userPlay(now: now, backendUsable: backendUsable)
     }
 
     /// The next button (`toastAtEnd`: the in-app button says "End of queue"; remote commands and auto-advance don't).
@@ -381,6 +469,7 @@ public struct PlayerStateMachine: Sendable {
         let d = snapshot.duration
         let to = max(0, d > 0 ? min(seconds, d - 0.5) : seconds)
         quiet(now)
+        markProgress(now)
         snapshot.position = to
         guard loadedUID != nil else {
             pendingStart = to
@@ -548,6 +637,13 @@ public struct PlayerStateMachine: Sendable {
             }
             return actions
         }
+        if let position, loadedUID != nil, abs(position - lastProgressPosition) > 0.05 {
+            lastProgressPosition = position
+            if snapshot.playing { progressAt = now }
+        }
+        if let w = watchdog(now: now) {
+            return actions + w
+        }
         guard let position, loadedUID != nil, snapshot.playing,
               snapshot.phase == .playing || snapshot.phase == .stalled || snapshot.phase == .loading
         else {
@@ -590,6 +686,40 @@ public struct PlayerStateMachine: Sendable {
         return actions
     }
 
+    /// The last line of defence (see `watchdogAfter`): the play intent is on, the position hasn't moved, and nothing
+    /// that is genuinely under way explains it. A stuck queue hop is worked out again once; otherwise the current item
+    /// is rebuilt from scratch at the last known spot; after `maxWatchdogRebuilds` without progress it is skipped.
+    mutating func watchdog(now: Date) -> [PlayerAction]? {
+        guard snapshot.playing, !interrupted, networkWaitSince == nil, let cur = queue.current else { return nil }
+        let limit = verifyPlaySince != nil ? Self.playCheckAfter : Self.watchdogAfter
+        let quietFor = now.timeIntervalSince(progressAt)
+        guard quietFor >= limit else { return nil }
+        // Genuinely under way: a load within its timeout (the load timeout takes over), a remote stall within its reload
+        // time (the stall reload takes over), halt nudges (they reload by themselves).
+        if snapshot.phase == .loading, audioSince == nil, let s = loadStartedAt, now.timeIntervalSince(s) < Self.loadTimeout { return nil }
+        if let s = stallSince, !sourceIsLocal, now.timeIntervalSince(s) < Self.stallReloadAfter + 1, verifyPlaySince == nil { return nil }
+        if haltedSince != nil, pending == nil { return nil }
+        markProgress(now)
+        verifyPlaySince = nil
+        watchdogRebuilds += 1
+        let at = Int(lastKnownPosition)
+        if pending != nil, pendingAdvance, watchdogRebuilds == 1 {
+            // The song ended and the hop to the next one never arrived: work the advance out again.
+            pending = nil
+            pendingAdvance = false
+            advanceRetried = false
+            return [.log("watchdog: queue hop stuck for \(Int(quietFor)) s; advancing again")]
+                + next(auto: true, toastAtEnd: false, fade: 0, now: now)
+        }
+        if watchdogRebuilds > Self.maxWatchdogRebuilds, loadedUID == cur.uid {
+            watchdogRebuilds = 0
+            return [.log("watchdog: \(cur.track.videoId) still silent after \(Self.maxWatchdogRebuilds) rebuilds; skipping")]
+                + giveUp(cur, now: now)
+        }
+        return [.log("watchdog: no progress for \(Int(quietFor)) s (phase \(snapshot.phase.rawValue)); rebuilding \(cur.track.videoId) at \(at) s")]
+            + rebuild(cur, now: now)
+    }
+
     // MARK: internals
 
     mutating func time(position: Double, buffered: [ClosedRange<Double>], now: Date) -> [PlayerAction] {
@@ -604,6 +734,15 @@ public struct PlayerStateMachine: Sendable {
         }
         realPosition = position
         snapshot.position = position
+        if abs(position - lastProgressPosition) > 0.05 {
+            if snapshot.playing, snapshot.phase == .playing, position > lastProgressPosition {
+                // Real playback: the watchdog's budget starts again.
+                watchdogRebuilds = 0
+                verifyPlaySince = nil
+            }
+            lastProgressPosition = position
+            if snapshot.playing { progressAt = now }
+        }
         if let landing = seekLanding {
             if position > landing + 0.2 || position < landing - Self.seekLandWindow {
                 // Playing on from the new spot (or somewhere else entirely): back to plain observations.
@@ -865,7 +1004,7 @@ public struct PlayerStateMachine: Sendable {
     }
 
     mutating func beginLoad(_ item: QueueItem, autoplay: Bool, startAt: Double, fade: Double, recovery: Int, now: Date,
-                            keepRecoveries: Bool = false) -> [PlayerAction] {
+                            keepRecoveries: Bool = false, rebuild: Bool = false) -> [PlayerAction] {
         generation += 1
         let sameItem = loadedUID == item.uid
         resetForNewItem(item, now: now, keepRecoveries: keepRecoveries)
@@ -882,16 +1021,23 @@ public struct PlayerStateMachine: Sendable {
         pendingStart = 0
         // The backend seeks to a start past 0.5 s once the item is ready; the bar holds it until then.
         if startAt > 0.5 { pin(startAt, now: now) }
-        if preloaded?.uid == item.uid { preloaded = nil; preloadDownloaded = false }
+        if preloaded?.uid == item.uid || rebuild { preloaded = nil; preloadDownloaded = false }
         let req = LoadRequest(track: item.track, uid: item.uid, generation: generation, autoplay: autoplay, startAt: startAt,
                               fadeSeconds: fade, recovery: recovery, skipLocal: skipLocal.contains(item.track.videoId),
-                              skipCache: skipCacheFor == item.track.videoId)
+                              skipCache: skipCacheFor == item.track.videoId, rebuild: rebuild)
         return [.load(req)]
     }
 
     mutating func resetForNewItem(_ item: QueueItem, now: Date, keepRecoveries: Bool = false) {
         if !keepRecoveries { recoveries = 0 }
-        if item.uid != loadedUID { networkWaitUsed = false }
+        if item.uid != loadedUID {
+            networkWaitUsed = false
+            watchdogRebuilds = 0
+        }
+        // Every load gives the player a fresh watchdog budget (the load timeout covers the load itself).
+        progressAt = now
+        lastProgressPosition = -1
+        verifyPlaySince = nil
         haltedSince = nil
         haltKicks = 0
         stallSince = nil
@@ -974,6 +1120,7 @@ public struct PlayerStateMachine: Sendable {
     /// Repeat / restart of the loaded item: shown at 0 at once; the end-of-song observations still on their way
     /// until the backend's seek to 0 lands are ignored.
     mutating func restartAtZero(now: Date) {
+        markProgress(now)
         clearSeek()
         pin(0, now: now)
         realPosition = 0

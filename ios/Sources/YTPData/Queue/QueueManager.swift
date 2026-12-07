@@ -73,8 +73,16 @@ public actor QueueManager: QueueService, QueueProfileHandling {
     public func startRadio(from track: Track) async throws -> Queue {
         tracks.upsert([track])
         let exclude = Set(history.recent(limit: 20))
+        // Nothing changes until the radio is in: a failed fetch leaves the queue (and playback) as they were.
         let recs = try await recommender.forTrack(track, limit: 30, exclude: exclude)
-        queue.replace([track] + recs, index: 0, uid: { random.queueUID() })
+        if queue.current?.track.videoId == track.videoId {
+            // Radio on the song that is playing: it keeps playing (same queue item), only up next is replaced. An
+            // empty answer (the recommender swallows network errors) must not wipe up next.
+            guard !recs.isEmpty else { throw YTPError.unavailable("No radio songs came back") }
+            queue.replaceUpcoming(with: recs, uid: { random.queueUID() })
+        } else {
+            queue.replace([track] + recs.filter { $0.videoId != track.videoId }, index: 0, uid: { random.queueUID() })
+        }
         tracks.upsert(recs)
         queue.autoplay = true
         return commit()

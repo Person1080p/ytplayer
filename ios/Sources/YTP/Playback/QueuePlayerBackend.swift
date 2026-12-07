@@ -68,6 +68,14 @@ final class QueuePlayerBackend: PlaybackBackend {
 
     var preloadedUID: String? { preloaded?.uid }
 
+    var isBroken: Bool { player.status == .failed }
+
+    func isUsable(generation: Int) -> Bool {
+        guard let cur = current, currentGeneration == generation, ItemWatcher.playable(cur.prepared.item, in: player) else { return false }
+        // Ended and dropped by the queue player: `play` puts it back.
+        return player.currentItem === cur.prepared.item || player.currentItem == nil
+    }
+
     func load(_ item: PreparedItem, generation: Int, autoplay: Bool, startAt: Double, fadeSeconds: Double) {
         if let old = current?.prepared, old !== item { old.release() }
         chaser.reset()

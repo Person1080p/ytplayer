@@ -71,17 +71,22 @@ public final class PlaybackSourceResolver: Sendable {
     let youtube: any YouTubeStreamResolver
     let deferred: any DeferredResolving
     let missing: any MissingAudioStore
+    /// A Plex/Jellyfin leg (lookup + stream URL) that takes longer than this counts as "can't play it right now" and
+    /// the walk moves on (an unreachable server away from home must not hold every song's load past its timeout).
+    let libraryLegTimeout: Double
 
     public init(planner: any SourcePlanning, libraries: [any LibrarySource], folder: any FolderAccess, cache: AudioCacheStore,
-                youtube: any YouTubeStreamResolver, deferred: any DeferredResolving, missing: any MissingAudioStore) {
+                youtube: any YouTubeStreamResolver, deferred: any DeferredResolving, missing: any MissingAudioStore,
+                libraryLegTimeout: Double = 12) {
         self.planner = planner; self.libraries = libraries; self.folder = folder; self.cache = cache
         self.youtube = youtube; self.deferred = deferred; self.missing = missing
+        self.libraryLegTimeout = libraryLegTimeout
     }
 
     public static let noSourceMessage = "No audio source is on. Turn one on in Settings → Audio sources."
     public static let pickCopySuffix = ". Pick a copy with ⋯ → Change audio source."
 
-    enum Tried {
+    enum Tried: Sendable {
         case played(PlayableSource)
         case notThere
         case failed(YTPError)
@@ -101,9 +106,15 @@ public final class PlaybackSourceResolver: Sendable {
             switch source {
             case .youtube:
                 tried = await youtubeLeg(track, budgetKbps: budgetKbps, walk: walk)
-            case .plex, .jellyfin, .local:
-                if source == .local && walk.skipLocal { continue }
+            case .local:
+                if walk.skipLocal { continue }
                 tried = await libraryLeg(source, track: track, budgetKbps: budgetKbps)
+            case .plex, .jellyfin:
+                let timeout = libraryLegTimeout
+                let fallback = Tried.failed(unavailable(source, id: id))
+                tried = await Self.race(seconds: timeout, timedOut: fallback) { [self] in
+                    await self.libraryLeg(source, track: track, budgetKbps: budgetKbps)
+                }
             }
             switch tried {
             case .played(let s):
@@ -112,10 +123,14 @@ public final class PlaybackSourceResolver: Sendable {
             case .notThere:
                 continue
             case .failed(let e):
-                if e == .cancelled { throw e }
-                failure = e
+                // Only a real cancellation (a newer load replaced this one) ends the walk. A `.cancelled` that bubbled
+                // up from a transport while this task is still wanted is a failure of that leg: swallowing it left the
+                // engine waiting for a load that would never report back.
+                if e == .cancelled && Task.isCancelled { throw e }
+                failure = e == .cancelled ? .unavailable("The audio source stopped answering") : e
             }
         }
+        try Task.checkCancellation()
         if let failure { throw failure }
         let msg = planner.notFoundMessage(tried: plan)
         if plan.isEmpty { throw YTPError.notConfigured(msg.isEmpty ? Self.noSourceMessage : msg) }
@@ -129,7 +144,7 @@ public final class PlaybackSourceResolver: Sendable {
         do {
             item = try await lib.findItem(for: track)
         } catch {
-            if YTPError.wrap(error) == .cancelled { return .failed(.cancelled) }
+            if YTPError.wrap(error) == .cancelled && Task.isCancelled { return .failed(.cancelled) }
             Log.warn("\(source.rawValue) lookup failed for \(track.videoId): \(error)")
             return .failed(unavailable(source, id: track.videoId))
         }
@@ -144,10 +159,30 @@ public final class PlaybackSourceResolver: Sendable {
             let stream = try await lib.stream(for: item, budgetKbps: budgetKbps)
             return .played(.library(stream, item: item))
         } catch {
-            if YTPError.wrap(error) == .cancelled { return .failed(.cancelled) }
+            if YTPError.wrap(error) == .cancelled && Task.isCancelled { return .failed(.cancelled) }
             Log.warn("\(source.rawValue) stream failed for \(track.videoId): \(error)")
             return .failed(unavailable(source, id: track.videoId))
         }
+    }
+
+    /// Runs `body`, but answers `timedOut` if it takes longer than `seconds` (the body is cancelled and left to finish
+    /// on its own: a hung, cancellation-deaf request can't hold the caller).
+    static func race<T: Sendable>(seconds: Double, timedOut: T, _ body: @escaping @Sendable () async -> T) async -> T {
+        let gate = RaceGate<T>()
+        let work = Task { gate.finish(await body()) }
+        let timer = Task {
+            try? await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
+            gate.finish(timedOut)
+        }
+        let result = await withTaskCancellationHandler {
+            await gate.value()
+        } onCancel: {
+            work.cancel()
+            gate.finish(timedOut)
+        }
+        work.cancel()
+        timer.cancel()
+        return result
     }
 
     /// A library has (or may have) the song but can't play it now.
@@ -191,5 +226,34 @@ public final class PlaybackSourceResolver: Sendable {
     public func invalidate(videoId: String) async {
         await youtube.invalidate(videoId: videoId)
         if let v = try? await deferred.youtubeVideoID(for: videoId), v != videoId { await youtube.invalidate(videoId: v) }
+    }
+}
+
+/// One-shot result slot for `PlaybackSourceResolver.race`: the first `finish` wins, the waiter resumes exactly once.
+final class RaceGate<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: T?
+    private var waiter: CheckedContinuation<T, Never>?
+
+    func finish(_ value: T) {
+        let resume: CheckedContinuation<T, Never>? = lock.withLock {
+            guard result == nil else { return nil }
+            result = value
+            let w = waiter
+            waiter = nil
+            return w
+        }
+        resume?.resume(returning: value)
+    }
+
+    func value() async -> T {
+        await withCheckedContinuation { (c: CheckedContinuation<T, Never>) in
+            let ready: T? = lock.withLock {
+                if let r = result { return r }
+                waiter = c
+                return nil
+            }
+            if let ready { c.resume(returning: ready) }
+        }
     }
 }

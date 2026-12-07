@@ -62,15 +62,22 @@ final class AudioSessionController {
         })
     }
 
-    /// Activates the session (first play, and again after an interruption).
+    /// Activation failures, for the in-app debug log.
+    var onActivationError: ((String) -> Void)?
+
+    /// Activates the session on every play. The flag isn't trusted: iOS can deactivate a suspended app's session
+    /// without an interruption notification (another app took the audio while we were frozen), and a play that skips
+    /// `setActive` then stays silent. Activating an active session is cheap. Never deactivated by the app, so the
+    /// other app isn't told to resume (no `notifyOthersOnDeactivation`) and YTP stays the Now Playing app.
     func activate() {
         configure()
-        guard !active else { return }
         do {
             try AVAudioSession.sharedInstance().setActive(true)
             active = true
         } catch {
+            active = false
             print("[warn] audio session activate: \(error)")
+            onActivationError?(error.localizedDescription)
         }
     }
 }

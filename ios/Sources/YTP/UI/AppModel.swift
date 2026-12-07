@@ -43,7 +43,7 @@ final class AppModel {
     var showQueue: Bool {
         get { sheet == .queue }
         set {
-            if newValue { sheet = .queue } else if sheet == .queue { sheet = nil }
+            if newValue { openQueue() } else if sheet == .queue { sheet = nil }
         }
     }
     var paths: [Tab: [Route]] = [:]
@@ -179,6 +179,13 @@ final class AppModel {
     func openPicker(_ tracks: [Track]) { sheet = .playlistPicker(tracks) }
     func openAudioSource(_ track: Track) { sheet = .audioSource(track) }
     func closeSheet() { sheet = nil }
+    /// Opens the queue sheet every time: if `.queue` is somehow still set (a dismissal that did not reach the
+    /// binding), setting it again would be a no-op, so it is cleared first and set on the next turn.
+    func openQueue() {
+        guard sheet == .queue else { sheet = .queue; return }
+        sheet = nil
+        Task { @MainActor in self.sheet = .queue }
+    }
 
     // MARK: Navigation
 
@@ -254,7 +261,7 @@ final class AppModel {
     func run(_ action: DeepLinkAction) {
         switch action {
         case .tab(let t): tab = t
-        case .queue: sheet = .queue
+        case .queue: openQueue()
         case .push(let t, let route):
             tab = t
             paths[t, default: []].append(route)

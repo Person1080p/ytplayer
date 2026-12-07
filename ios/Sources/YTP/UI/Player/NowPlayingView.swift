@@ -100,8 +100,9 @@ struct NowPlayingView: View {
             }.buttonStyle(.plain).accessibilityLabel("Next")
             Spacer()
             // Opens the queue sheet over Now Playing (Apple Music style); the panel stays open underneath.
-            Button { model.sheet = .queue } label: {
-                Image(systemName: "list.bullet").font(.system(size: 22)).foregroundStyle(Theme.text).frame(width: 40, height: 40)
+            Button { model.openQueue() } label: {
+                Image(systemName: "list.bullet").font(.system(size: 22)).foregroundStyle(Theme.text)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityLabel("Queue")
         }
         .frame(maxWidth: 420)
