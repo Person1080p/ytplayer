@@ -27,6 +27,8 @@ final class NowPlayingCenter {
     private var artwork: MPMediaItemArtwork?
     private var artworkFor: String?
     private var artworkTask: Task<Void, Never>?
+    /// The thumbnail being loaded right now, so repeated updates for the same song don't restart the load.
+    private var artworkLoading: String?
     var artworkURL: (String?) async -> URL? = { _ in nil }
 
     /// Pushes when something the lock screen shows changed, or `force` (after a seek).
@@ -45,18 +47,20 @@ final class NowPlayingCenter {
             }
             return
         }
+        // Artwork follows the song's thumbnail, not the queue-item uid: at a gapless boundary the uid changes before
+        // the queue reports the new track (the uid-keyed reload then fetched the OLD song's cover and never retried,
+        // so the lock screen kept the previous artwork under the new title). Checked before the "nothing changed" guard.
+        if track.thumbnail != artworkFor, track.thumbnail != artworkLoading {
+            artwork = nil
+            artworkFor = nil
+            loadArtwork(track)
+        }
         let duration = snapshot.duration > 0 ? snapshot.duration : Double(track.duration ?? 0)
         let state = Pushed(uid: snapshot.currentUID, playing: snapshot.playing, rolling: snapshot.playing && !snapshot.buffering,
                            duration: Int(duration.rounded()),
                            isLive: snapshot.isLive, index: queue.index, count: queue.items.count)
         guard force || state != last else { return }
-        let trackChanged = state.uid != last?.uid
         last = state
-        if trackChanged, artworkFor != track.thumbnail {
-            artwork = nil
-            artworkFor = nil
-            loadArtwork(track)
-        }
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.artist,
@@ -89,11 +93,15 @@ final class NowPlayingCenter {
 
     private func loadArtwork(_ track: Track) {
         artworkTask?.cancel()
+        artworkLoading = track.thumbnail
         guard let thumb = track.thumbnail else { return }
         let resolve = artworkURL
         artworkTask = Task { [weak self] in
-            guard let url = await resolve(thumb), let image = await ImageCache.shared.image(for: url), !Task.isCancelled else { return }
-            guard let self, self.last?.uid != nil else { return }
+            let image: UIImage?
+            if let url = await resolve(thumb) { image = await ImageCache.shared.image(for: url) } else { image = nil }
+            guard let self, !Task.isCancelled, self.artworkLoading == thumb else { return }
+            self.artworkLoading = nil
+            guard let image else { return }   // no cover: the lock screen shows its placeholder, never the old song's
             let art = Self.makeArtwork(image)
             self.artwork = art
             self.artworkFor = thumb
