@@ -10,18 +10,19 @@ struct PressMenu: ViewModifier {
     var pressScale: CGFloat = Motion.rowPressScale
     let onTap: () -> Void
     @Environment(AppModel.self) private var model
-    @State private var pressing = false
 
     func body(content: Content) -> some View {
+        // No `onPressingChanged:` on the long press (and so no press-scale here): with it, the long-press gesture
+        // claims the touch on touch-down and the tap never fires: songs on Home/Library/Search stopped playing in
+        // 1.0.60. This is the pre-1.0.60 gesture pair, which works; Buttons keep their press-scale style.
         content
             .contentShape(Rectangle())
-            .modifier(PressedScale(pressed: pressing, scale: pressScale))
             .onTapGesture(perform: onTap)
             .onLongPressGesture(minimumDuration: 0.5, maximumDistance: 10) {
                 guard let track else { return }
                 Haptics.light()
                 model.openMenu(track)
-            } onPressingChanged: { pressing = $0 }
+            }
             .accessibilityAddTraits(.isButton)
     }
 }

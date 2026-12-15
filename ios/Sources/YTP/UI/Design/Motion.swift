@@ -70,7 +70,7 @@ extension ButtonStyle where Self == PressScaleButtonStyle {
 }
 
 /// The same press-scale for views that use gestures instead of a `Button` (see `PressMenu`): feed it the pressing
-/// state from `onLongPressGesture(...onPressingChanged:)`.
+/// state from a gesture. NEVER from `onLongPressGesture(...onPressingChanged:)` next to an `onTapGesture`: that long press claims the touch on touch-down and the tap never fires (1.0.60 regression: songs did not play).
 struct PressedScale: ViewModifier {
     let pressed: Bool
     var scale: CGFloat = Motion.pressScale
