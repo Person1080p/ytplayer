@@ -28,14 +28,14 @@ while [[ $# -gt 0 ]]; do case $1 in
   --shots) SHOTS=$2; shift 2;; --wait) WAIT=$2; shift 2;;
   --background-after) BG_AFTER=$2; shift 2;; --wait-after) WAIT_AFTER=$2; shift 2;;
   --collect-crashes) CRASHES=1; shift;; --keep-data) WIPE=0; shift;; --crossfade) XFADE=$2; shift 2;; --boundary-race) RACE=1; shift;;
-  --now-playing) NP=1; shift;; --toast) TOAST=$2; shift 2;; --panel) PANEL=$2; shift 2;; *) echo "unknown arg $1"; exit 2;; esac; done
+  --now-playing) NP=1; shift;; --lyrics) LYR=1; shift;; --toast) TOAST=$2; shift 2;; --panel) PANEL=$2; shift 2;; *) echo "unknown arg $1"; exit 2;; esac; done
 if [[ -z $DEVICE ]]; then [[ $OS == 17.0 ]] && DEVICE="iPhone 15 Pro" || DEVICE="iPhone 18 Pro"; fi
 mkdir -p "$SHOTS"
 TAG="${OS//./-}"
 RDIR="~/ytp-ci/shots/$TAG"
 ssh "$MAC" "rm -rf $RDIR; mkdir -p $RDIR"
 QURLS=""; for u in "${URLS[@]:-}"; do [[ -n $u ]] && QURLS+=" '${u//\'/}'"; done
-ssh "$MAC" "DEVICE='$DEVICE' OS='$OS' WAIT='$WAIT' RDIR='$RDIR' BG_AFTER='$BG_AFTER' WAIT_AFTER='$WAIT_AFTER' CRASHES='$CRASHES' WIPE='$WIPE' XFADE='$XFADE' RACE='$RACE' NP='$NP' PANEL='$PANEL' TOAST='${TOAST//\'/}' bash -s --$QURLS" <<'REMOTE'
+ssh "$MAC" "DEVICE='$DEVICE' OS='$OS' WAIT='$WAIT' RDIR='$RDIR' BG_AFTER='$BG_AFTER' WAIT_AFTER='$WAIT_AFTER' CRASHES='$CRASHES' WIPE='$WIPE' XFADE='$XFADE' RACE='$RACE' NP='$NP' LYR='${LYR:-}' PANEL='$PANEL' TOAST='${TOAST//\'/}' bash -s --$QURLS" <<'REMOTE'
 set -euo pipefail
 RDIR=${RDIR/#\~/$HOME}
 MARK=$(mktemp); START=$(date +%s)
@@ -66,6 +66,7 @@ for u in "$@"; do
   XARGS=(); [[ -n $XFADE ]] && XARGS+=(-ytpCrossfade "$XFADE")
   [[ $RACE == 1 ]] && XARGS+=(-ytpBoundaryRace YES)
   [[ $NP == 1 ]] && XARGS+=(-ytpNowPlaying YES)
+  [[ ${LYR:-} == 1 ]] && XARGS+=(-lyrics.open YES)
   [[ -n $TOAST ]] && XARGS+=(-ytpToast "$TOAST")
   [[ -n $PANEL ]] && XARGS+=(-ytpPanelFraction "$PANEL")
   xcrun simctl launch "$UDID" com.ytp.music -ytpOpenURL "$u" ${XARGS[@]+"${XARGS[@]}"} >/dev/null

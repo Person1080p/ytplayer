@@ -73,7 +73,7 @@ struct TrackRow: View {
         HStack(spacing: 6) {
             if let leading { leading }
             HStack(spacing: 12) {
-                CoverView(src: track.thumbnail, size: 48, videoId: track.videoId)
+                CoverView(src: track.thumbnail, size: 48, videoId: track.videoId, track: track)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(track.title).font(.ytp(15, .medium)).foregroundStyle(isActive ? Theme.accent : Theme.text).lineLimit(1)
                     Text(subtitle).font(.ytp(13)).foregroundStyle(Theme.muted).lineLimit(1)

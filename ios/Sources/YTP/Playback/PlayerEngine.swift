@@ -32,6 +32,10 @@ final class PlayerEngine: PlayerControlling {
     @ObservationIgnored private let factory: ItemFactory
     @ObservationIgnored private var queueBackend = QueuePlayerBackend()
     @ObservationIgnored private var crossfadeBackend: CrossfadeBackend?
+    /// Google Cast (the output picker starts a session; the player then plays on the receiver, see `castFlow`).
+    @ObservationIgnored let cast = CastController()
+    /// The backend while casting (`CastBackend`), created at the first hand-off.
+    @ObservationIgnored private var castBackend: CastBackend?
     @ObservationIgnored private var backend: any PlaybackBackend
     @ObservationIgnored private let session = AudioSessionController()
     @ObservationIgnored private let nowPlaying = NowPlayingCenter()
@@ -95,6 +99,14 @@ final class PlayerEngine: PlayerControlling {
         MetricKitReporter.shared.start()
         let artwork = env.data.artwork
         nowPlaying.artworkURL = { thumb in await artwork.url(for: thumb) }
+        cast.artworkURL = { thumb in await artwork.url(for: thumb) }
+        cast.playIntent = { [weak self] in self?.machine.snapshot.playing ?? false }
+        cast.onFlow = { [weak self] action in self?.castFlow(action) }
+        nowPlaying.betterArtworkURL = { track in
+            guard let cover = await artwork.betterCover(for: track) else { return nil }
+            return await artwork.url(for: cover)
+        }
+        nowPlaying.prefetchArtwork = { track in artwork.prefetchCover(track) }
         artwork.setFolderArtDirectory(env.paths.folderArt)
         let folder = env.folder
         Task.detached(priority: .utility) { folder.restoreAtLaunch() }
@@ -126,7 +138,11 @@ final class PlayerEngine: PlayerControlling {
             guard let self else { return }
             self.perform(self.machine.interruptionEnded(shouldResume: shouldResume, now: Date()))
         }
-        session.onOldDeviceUnavailable = { [weak self] in self?.pause() }
+        // Headphones out pause the phone's audio; a Cast receiver plays on.
+        session.onOldDeviceUnavailable = { [weak self] in
+            guard let self, !self.cast.isCasting else { return }
+            self.pause()
+        }
         session.onMediaServicesReset = { [weak self] in self?.mediaServicesReset() }
 
         // Remote commands are registered here, synchronously from `application(_:didFinishLaunchingWithOptions:)`
@@ -524,11 +540,11 @@ final class PlayerEngine: PlayerControlling {
             // From scratch: new players, nothing prepared reused (a wedged, halted or dead pipeline).
             rebuildPipeline(reason: req.rebuild ? "requested" : "the player failed")
         }
-        let useCrossfade = req.fadeSeconds > 0 && crossfadeSetting > 0 && foreground
+        let useCrossfade = req.fadeSeconds > 0 && crossfadeSetting > 0 && foreground && !cast.isCasting
         let reusable = req.recovery == 0 && !req.skipLocal && !req.skipCache && !req.rebuild && req.skipSources.isEmpty
         // A backend switch (crossfade is foreground-only) brings the prepared next item along, so a track boundary
         // in the background never waits for a fresh resolve.
-        let carried = selectBackend(crossfade: crossfadeSetting > 0 && foreground, carrying: reusable ? req.uid : nil)
+        let carried = selectBackend(crossfade: crossfadeSetting > 0 && foreground && !cast.isCasting, carrying: reusable ? req.uid : nil)
         if req.autoplay { session.activate() }
         // The prepared next item (same uid) starts at once.
         if let pre = carried ?? (reusable ? backend.takePreloaded(uid: req.uid) : nil) {
@@ -730,7 +746,14 @@ final class PlayerEngine: PlayerControlling {
     /// backend's prepared item for `carrying` (detached, not released) when the backend changes.
     private func selectBackend(crossfade: Bool, carrying uid: String?) -> PreparedItem? {
         let want: any PlaybackBackend
-        if crossfade {
+        if cast.isCasting {
+            if castBackend == nil {
+                let b = CastBackend(cast: cast)
+                b.onEvent = { [weak self, weak b] e in self?.backendEvent(e, from: b) }
+                castBackend = b
+            }
+            want = castBackend ?? queueBackend
+        } else if crossfade {
             if crossfadeBackend == nil {
                 let b = CrossfadeBackend()
                 b.onEvent = { [weak self, weak b] e in self?.backendEvent(e, from: b) }
@@ -798,6 +821,26 @@ final class PlayerEngine: PlayerControlling {
             let cache = self.cache
             Task { await cache.purge() }
         }
+    }
+
+    /// A Cast session started, moved or ended (`CastSessionFlow`). The current song is loaded again at the same spot
+    /// on the new output (the load switches backends: the phone's player stops when the receiver takes over, and the
+    /// cast backend stops when the phone takes back), keeping play/pause; a lost session comes back paused.
+    private func castFlow(_ action: CastFlowAction) {
+        switch action {
+        case .switchToCast(let device):
+            trace("cast", "playing on \(device) · \(stateLine)")
+        case .switchToLocal(let pause):
+            trace("cast", "back on the phone\(pause ? " (session lost: paused)" : "") · \(stateLine)")
+            if pause { perform(machine.userPause()) }
+        }
+        preloadTask?.cancel()
+        backend.cancelPreload()
+        preloadedVideoId = nil
+        // Same load as after a media-services reset: the current item again at its position, intent kept.
+        perform(machine.mediaServicesReset(now: Date()))
+        if machine.snapshot.playing { session.activate() }
+        savePosition(force: true)
     }
 
     /// After a media-services reset every AVPlayer is dead (Apple: recreate them), so both backends are rebuilt.

@@ -35,7 +35,7 @@ struct HomeCard: View {
 
     private func card(_ isArtist: Bool) -> some View {
         VStack(alignment: isArtist ? .center : .leading, spacing: 6) {
-            CoverView(src: item.thumbnail, size: width, round: isArtist, videoId: item.track?.videoId, radius: 8)
+            CoverView(src: item.thumbnail, size: width, round: isArtist, videoId: item.track?.videoId, radius: 8, track: item.track)
             Text(item.title).font(.ytp(14, .semibold)).foregroundStyle(Theme.text).lineLimit(2)
                 .multilineTextAlignment(isArtist ? .center : .leading)
             // Directly under the title, like Spotify/YouTube Music/Apple Music. The row is a non-lazy HStack, so its height
@@ -111,7 +111,7 @@ struct ShelfView: View {
                             if let t = items[i].track {
                                 Button { playHandler(i)?() } label: {
                                     HStack(spacing: 10) {
-                                        CoverView(src: t.thumbnail, size: 48, round: false, videoId: t.videoId, radius: 6)
+                                        CoverView(src: t.thumbnail, size: 48, round: false, videoId: t.videoId, radius: 6, track: t)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(t.title).font(.ytp(14, .semibold)).foregroundStyle(Theme.text).lineLimit(1)
                                             Text(t.artist).font(.ytp(12)).foregroundStyle(Theme.muted).lineLimit(1)

@@ -28,6 +28,8 @@ final class CrossfadeBackend: PlaybackBackend {
         for p in players {
             p.automaticallyWaitsToMinimizeStalling = true
             p.actionAtItemEnd = .pause
+            // Audio only: rendered here and sent over AirPlay 2, never handed off as a URL (see QueuePlayerBackend).
+            p.allowsExternalPlayback = false
         }
         chaser.onCompleted = { [weak self] t in
             guard let self, let g = self.current?.generation else { return }

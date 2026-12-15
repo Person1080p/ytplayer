@@ -10,6 +10,7 @@ reproduced without Xcode:
   YTP.app/Frameworks/<mod>.framework/{<mod>,<mod>.origin,Info.plist}   each extension module as a framework
   YTP.app/python/app/ytp_ytdlp.py                               the driver (source)
   YTP.app/python/app/{yt_dlp,certifi}/                          sourceless .pyc + data files
+  YTP.app/Frameworks/GoogleCast.framework/                      Google Cast SDK (--cast-framework; dlopen'ed, not linked)
 
 The .pyc files are compiled by the host python3, which must be 3.13 (same bytecode magic as the embedded 3.13.x).
 Nothing is code-signed here: KravaSign re-signs the app and every nested framework.
@@ -221,6 +222,7 @@ def main():
     ap.add_argument('--ytdlp', required=True)
     ap.add_argument('--certifi', required=True)
     ap.add_argument('--app-src', required=True)
+    ap.add_argument('--cast-framework', help='GoogleCast.framework (ios-arm64 slice of the dynamic xcframework) to embed; the app dlopens it')
     ap.add_argument('--bundle-id', required=True)
     ap.add_argument('--short-version', help='CFBundleShortVersionString to stamp, e.g. 1.0.46')
     ap.add_argument('--build-number', help='CFBundleVersion to stamp; must rise with every build so installers update in place')
@@ -290,7 +292,19 @@ def main():
     compile_sourceless(os.path.join(site, 'yt_dlp'), app)
     compile_sourceless(os.path.join(site, 'certifi'), app)
 
-    # 6. Zip.
+    # 6. Google Cast SDK: the framework as shipped (binary, Info.plist, resource bundles, privacy manifest), without
+    #    headers and module map. Not linked: the app dlopens it (Sources/YTP/Cast/GoogleCastSDK.swift); its install
+    #    name is @rpath/GoogleCast.framework/GoogleCast and the app has @executable_path/Frameworks.
+    if a.cast_framework:
+        dst = os.path.join(app, 'Frameworks', 'GoogleCast.framework')
+        copytree(a.cast_framework, dst, {'Headers', 'Modules', '_CodeSignature'})
+        if not is_macho(os.path.join(dst, 'GoogleCast')):
+            raise SystemExit('GoogleCast.framework has no Mach-O binary')
+        with open(os.path.join(dst, 'Info.plist'), 'rb') as fh:
+            castv = plistlib.load(fh).get('CFBundleShortVersionString')
+        log(f'GoogleCast.framework {castv} embedded')
+
+    # 7. Zip.
     write_ipa(a.stage, a.out)
     after = os.path.getsize(a.out)
     size = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(app) for f in fs)

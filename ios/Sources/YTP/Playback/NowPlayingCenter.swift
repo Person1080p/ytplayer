@@ -30,6 +30,9 @@ final class NowPlayingCenter {
     /// The thumbnail being loaded right now, so repeated updates for the same song don't restart the load.
     private var artworkLoading: String?
     var artworkURL: (String?) async -> URL? = { _ in nil }
+    /// The album cover from the Artwork sources (nil = keep the thumbnail), and a warm-up for the next song.
+    var betterArtworkURL: (Track) async -> URL? = { _ in nil }
+    var prefetchArtwork: (Track) -> Void = { _ in }
 
     /// Pushes when something the lock screen shows changed, or `force` (after a seek).
     func update(track: Track?, snapshot: PlayerSnapshot, queue: Queue, force: Bool = false) {
@@ -55,6 +58,7 @@ final class NowPlayingCenter {
             artworkFor = nil
             loadArtwork(track)
         }
+        if queue.items.indices.contains(queue.index + 1) { prefetchArtwork(queue.items[queue.index + 1].track) }
         let duration = snapshot.duration > 0 ? snapshot.duration : Double(track.duration ?? 0)
         let state = Pushed(uid: snapshot.currentUID, playing: snapshot.playing, rolling: snapshot.playing && !snapshot.buffering,
                            duration: Int(duration.rounded()),
@@ -96,20 +100,29 @@ final class NowPlayingCenter {
         artworkLoading = track.thumbnail
         guard let thumb = track.thumbnail else { return }
         let resolve = artworkURL
+        let better = betterArtworkURL
         artworkTask = Task { [weak self] in
+            // The thumbnail first (instant), then the looked-up album cover replaces it.
             let image: UIImage?
             if let url = await resolve(thumb) { image = await ImageCache.shared.image(for: url) } else { image = nil }
             guard let self, !Task.isCancelled, self.artworkLoading == thumb else { return }
-            self.artworkLoading = nil
-            guard let image else { return }   // no cover: the lock screen shows its placeholder, never the old song's
-            let art = Self.makeArtwork(image)
-            self.artwork = art
-            self.artworkFor = thumb
-            var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-            guard (info[MPMediaItemPropertyTitle] as? String) == track.title else { return }
-            info[MPMediaItemPropertyArtwork] = art
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+            if let image { self.apply(image, for: track, thumb: thumb) }
+            if let url = await better(track), let cover = await ImageCache.shared.image(for: url),
+               !Task.isCancelled, self.artworkLoading == thumb {
+                self.apply(cover, for: track, thumb: thumb)
+            }
+            if self.artworkLoading == thumb { self.artworkLoading = nil }
         }
+    }
+
+    private func apply(_ image: UIImage, for track: Track, thumb: String) {
+        let art = Self.makeArtwork(image)
+        artwork = art
+        artworkFor = thumb
+        var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+        guard (info[MPMediaItemPropertyTitle] as? String) == track.title else { return }
+        info[MPMediaItemPropertyArtwork] = art
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 }
 #endif

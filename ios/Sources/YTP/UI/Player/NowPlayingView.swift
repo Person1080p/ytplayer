@@ -8,6 +8,8 @@ struct NowPlayingView: View {
     @Environment(PlayerEngine.self) private var player
     @Environment(AppModel.self) private var model
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(LyricsPrefs.openKey) private var lyricsOpen = false
+    @AppStorage(LyricsPrefs.showButtonKey) private var lyricsButton = true
 
     var body: some View {
         if let item = player.queue.current {
@@ -24,15 +26,25 @@ struct NowPlayingView: View {
         return VStack(spacing: 0) {
             VStack(spacing: 12) {
                 header(track)
-                GeometryReader { g in
-                    // Fills the height the rest leaves over, so the controls never clip on short screens (SE).
-                    let side = max(0, min(400, g.size.width, g.size.height))
-                    NowPlayingArtwork(track: track, side: side)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .modifier(NowPlayingDragGesture(startOpen: true))
+                // The artwork area; the lyrics (a scroll view, so no panel drag) replace it, the transport stays.
+                ZStack {
+                    GeometryReader { g in
+                        // Fills the height the rest leaves over, so the controls never clip on short screens (SE).
+                        let side = max(0, min(400, g.size.width, g.size.height))
+                        NowPlayingArtwork(track: track, side: side)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .opacity(showLyrics ? 0 : 1)
+                    .contentShape(Rectangle())
+                    .modifier(NowPlayingDragGesture(startOpen: true))
+                    if showLyrics {
+                        LyricsView(track: track).transition(.opacity)
+                    }
                 }
+                .motion(Motion.fade, value: showLyrics)
             }
-            .contentShape(Rectangle())
-            .modifier(NowPlayingDragGesture(startOpen: true))
             meta(track, snap)
                 .padding(.top, 14)
                 .contentShape(Rectangle())
@@ -60,12 +72,24 @@ struct NowPlayingView: View {
             }
             .buttonStyle(.glassCircle(40, style: .clear))
             .accessibilityLabel("Close")
+            OutputRouteButton(diameter: 40)
             Spacer()
-            Caption("Now playing")
+            NowPlayingRouteCaption()
             Spacer()
+            if lyricsButton {
+                Button { lyricsOpen.toggle() } label: {
+                    Image(systemName: showLyrics ? "quote.bubble.fill" : "quote.bubble").font(.system(size: 16, weight: .semibold))
+                        .contentTransition(.symbolEffect(.replace))
+                }
+                .buttonStyle(.glassCircle(40, style: .clear, foreground: showLyrics ? Theme.accent : Theme.text))
+                .motion(Motion.snappy, value: showLyrics)
+                .accessibilityLabel(showLyrics ? "Hide lyrics" : "Show lyrics")
+            }
             MoreButton(track: track, glassDiameter: 40)
         }
     }
+
+    private var showLyrics: Bool { lyricsOpen && lyricsButton }
 
     private func meta(_ track: Track, _ snap: PlayerSnapshot) -> some View {
         VStack(spacing: 6) {
@@ -89,6 +113,7 @@ struct NowPlayingView: View {
                 .transition(metaTransition)
             }
             .motion(Motion.smooth, value: track.videoId)
+            LyricsPreviewLine(track: track).opacity(showLyrics ? 0 : 1).motion(Motion.fade, value: showLyrics)
             SourceBadge(snapshot: snap).frame(minHeight: 18)
         }
         .frame(maxWidth: .infinity)
@@ -137,7 +162,7 @@ private struct NowPlayingArtwork: View {
             .frame(width: side, height: side)
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(NowPlayingFlight.space)) } action: { natural = $0 }
             .overlay {
-                CoverView(src: track.thumbnail, size: side, videoId: track.videoId, radius: 0, crossfade: true)
+                CoverView(src: track.thumbnail, size: side, videoId: track.videoId, radius: 0, crossfade: true, track: track)
                     .modifier(ArtworkFlightEffect(offset: flight.offset, paused: reduceMotion ? 0 : paused,
                                                   flight: flight, natural: natural))
                     .animation(Motion.bouncy.speed(0.8), value: paused)
@@ -178,7 +203,7 @@ struct NowPlayingBackdrop: View {
     var body: some View {
         GeometryReader { g in
             ZStack {
-                CoverView(src: track.thumbnail, size: max(g.size.width, g.size.height), radius: 0, crossfade: true)
+                CoverView(src: track.thumbnail, size: max(g.size.width, g.size.height), radius: 0, crossfade: true, track: track)
                     .frame(width: g.size.width, height: g.size.height).clipped()
                     .scaleEffect(1.4).blur(radius: 70).saturation(1.7)
                     .opacity(reduceTransparency ? 0.25 : 0.8)

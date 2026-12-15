@@ -11,6 +11,9 @@ struct CoverView: View {
     var radius: CGFloat?
     /// Cross-fade to a new image (track changes in Now Playing / the mini player) instead of swapping it at once.
     var crossfade = false
+    /// The song this cover belongs to: when given, a better album cover from the Artwork sources replaces the
+    /// thumbnail once found (cross-faded; the thumbnail shows meanwhile).
+    var track: Track?
 
     @Environment(AppModel.self) private var model
     @State private var image: UIImage?
@@ -38,21 +41,40 @@ struct CoverView: View {
         }
         .frame(width: size, height: size)
         .clipShape(round ? AnyShape(Circle()) : AnyShape(RoundedRectangle(cornerRadius: corner)))
-        .task(id: src) { await load() }
+        .task(id: (src ?? "") + "|" + (track?.videoId ?? "")) { await load() }
     }
 
     private func load() async {
-        guard let s = src, !s.isEmpty else { image = nil; return }
-        let url: URL?
-        if s.hasPrefix("http://") || s.hasPrefix("https://") {
-            url = URL(string: s)
-        } else {
-            url = await AppEnvironment.shared.data.artwork.url(for: s)
+        let artwork = AppEnvironment.shared.data.artwork
+        // Already looked up: go straight to the album cover, no thumbnail flash.
+        if let track, let better = artwork.cachedCover(for: track) {
+            if await show(better) { return }
         }
-        guard let url else { image = nil; return }
-        let img = await ImageCache.shared.image(for: url)
-        guard !Task.isCancelled, img !== image else { return }
-        if crossfade { withAnimation(Motion.crossfade) { image = img } } else { image = img }
+        guard let s = src, !s.isEmpty else {
+            image = nil
+            if let track, let better = await artwork.betterCover(for: track) { _ = await show(better) }
+            return
+        }
+        await show(s)
+        if let track, let better = await artwork.betterCover(for: track), !Task.isCancelled { _ = await show(better, upgrade: true) }
+    }
+
+    /// Loads `source` (https or pseudo URL) and shows it; false when it couldn't be fetched (an upgrade keeps the
+    /// current image then). An upgrade always cross-fades.
+    @discardableResult
+    private func show(_ source: String, upgrade: Bool = false) async -> Bool {
+        let url: URL?
+        if source.hasPrefix("http://") || source.hasPrefix("https://") {
+            url = URL(string: source)
+        } else {
+            url = await AppEnvironment.shared.data.artwork.url(for: source)
+        }
+        let img: UIImage? = if let url { await ImageCache.shared.image(for: url) } else { nil }
+        guard !Task.isCancelled else { return false }
+        guard let img else { if !upgrade { image = nil }; return false }
+        guard img !== image else { return true }
+        if upgrade || crossfade { withAnimation(Motion.crossfade) { image = img } } else { image = img }
+        return true
     }
 }
 #endif

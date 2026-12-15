@@ -158,7 +158,7 @@ struct SettingsNavRow: View {
 }
 
 enum SettingsPage: Hashable {
-    case sources, youtube, plex, jellyfin, lastfm, scrobbling, listenbrainz, librefm, customScrobble, folder, playback, offline, server, backup, ytdlp, requestLog, playbackDiagnostics
+    case sources, artwork, youtube, plex, jellyfin, lastfm, scrobbling, listenbrainz, librefm, customScrobble, folder, playback, offline, server, backup, ytdlp, requestLog, playbackDiagnostics
 }
 
 struct SettingsPageView: View {
@@ -166,6 +166,7 @@ struct SettingsPageView: View {
     var body: some View {
         switch page {
         case .sources: SourcesPage()
+        case .artwork: ArtworkSourcesPage()
         case .youtube: YouTubePage()
         case .plex: PlexPage()
         case .jellyfin: JellyfinPage()
@@ -201,6 +202,7 @@ struct SettingsView: View {
         List {
             SettingsGroup("Accounts & sources") {
                 SettingsNavRow(icon: "arrow.up.arrow.down", tint: .gray, title: "Audio sources", value: sourcesValue, page: .sources)
+                SettingsNavRow(icon: "photo.on.rectangle.angled", tint: .pink, title: "Artwork sources", value: "", page: .artwork)
                 SettingsNavRow(icon: "play.rectangle.fill", tint: Theme.youtubeBadge, title: "YouTube Music", value: youtubeValue.text, valueTone: youtubeValue.tone, page: .youtube)
                 SettingsNavRow(icon: "chevron.right.2", tint: Theme.plex, title: "Plex", value: st.plex.connected ? "Connected" : "Not connected", page: .plex)
                 SettingsNavRow(icon: "server.rack", tint: Theme.jellyfinBadge, title: "Jellyfin", value: st.jellyfin.connected ? (st.jellyfin.user ?? "Connected") : "Not connected", page: .jellyfin)

@@ -27,6 +27,7 @@ public struct DataServices: Sendable {
     public let artwork: ArtworkResolver
     public let recommender: Recommender
     public let hub: LibraryHub
+    public let lyrics: LyricsService
 
     /// The libraries in a stable order (plex, jellyfin, local); filter/order by `Prefs.sources` at use.
     public var librarySources: [any LibrarySource] { [plex, jellyfin, folder] }
@@ -65,6 +66,8 @@ public struct DataServices: Sendable {
                                     youtubeAuth: youtubeAuth, settings: kv, clock: clock, changes: changes)
         let pl = playlists
         reporter.artHook.set { await pl.artOnPlay(videoId: $0) }
-        artwork = ArtworkResolver(settings: kv, secrets: secrets)
+        artwork = ArtworkResolver(settings: kv, secrets: secrets,
+                                  service: ArtworkService.standard(settings: kv, db: store.db, http: http, clock: clock, plex: plex, lastfm: lastfm))
+        lyrics = LyricsService(db: store.db, http: http, youtube: youtube, clock: clock)
     }
 }

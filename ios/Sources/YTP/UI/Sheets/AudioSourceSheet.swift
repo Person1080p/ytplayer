@@ -27,7 +27,7 @@ struct AudioSourceSheet: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 12) {
-                    CoverView(src: track.thumbnail, size: 52, videoId: track.videoId)
+                    CoverView(src: track.thumbnail, size: 52, videoId: track.videoId, track: track)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Change audio source").font(.ytp(16, .semibold)).foregroundStyle(Theme.text)
                         Text("\(track.title) · \(track.artist) · \(Format.time(track.duration))")

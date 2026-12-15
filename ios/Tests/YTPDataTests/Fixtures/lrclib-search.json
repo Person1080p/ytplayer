@@ -1,0 +1,7 @@
+[
+{"id":1,"trackName":"Never Gonna Give You Up (Live)","artistName":"Rick Astley","albumName":"Live","duration":260.0,"instrumental":false,"plainLyrics":"live","syncedLyrics":null},
+{"id":2,"trackName":"Never Gonna Give You Up","artistName":"Someone Else","albumName":"x","duration":213.0,"instrumental":false,"plainLyrics":"x","syncedLyrics":null},
+{"id":3,"trackName":"Never Gonna Give You Up","artistName":"Rick Astley","albumName":"Whenever","duration":214.0,"instrumental":false,"plainLyrics":"plain only","syncedLyrics":null},
+{"id":4,"trackName":"Never Gonna Give You Up","artistName":"Rick Astley","albumName":"Whenever","duration":212.4,"instrumental":false,"plainLyrics":"plain","syncedLyrics":"[00:01.00] synced line"},
+{"id":5,"trackName":"Never Gonna Give You Up","artistName":"Rick Astley","albumName":"Whenever","duration":213.0,"instrumental":true,"plainLyrics":null,"syncedLyrics":null}
+]

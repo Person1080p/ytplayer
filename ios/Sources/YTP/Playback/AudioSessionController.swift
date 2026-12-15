@@ -4,7 +4,7 @@ import Foundation
 import UIKit
 import YTPPlayback
 
-/// `AVAudioSession`: category `.playback` / mode `.default`, activated on the first play; interruptions (pause on
+/// `AVAudioSession`: category `.playback` / mode `.default` / route sharing `.longFormAudio`, activated on the first play; interruptions (pause on
 /// begin, resume on end only with `.shouldResume`), route changes (pause when headphones go away), media services
 /// reset (rebuild the player and reload at the same position) (spec-playback 1.10). The session is never deactivated
 /// by the app (not between tracks, not on pause): only the system does that, for an interruption.
@@ -23,9 +23,18 @@ final class AudioSessionController {
         guard !configured else { return }
         configured = true
         do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
+            // Long-form audio (music): AirPlay 2 routing, so the song goes to a HomePod / Apple TV / multi-room group
+            // with YTP shown as the Now Playing app there, and the route picker offers the long-form routes. The
+            // audio is still rendered on the phone (resource loader, cache, files all work over AirPlay). This
+            // policy takes no options, which this session never used anyway.
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
         } catch {
-            print("[warn] audio session category: \(error)")
+            print("[warn] audio session category (long-form): \(error)")
+            do {
+                try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
+            } catch {
+                print("[warn] audio session category: \(error)")
+            }
         }
         let nc = NotificationCenter.default
         let session = AVAudioSession.sharedInstance()

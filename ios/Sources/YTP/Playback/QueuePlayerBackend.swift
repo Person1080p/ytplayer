@@ -30,6 +30,10 @@ final class QueuePlayerBackend: PlaybackBackend {
     init() {
         player.automaticallyWaitsToMinimizeStalling = true
         player.actionAtItemEnd = .advance
+        // Audio only: never hand an item's URL to an AirPlay receiver ("external playback" is the AirPlay video mode;
+        // a receiver couldn't open `ytpaudio://` or file URLs anyway). AirPlay 2 gets the audio rendered here,
+        // through the long-form audio route (`AudioSessionController`).
+        player.allowsExternalPlayback = false
         chaser.onCompleted = { [weak self] t in
             guard let self, let g = self.currentGeneration else { return }
             self.onEvent?(.seekCompleted(generation: g, target: t))

@@ -95,7 +95,7 @@ struct MiniPlayerContent: View {
         let track = item.track
         HStack(spacing: compact ? 8 : 11) {
             CoverView(src: track.thumbnail, size: compact ? 30 : 42, videoId: track.videoId,
-                      radius: compact ? 6 : NowPlayingFlight.miniRadius, crossfade: true)
+                      radius: compact ? 6 : NowPlayingFlight.miniRadius, crossfade: true, track: track)
                 .shadow(color: .black.opacity(0.25), radius: 4, y: 2)
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
                     if reportsCover { panel.miniCover = frame }

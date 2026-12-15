@@ -36,6 +36,20 @@ public protocol YouTubeMusicAPI: Sendable {
     func likedSongs(limit: Int) async throws -> [Track]
     /// YouTube watch-history ping for a recorded play (spec-server 2.9). Requires the signed-in main profile.
     func addToHistory(videoId: String) async throws
+    /// Plain-text lyrics from the `next` response's lyrics tab (`MPLY…` browseId) and a `browse`. nil when the song has none.
+    /// Goes through the governor at the caller's priority (foreground by default). Default: nil.
+    func lyrics(videoId: String) async throws -> YouTubeLyrics?
+}
+
+public extension YouTubeMusicAPI {
+    func lyrics(videoId: String) async throws -> YouTubeLyrics? { nil }
+}
+
+/// Plain lyrics from YouTube Music; `source` is the footer line ("Source: LyricFind").
+public struct YouTubeLyrics: Codable, Hashable, Sendable {
+    public var text: String
+    public var source: String?
+    public init(text: String, source: String? = nil) { self.text = text; self.source = source }
 }
 
 /// Google sign-in for YouTube Music (spec-server 3; the WKWebView itself is UI, agent D).

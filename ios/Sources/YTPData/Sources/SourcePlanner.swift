@@ -146,7 +146,20 @@ public final class ArtworkResolver: ArtworkResolving, @unchecked Sendable {
     private let lock = NSLock()
     private var folderArt: URL?
 
-    public init(settings: any KeyValueStore, secrets: any SecretStore) { self.settings = settings; self.secrets = secrets }
+    /// Album-cover lookup behind the thumbnail (nil in tests that only need the pseudo URLs).
+    public let service: ArtworkService?
+
+    public init(settings: any KeyValueStore, secrets: any SecretStore, service: ArtworkService? = nil) {
+        self.settings = settings; self.secrets = secrets; self.service = service
+    }
+
+    /// The looked-up cover for a track if one is already cached (instant), else nil: show the thumbnail.
+    public func cachedCover(for track: Track) -> String? { service?.cached(for: track) }
+
+    /// Looks the cover up (cache, then the provider walk). nil = keep the thumbnail.
+    public func betterCover(for track: Track) async -> String? { await service?.resolve(track) }
+
+    public func prefetchCover(_ track: Track) { service?.prefetch(track) }
 
     /// Where agent B's scanner writes `<id>.jpg` cover files for `ytp-folder://<id>` (optional wiring).
     public func setFolderArtDirectory(_ url: URL?) { lock.withLock { folderArt = url } }

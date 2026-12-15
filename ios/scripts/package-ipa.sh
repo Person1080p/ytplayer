@@ -8,6 +8,7 @@
 #   - BeeWare Python-Apple-support (Python.xcframework + stdlib for iOS)
 #   - yt-dlp's pure-Python zipapp release
 #   - certifi (CA bundle; the iOS CPython has no trust store of its own)
+#   - Google Cast iOS SDK (GoogleCast.framework, dynamic; dlopen'ed by the app for Chromecast, docs/toolchain.md "Google Cast")
 # The repack itself is scripts/repack_ipa.py (deterministic: sorted entries, fixed timestamps).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -21,6 +22,11 @@ YTDLP_SHA="e8665ed64d6b9172773e812f891fb707a0cb1ee8d9ef4fc1acb00cabee4c5256"
 CERTIFI_FILE="certifi-2026.11.20-py3-none-any.whl"
 CERTIFI_URL="https://files.pythonhosted.org/packages/6d/39/5eec3296860b94ac20bb8ed807725b88f6adfab3f343df592afd975f5f86/$CERTIFI_FILE"
 CERTIFI_SHA="7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f"
+# Google's own download (the dynamic xcframework build); use is under the Google APIs ToS + Cast SDK Additional
+# Developer Terms. The Default Media Receiver needs no Google developer registration.
+CAST_VERSION="4.8.6"
+CAST_FILE="GoogleCastSDK-ios-${CAST_VERSION}_dynamic.zip"
+CAST_SHA="55f6c21291a1315c68063f07e7d76225564bff70f2fd38caad135c71d66eb310"
 
 VENDOR=.build-vendor
 mkdir -p "$VENDOR"
@@ -37,6 +43,7 @@ fetch() { # url sha256 dest
 fetch "https://github.com/beeware/Python-Apple-support/releases/download/$PY_SUPPORT_TAG/$PY_SUPPORT_FILE" "$PY_SUPPORT_SHA" "$VENDOR/$PY_SUPPORT_FILE"
 fetch "https://github.com/yt-dlp/yt-dlp/releases/download/$YTDLP_VERSION/yt-dlp" "$YTDLP_SHA" "$VENDOR/yt-dlp-$YTDLP_VERSION.zip"
 fetch "$CERTIFI_URL" "$CERTIFI_SHA" "$VENDOR/$CERTIFI_FILE"
+fetch "https://dl.google.com/dl/chromecast/sdk/ios/$CAST_FILE" "$CAST_SHA" "$VENDOR/$CAST_FILE"
 
 PAS="$VENDOR/python-$PY_SUPPORT_TAG"
 if [[ ! -f "$PAS/.ok" ]]; then
@@ -44,6 +51,15 @@ if [[ ! -f "$PAS/.ok" ]]; then
   tar -xzf "$VENDOR/$PY_SUPPORT_FILE" -C "$PAS" Python.xcframework
   touch "$PAS/.ok"
 fi
+
+CAST="$VENDOR/googlecast-$CAST_VERSION"
+if [[ ! -f "$CAST/.ok" ]]; then
+  rm -rf "$CAST"; mkdir -p "$CAST"
+  python3 -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$VENDOR/$CAST_FILE" "$CAST"
+  touch "$CAST/.ok"
+fi
+CAST_FW=$(find "$CAST" -path '*GoogleCast.xcframework/ios-arm64/GoogleCast.framework' -type d | head -1)
+[[ -n "$CAST_FW" ]] || { echo "GoogleCast.framework (ios-arm64) not found in $CAST_FILE"; exit 1; }
 
 if [[ "${1:-}" != "--no-build" ]]; then
   rm -rf xtool/YTP.app xtool/YTP.ipa
@@ -73,6 +89,7 @@ PY=$(command -v python3.13 || command -v python3)
   --xcframework "$PAS/Python.xcframework" \
   --ytdlp "$VENDOR/yt-dlp-$YTDLP_VERSION.zip" \
   --certifi "$VENDOR/$CERTIFI_FILE" \
+  --cast-framework "$CAST_FW" \
   --app-src Python/app \
   --bundle-id "$BUNDLE_ID" \
   --short-version "1.0.$BUILD" \

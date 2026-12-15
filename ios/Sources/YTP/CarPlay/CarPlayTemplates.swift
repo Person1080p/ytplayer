@@ -132,7 +132,7 @@ final class CarPlayController {
         case .playlist, .album:
             let row = CPListItem(text: item.title, detailText: item.subtitle)
             row.accessoryType = .disclosureIndicator
-            loadImage(item.thumbnail, into: row)
+            loadImage(item.thumbnail, into: row, track: item.track)
             let id = item.playlistId ?? item.browseId
             row.handler = { [weak self] _, done in
                 MainActor.assumeIsolated {
@@ -145,7 +145,7 @@ final class CarPlayController {
         case .artist:
             let row = CPListItem(text: item.title, detailText: item.subtitle)
             row.accessoryType = .disclosureIndicator
-            loadImage(item.thumbnail, into: row)
+            loadImage(item.thumbnail, into: row, track: item.track)
             let id = item.browseId
             row.handler = { [weak self] _, done in
                 MainActor.assumeIsolated {
@@ -277,7 +277,7 @@ final class CarPlayController {
     private func queueRow(_ track: Track, index: Int) -> CPListItem {
         let row = CPListItem(text: track.title, detailText: track.artist)
         row.userInfo = "queue"
-        loadImage(track.thumbnail, into: row)
+        loadImage(track.thumbnail, into: row, track: track)
         row.handler = { [weak self] _, done in
             MainActor.assumeIsolated {
                 guard let self else { done(); return }
@@ -302,7 +302,7 @@ final class CarPlayController {
     private func trackRow(_ track: Track, action: @escaping @MainActor () -> Void) -> CPListItem {
         let row = CPListItem(text: track.title, detailText: [track.artist, track.album].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
         row.isPlaying = player.queue.current?.track.videoId == track.videoId
-        loadImage(track.thumbnail, into: row)
+        loadImage(track.thumbnail, into: row, track: track)
         row.handler = { _, done in
             MainActor.assumeIsolated {
                 action()
@@ -376,12 +376,17 @@ final class CarPlayController {
         interface.presentTemplate(alert, animated: true, completion: nil)
     }
 
-    private func loadImage(_ thumbnail: String?, into row: CPListItem) {
-        guard let thumbnail else { return }
+    private func loadImage(_ thumbnail: String?, into row: CPListItem, track: Track? = nil) {
         let artwork = env.data.artwork
         Task { [weak row] in
-            guard let url = await artwork.url(for: thumbnail), let image = await ImageCache.shared.image(for: url) else { return }
-            row?.setImage(image)
+            if let thumbnail, let url = await artwork.url(for: thumbnail), let image = await ImageCache.shared.image(for: url) {
+                row?.setImage(image)
+            }
+            // Then the album cover from the Artwork sources, when one is found.
+            if let track, let cover = await artwork.betterCover(for: track), let url = await artwork.url(for: cover),
+               let image = await ImageCache.shared.image(for: url) {
+                row?.setImage(image)
+            }
         }
     }
 }

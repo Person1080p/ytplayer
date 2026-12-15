@@ -226,7 +226,7 @@ struct LibraryView: View {
         let unmatched = isUnmatched(e)
         let active = !unmatched && player.queue.current?.track.videoId == e.track?.videoId
         return HStack(spacing: 12) {
-            CoverView(src: e.track?.thumbnail, size: 48, videoId: e.track?.videoId)
+            CoverView(src: e.track?.thumbnail, size: 48, videoId: e.track?.videoId, track: e.track)
             VStack(alignment: .leading, spacing: 2) {
                 Text(e.track?.title ?? e.title).font(.ytp(15, .medium)).lineLimit(1)
                     .foregroundStyle(active ? Theme.accent : unmatched ? Theme.text.opacity(0.65) : Theme.text)

@@ -141,6 +141,7 @@ struct PlaybackPage: View {
                            in: 0...12, step: 1).tint(Theme.accent)
                 }
             }
+            LyricsSettingsSection()
         }
         .settingsPage("Playback & quality")
     }
@@ -157,6 +158,20 @@ struct PlaybackPage: View {
             else { s += "Streaming at full quality." }
         }
         return s
+    }
+}
+
+/// Lyrics (device prefs, `UserDefaults`): the Now Playing button and synced vs plain.
+private struct LyricsSettingsSection: View {
+    @AppStorage(LyricsPrefs.showButtonKey) private var showButton = true
+    @AppStorage(LyricsPrefs.preferSyncedKey) private var preferSynced = true
+
+    var body: some View {
+        SettingsGroup("Lyrics", footer: "Lyrics come from LRCLIB, then YouTube Music. They are fetched only when the lyrics view is open.") {
+            Toggle("Show lyrics button", isOn: $showButton)
+            Toggle("Prefer synced lyrics", isOn: $preferSynced)
+        }
+        .tint(Theme.accent)
     }
 }
 

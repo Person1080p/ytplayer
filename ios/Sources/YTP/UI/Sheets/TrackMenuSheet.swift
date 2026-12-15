@@ -43,7 +43,7 @@ struct TrackMenuSheet: View {
         let liked = model.likedIDs.contains(track.videoId)
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                CoverView(src: track.thumbnail, size: 52, videoId: track.videoId)
+                CoverView(src: track.thumbnail, size: 52, videoId: track.videoId, track: track)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(track.title).font(.ytp(16, .semibold)).foregroundStyle(Theme.text).lineLimit(1)
                     Text(track.artist).font(.ytp(13)).foregroundStyle(Theme.muted).lineLimit(1)
