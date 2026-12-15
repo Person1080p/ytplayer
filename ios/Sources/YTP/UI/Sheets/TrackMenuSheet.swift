@@ -79,12 +79,13 @@ struct TrackMenuSheet: View {
         Button(action: action) {
             HStack(spacing: 14) {
                 Image(systemName: symbol).font(.system(size: 18)).foregroundStyle(tint).frame(width: 24)
+                    .contentTransition(.symbolEffect(.replace))
                 Text(title).font(.ytp(16)).foregroundStyle(Theme.text)
                 Spacer()
             }
             .padding(.vertical, 13).padding(.horizontal, 10).contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.pressScaleRow)
     }
 }
 
@@ -103,7 +104,7 @@ struct PlaylistPickerSheet: View {
             HStack(spacing: 8) {
                 TextField("New playlist name", text: $name).ytpField().submitLabel(.done).onSubmit(create)
                 Button { create() } label: { Label("Create", systemImage: "plus") }
-                    .buttonStyle(.pill(.primary)).disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || busy)
+                    .buttonStyle(.glassCapsule(prominent: true)).disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || busy)
             }
             ScrollView {
                 LazyVStack(spacing: 0) {
@@ -116,7 +117,7 @@ struct PlaylistPickerSheet: View {
                                 Spacer()
                             }
                             .padding(.vertical, 8).contentShape(Rectangle())
-                        }.buttonStyle(.plain).disabled(busy)
+                        }.buttonStyle(.pressScaleRow).disabled(busy)
                     }
                 }
             }

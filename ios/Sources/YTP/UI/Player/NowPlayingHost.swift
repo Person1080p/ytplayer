@@ -15,6 +15,9 @@ final class NowPlayingPanel {
     @ObservationIgnored var height: Double = 2000
     /// Decided on the first movement of each drag: true = vertical (moves the panel), false = horizontal.
     @ObservationIgnored private var vertical: Bool?
+    /// The on-screen mini player's cover (global), where the Now Playing artwork flies from and back to
+    /// (`ArtworkFlightEffect`). Reported by the mini player; changes only when the mini player moves.
+    var miniCover: CGRect?
 
     static let toggleAnimation = Animation.spring(response: 0.38, dampingFraction: 0.88)
 
@@ -68,6 +71,15 @@ final class NowPlayingPanel {
         vertical = nil
         dragY = nil
     }
+
+    /// Test hook for scripts/mac-sim-run.sh (`--panel F`): holds the panel `fraction` open as if a finger were
+    /// dragging it, so a screenshot can show the artwork flight mid-way. Inert unless `-ytpPanelFraction` is passed.
+    func holdForScreenshot() async {
+        let fraction = UserDefaults.standard.double(forKey: "ytpPanelFraction")
+        guard fraction > 0 else { return }
+        try? await Task.sleep(for: .seconds(4))
+        dragY = height * (1 - min(1, fraction))
+    }
 }
 
 /// Attaches the panel drag to a view. Measured in the global space, so the translation stays stable while the
@@ -118,6 +130,8 @@ struct NowPlayingHost: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Full screen height (safe areas included): the closed offset that moves the panel entirely off screen.
     @State private var screenHeight: Double = 2000
+    /// The panel's layout frame (global, inside the safe area), for the artwork flight.
+    @State private var panelFrame: CGRect = .zero
 
     var body: some View {
         let h = screenHeight
@@ -128,6 +142,9 @@ struct NowPlayingHost: View {
             if let item = player.queue.current {
                 NowPlayingView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .coordinateSpace(.named(NowPlayingFlight.space))
+                    .environment(\.nowPlayingFlight, NowPlayingFlight(offset: y, height: h, panel: panelFrame,
+                                                                     miniCover: panel.miniCover, reduceMotion: reduceMotion))
                     .background { background(item.track, radius: min(40, (1 - p) * 240)) }
                     .scaleEffect(reduceMotion ? 1 : 1 - 0.08 * (1 - p), anchor: .top)
                     .offset(y: reduceMotion ? 0 : y)
@@ -135,6 +152,7 @@ struct NowPlayingHost: View {
                     .accessibilityHidden(!model.nowPlayingOpen)
             }
         }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { panelFrame = $0 }
         // Touches pass through while closed, including during a mini-player drag and the closing spring.
         .allowsHitTesting(model.nowPlayingOpen)
         .ignoresSafeArea(.keyboard)
@@ -147,6 +165,7 @@ struct NowPlayingHost: View {
             .ignoresSafeArea()
         }
         .preferredColorScheme(.dark)
+        .task { await panel.holdForScreenshot() }
         .onChange(of: player.queue.current == nil) { _, none in
             if none { model.nowPlayingOpen = false; panel.reset() }
         }

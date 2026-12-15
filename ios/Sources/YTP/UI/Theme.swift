@@ -42,7 +42,10 @@ extension Font {
 
 enum Metrics {
     static let page: CGFloat = 14
-    static let miniHeight: CGFloat = 64
+    /// Height of the floating glass mini player (iOS 17 - 26.0); `MiniPlayerClearance` reserves this + 12.
+    static let miniHeight: CGFloat = 60
+    /// Approximate height of the iOS 26 tab bar accessory (system-sized; used only to place the toast).
+    static let accessoryHeight: CGFloat = 48
 }
 
 /// h1 / h2 / caption text styles.
@@ -214,6 +217,27 @@ extension View {
     func pageList() -> some View {
         self.listStyle(.plain).scrollContentBackground(.hidden).background(Theme.bg)
     }
+
+    /// Hides a list's own background; before iOS 26 also paints the page colour (the glass sheet shows through on 26).
+    @ViewBuilder
+    func sheetListBackground() -> some View {
+        if #available(iOS 26.0, *) {
+            self.scrollContentBackground(.hidden)
+        } else {
+            self.scrollContentBackground(.hidden).background(Theme.bg)
+        }
+    }
+
+    /// A plain list inside a sheet: no painted background on iOS 26 so the system glass sheet shows through;
+    /// the opaque page colour before.
+    @ViewBuilder
+    func sheetList() -> some View {
+        if #available(iOS 26.0, *) {
+            self.listStyle(.plain).scrollContentBackground(.hidden)
+        } else {
+            self.pageList()
+        }
+    }
 }
 
 struct Spinner: View {
@@ -248,21 +272,20 @@ struct SwitchRow: View {
 struct SegmentedTabs<ID: Hashable>: View {
     let items: [(id: ID, label: String)]
     @Binding var selection: ID
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 0) {
-                ForEach(items, id: \.id) { item in
-                    Button { selection = item.id } label: {
-                        Text(item.label).font(.ytp(14, .medium))
-                            .foregroundStyle(selection == item.id ? Theme.text : Theme.muted)
-                            .padding(.vertical, 6).padding(.horizontal, 14)
-                            .background(Capsule().fill(selection == item.id ? Theme.bg3 : .clear))
+            GlassGroup(spacing: 8) {
+                HStack(spacing: 8) {
+                    ForEach(items, id: \.id) { item in
+                        Button { withAnimation(Motion.resolved(Motion.snappy, reduceMotion: reduceMotion)) { selection = item.id } } label: {
+                            GlassChip(item.label, selected: selection == item.id)
+                        }
+                        .buttonStyle(.pressScale)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(selection == item.id ? .isSelected : [])
                 }
+                .padding(.vertical, 2)
             }
-            .padding(3).background(Capsule().fill(Theme.bg2))
         }
     }
 }

@@ -54,6 +54,7 @@ struct SearchView: View {
             }
             .padding(.horizontal, Metrics.page).padding(.bottom, 24)
             // Fill the screen so empty space is tappable; row buttons and links still take their own taps first.
+            .motion(Motion.fade, value: loading)
             .frame(maxWidth: .infinity, minHeight: UIScreen.main.bounds.height * 0.75, alignment: .topLeading)
             .contentShape(Rectangle())
             .onTapGesture { focused = false }
@@ -87,8 +88,9 @@ struct SearchView: View {
             }
         }
         .padding(.vertical, 11).padding(.horizontal, 16)
-        .background(Capsule().fill(Theme.bg2))
-        .overlay(Capsule().stroke(focused ? Theme.accent : Theme.line, lineWidth: 1))
+        .glassSurface(Capsule(), interactive: true)
+        .overlay(Capsule().stroke(Theme.accent.opacity(focused ? 0.9 : 0), lineWidth: 1.5).allowsHitTesting(false))
+        .motion(Motion.snappy, value: focused)
     }
 
     /// Enter on a video link plays it with radio.
@@ -120,21 +122,21 @@ struct SearchView: View {
                     Spacer()
                     Button("Clear") { clearRecents() }.buttonStyle(LinkButtonStyle())
                 }
-                ForEach(recents, id: \.self) { r in
-                    Button { query = r; focused = false } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "clock.arrow.circlepath").foregroundStyle(Theme.muted)
-                            Text(r).font(.ytp(16)).foregroundStyle(Theme.text).lineLimit(1)
-                            Spacer(minLength: 0)
-                        }.padding(.vertical, 6).contentShape(Rectangle())
-                    }.buttonStyle(.plain)
+                GlassGroup(spacing: 8) {
+                    FlowRow {
+                        ForEach(recents, id: \.self) { r in
+                            Button { query = r; focused = false } label: {
+                                GlassChip(r, systemImage: "clock.arrow.circlepath")
+                            }.buttonStyle(.pressScale)
+                        }
+                    }
                 }
             }
         } else if link != nil {
             linkContent
         } else {
             if let notice { Notice(notice) }
-            if loading && results == nil && folderSongs.isEmpty { Spinner() }
+            if results == nil && folderSongs.isEmpty && failure == nil { SkeletonRows(count: 7) }
             if let f = failure, folderSongs.isEmpty {
                 if f.offline { MutedText("You appear to be offline.", size: 14) } else { ErrorLine(f.message) }
             }
@@ -149,7 +151,7 @@ struct SearchView: View {
     }
 
     @ViewBuilder private var linkContent: some View {
-        if linkLoading { Spinner() }
+        if linkLoading { SkeletonRows(count: 1) }
         if let t = linkTrack {
             topResult(HomeItem(kind: .song, title: t.title, subtitle: t.artist, thumbnail: t.thumbnail, videoId: t.videoId, track: t),
                       heading: "From the link")
@@ -216,7 +218,7 @@ struct SearchView: View {
         .background(RoundedRectangle(cornerRadius: 14).fill(Theme.bg2))
         return Group {
             if let route = itemRoute(item) {
-                NavigationLink(value: route) { inner }.buttonStyle(.plain)
+                NavigationLink(value: route) { inner }.buttonStyle(.pressScale)
             } else {
                 inner.pressMenu(track: item.track) { focused = false; if let t = item.track { Task { await player.playRadio(from: t) } } }
             }

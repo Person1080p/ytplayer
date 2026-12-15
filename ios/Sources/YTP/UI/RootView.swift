@@ -9,6 +9,7 @@ struct RootView: View {
     @Environment(PlayerEngine.self) private var player
     /// Live Now Playing drag, shared by the mini player and the host; only the host re-renders per drag frame.
     @State private var nowPlayingPanel = NowPlayingPanel()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         @Bindable var model = model
@@ -25,9 +26,8 @@ struct RootView: View {
                 .tabItem { Label("Settings", systemImage: "gearshape") }.tag(AppModel.Tab.settings)
         }
         .tint(Theme.accent)
-        .toolbarBackground(Theme.tabBar.opacity(0.96), for: .tabBar)
-        .toolbarBackground(.visible, for: .tabBar)
-        .toolbarColorScheme(.dark, for: .tabBar)
+        .modifier(SystemMiniPlayerAccessory())
+        .ytpTabBarChrome()
         .background(Theme.bg.ignoresSafeArea())
         .overlay { NowPlayingHost() }
         .environment(nowPlayingPanel)
@@ -52,21 +52,41 @@ struct RootView: View {
                 .modifier(MiniPlayerClearance())
                 .routeDestinations()
         }
-        // The mini player floats above the tab bar. A `.safeAreaInset` on the NavigationStack did not reach the
-        // scroll views on device (Home's last row and the artist bio stayed under the bar), so instead every page,
-        // root and pushed, reserves the room itself via `MiniPlayerClearance`.
-        .overlay(alignment: .bottom) { MiniPlayerBar() }
+        .modifier(TabCrossFade(selected: model.tab == tab))
+        // Before iOS 26.1 the mini player floats above the tab bar. A `.safeAreaInset` on the NavigationStack did
+        // not reach the scroll views on device (Home's last row and the artist bio stayed under the bar), so instead
+        // every page, root and pushed, reserves the room itself via `MiniPlayerClearance`. On iOS 26.1+ it is the
+        // system tab bar accessory (see `SystemMiniPlayerAccessory`), which the system makes room for.
+        .overlay(alignment: .bottom) {
+            if !MiniPlayerHost.usesSystemAccessory { MiniPlayerBar(active: model.tab == tab) }
+        }
+        .animation(Motion.resolved(Motion.smooth, reduceMotion: reduceMotion), value: player.queue.current == nil)
         .id(model.profileGeneration)
     }
 }
 
 /// Empty room at the bottom of a page for the floating mini player (its height plus its bottom padding and a gap),
-/// only while something is loaded. Applied inside the NavigationStack to every root and pushed page.
+/// only while something is loaded. Applied inside the NavigationStack to every root and pushed page. Nothing on
+/// iOS 26.1+, where the mini player is the system tab bar accessory and the system insets the pages for it.
 struct MiniPlayerClearance: ViewModifier {
     @Environment(PlayerEngine.self) private var player
     func body(content: Content) -> some View {
         content.safeAreaInset(edge: .bottom, spacing: 0) {
-            if player.queue.current != nil { Color.clear.frame(height: Metrics.miniHeight + 12) }
+            if player.queue.current != nil, !MiniPlayerHost.usesSystemAccessory {
+                Color.clear.frame(height: Metrics.miniHeight + 12)
+            }
+        }
+    }
+}
+
+/// iOS 26.1+: the mini player as the system tab bar accessory, shown only while something is loaded.
+private struct SystemMiniPlayerAccessory: ViewModifier {
+    @Environment(PlayerEngine.self) private var player
+    func body(content: Content) -> some View {
+        if #available(iOS 26.1, *) {
+            content.tabViewBottomAccessory(isEnabled: player.queue.current != nil) { MiniPlayerAccessory() }
+        } else {
+            content
         }
     }
 }
@@ -79,26 +99,39 @@ private struct TabStatusBarBackdrop: ViewModifier {
     }
 }
 
+/// The toast: a glass capsule above the mini player (or near the top while Now Playing is open, so it never covers
+/// the transport controls). Springs up from below / down from above; a fade under Reduce Motion.
 struct ToastView: View {
     @Environment(AppModel.self) private var model
     @Environment(PlayerEngine.self) private var player
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let top = model.nowPlayingOpen
         ZStack {
             if let toast = model.toast {
                 Text(toast)
-                    .font(.ytp(15, .medium)).foregroundStyle(Theme.bg).multilineTextAlignment(.center)
-                    .padding(.vertical, 10).padding(.horizontal, 18)
-                    .background(Capsule().fill(Theme.text))
+                    .font(.ytp(15, .semibold)).foregroundStyle(Theme.text).multilineTextAlignment(.center)
+                    .padding(.vertical, 12).padding(.horizontal, 20)
+                    .glassSurface(Capsule())
                     .frame(maxWidth: UIScreen.main.bounds.width * 0.9)
-                    .padding(.bottom, 49 + (player.queue.current != nil ? Metrics.miniHeight + 6 : 0) + 18)
-                    .transition(.opacity)
+                    .padding(top ? .top : .bottom, top ? 58 : bottomInset)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: top ? -24 : 24))
+                        .combined(with: .scale(scale: 0.9)))
                     .accessibilityAddTraits(.updatesFrequently)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: top ? .top : .bottom)
         .allowsHitTesting(false)
-        .animation(.easeOut(duration: 0.2), value: model.toast)
+        .animation(Motion.resolved(Motion.smooth, reduceMotion: reduceMotion), value: model.toast)
+    }
+
+    /// Above the tab bar and, while something is loaded, the mini player (the system accessory on iOS 26.1+).
+    private var bottomInset: CGFloat {
+        let tabBar: CGFloat = 49
+        guard player.queue.current != nil else { return tabBar + 18 }
+        if MiniPlayerHost.usesSystemAccessory { return tabBar + Metrics.accessoryHeight + 8 + 16 }
+        return tabBar + Metrics.miniHeight + 6 + 16
     }
 }
 
@@ -141,8 +174,7 @@ private struct AppSheets: ViewModifier {
                 QueueSheet()
                     .presentationDetents([.large])
                     .presentationDragIndicator(.visible)
-                    .presentationBackground(Theme.bg)
-                    .presentationCornerRadius(18)
+                    .ytpSheetBackground(Theme.bg)
                     .preferredColorScheme(.dark)
             default:
                 Group {
@@ -155,8 +187,7 @@ private struct AppSheets: ViewModifier {
                 }
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
-                .presentationBackground(Theme.bg2)
-                .presentationCornerRadius(18)
+                .ytpSheetBackground(Theme.bg2)
                 .preferredColorScheme(.dark)
             }
         }

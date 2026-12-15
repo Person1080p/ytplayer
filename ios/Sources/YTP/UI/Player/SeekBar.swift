@@ -16,6 +16,8 @@ struct SeekBar: View {
     let buffered: [ClosedRange<Double>]
     var fill: Color = Theme.text
     var showTimes = true
+    /// Glass track (Now Playing): thicker, and the bar and thumb grow while dragging.
+    var glass = false
     let onSeek: (Double) -> Void
 
     @GestureState private var drag: Double?
@@ -28,29 +30,33 @@ struct SeekBar: View {
                 let w = max(1, geo.size.width)
                 let frac = duration > 0 ? min(1, max(0, shown / duration)) : 0
                 let pressed = drag != nil
+                let barH: CGFloat = glass ? (pressed ? 12 : 6) : (pressed ? 6 : 4)
+                let thumb: CGFloat = glass ? (pressed ? 24 : 14) : 14
                 ZStack(alignment: .leading) {
-                    Capsule().fill(Theme.line).frame(height: pressed ? 6 : 4)
+                    track(height: barH)
                     ForEach(Array(buffered.enumerated()), id: \.offset) { _, r in
                         if duration > 0 {
                             let s = min(1, max(0, r.lowerBound / duration)), e = min(1, max(0, r.upperBound / duration))
-                            Capsule().fill(Theme.seekBuffered).frame(width: max(0, (e - s) * w), height: pressed ? 6 : 4)
+                            Capsule().fill(glass ? Color.white.opacity(0.22) : Theme.seekBuffered)
+                                .frame(width: max(0, (e - s) * w), height: barH)
                                 .offset(x: s * w)
                         }
                     }
-                    Capsule().fill(fill).frame(width: frac * w, height: pressed ? 6 : 4)
-                    Circle().fill(fill).frame(width: 14, height: 14)
-                        .scaleEffect(pressed ? 1.1 : 0.85)
-                        .offset(x: min(max(0, frac * w - 7), w - 14))
+                    Capsule().fill(fill).frame(width: frac * w, height: barH)
+                    Circle().fill(fill).frame(width: thumb, height: thumb)
+                        .shadow(color: .black.opacity(glass ? 0.3 : 0), radius: 4, y: 1)
+                        .scaleEffect(glass ? 1 : (pressed ? 1.1 : 0.85))
+                        .offset(x: min(max(0, frac * w - thumb / 2), w - thumb))
                     if let d = drag, duration > 0 {
                         Text(Format.time(d)).font(.ytp(12).monospacedDigit()).foregroundStyle(Theme.text)
                             .padding(.vertical, 3).padding(.horizontal, 8)
                             .background(RoundedRectangle(cornerRadius: 6).fill(Theme.bg3))
-                            .position(x: min(max(20, frac * w), w - 20), y: -8)
+                            .position(x: min(max(20, frac * w), w - 20), y: glass ? -12 : -8)
                     }
                 }
                 .frame(width: w, height: 44, alignment: .leading)
                 .contentShape(Rectangle())
-                .animation(.easeOut(duration: 0.12), value: pressed)
+                .motion(glass ? Motion.snappy : .easeOut(duration: 0.12), value: pressed)
                 .highPriorityGesture(
                     DragGesture(minimumDistance: 0)
                         .updating($drag) { value, state, _ in
@@ -92,6 +98,16 @@ struct SeekBar: View {
             onSeek(min(duration, max(0, t)))
         }
         .accessibilityAction(named: showRemaining ? "Show total length" : "Show time remaining") { showRemaining.toggle() }
+    }
+
+    /// The unplayed track: a clear-glass capsule on the glass variant, a flat line otherwise.
+    @ViewBuilder private func track(height: CGFloat) -> some View {
+        if glass {
+            Capsule().fill(Color.white.opacity(0.12)).frame(height: height)
+                .glassSurface(Capsule(), style: .clear, shadow: false)
+        } else {
+            Capsule().fill(Theme.line).frame(height: height)
+        }
     }
 
     /// The drag position while pressed, else the player's (pinned) position.

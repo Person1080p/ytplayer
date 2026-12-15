@@ -13,6 +13,7 @@ struct PlaylistDetailView: View {
     @State private var confirmDelete = false
     @State private var failure: LoadFailure?
     @FocusState private var renaming: Bool
+    @State private var reveals = RevealTracker()
 
     private var tracks: [Track] { playlist?.tracks ?? [] }
 
@@ -25,18 +26,20 @@ struct PlaylistDetailView: View {
                         TextField("Playlist name", text: $title).font(.ytp(22, .bold)).foregroundStyle(Theme.text)
                             .focused($renaming).submitLabel(.done).onSubmit { commitRename() }
                         MutedText("\(tracks.count) track\(tracks.count == 1 ? "" : "s") · tap the name to rename")
+                            .contentTransition(.numericText()).motion(Motion.smooth, value: tracks.count)
                     }
                 }
-                FlowRow {
+                GlassGroup(spacing: 8) { FlowRow {
                     PlayActions(tracks: tracks)
                     Button("Delete") { confirmDelete = true }.buttonStyle(.pill(.danger))
-                }
+                } }
                 if let f = failure, !f.offline { ErrorLine(f.message) }
             }.plainRow(top: 8, bottom: 8)
             ForEach(Array(tracks.enumerated()), id: \.offset) { i, t in
                 TrackRow(track: t, trailing: AnyView(IconButton(symbol: "xmark", label: "Remove", size: 14, tint: Theme.muted) { remove(at: i) })) {
                     Task { await player.play(tracks: tracks, startingAt: i) }
                 }
+                .revealOnce(id: "\(id)-\(i)", tracker: reveals, delay: Double(min(i, 8)) * 0.03)
                 .plainRow()
                 .deleteDisabled(true)
                 .swipeActions { Button(role: .destructive) { remove(at: i) } label: { Label("Remove", systemImage: "trash") } }

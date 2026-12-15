@@ -137,7 +137,14 @@ struct SettingsNavRow: View {
         NavigationLink(value: Route.settings(page)) {
             HStack(spacing: 12) {
                 Image(systemName: icon).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
-                    .frame(width: 28, height: 28).background(RoundedRectangle(cornerRadius: 7).fill(tint))
+                    .frame(width: 28, height: 28)
+                    .background {
+                        // Glass-tinted badge: the colour with a soft top highlight and a hairline rim.
+                        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        shape.fill(tint)
+                            .overlay(shape.fill(LinearGradient(colors: [.white.opacity(0.28), .clear], startPoint: .top, endPoint: .center)))
+                            .overlay(shape.strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
+                    }
                 Text(title).foregroundStyle(Theme.text).lineLimit(1)
                 Spacer(minLength: 8)
                 if !value.isEmpty {

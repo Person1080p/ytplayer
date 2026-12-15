@@ -4,38 +4,54 @@ import YTPCore
 
 /// Press-and-hold menu (spec-ui 3.3): 0.5 s, 10 pt tolerance, haptic. The long press swallows the touch-up,
 /// so the tap never fires after the menu opened.
+/// Shrinks a little while the finger is down (`Motion.pressScale`, or `pressScale` given), like a press-scale button.
 struct PressMenu: ViewModifier {
     let track: Track?
+    var pressScale: CGFloat = Motion.rowPressScale
     let onTap: () -> Void
     @Environment(AppModel.self) private var model
+    @State private var pressing = false
 
     func body(content: Content) -> some View {
         content
             .contentShape(Rectangle())
+            .modifier(PressedScale(pressed: pressing, scale: pressScale))
             .onTapGesture(perform: onTap)
             .onLongPressGesture(minimumDuration: 0.5, maximumDistance: 10) {
                 guard let track else { return }
                 Haptics.light()
                 model.openMenu(track)
-            }
+            } onPressingChanged: { pressing = $0 }
             .accessibilityAddTraits(.isButton)
     }
 }
 
 extension View {
-    func pressMenu(track: Track?, onTap: @escaping () -> Void) -> some View { modifier(PressMenu(track: track, onTap: onTap)) }
+    func pressMenu(track: Track?, pressScale: CGFloat = Motion.rowPressScale, onTap: @escaping () -> Void) -> some View {
+        modifier(PressMenu(track: track, pressScale: pressScale, onTap: onTap))
+    }
 }
 
 struct MoreButton: View {
     let track: Track
+    /// Puts the button in a glass circle of this size (Now Playing header).
+    var glassDiameter: CGFloat?
     @Environment(AppModel.self) private var model
     var body: some View {
-        Button { model.openMenu(track) } label: {
-            Image(systemName: "ellipsis").font(.system(size: 17, weight: .semibold)).rotationEffect(.degrees(90))
-                .foregroundStyle(Theme.muted).frame(width: 40, height: 40).contentShape(Circle())
+        if let d = glassDiameter {
+            Button { model.openMenu(track) } label: {
+                Image(systemName: "ellipsis").font(.system(size: 16, weight: .bold))
+            }
+            .buttonStyle(.glassCircle(d, style: .clear))
+            .accessibilityLabel("More")
+        } else {
+            Button { model.openMenu(track) } label: {
+                Image(systemName: "ellipsis").font(.system(size: 17, weight: .semibold)).rotationEffect(.degrees(90))
+                    .foregroundStyle(Theme.muted).frame(width: 40, height: 40).contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("More")
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("More")
     }
 }
 

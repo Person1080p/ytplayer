@@ -77,7 +77,7 @@ struct ImportPanel: View {
         }
         .tint(Theme.accent)
         .foregroundStyle(Theme.text)
-        .scrollContentBackground(.hidden).background(Theme.bg)
+        .sheetListBackground()
         .scrollDismissesKeyboard(.interactively)
         .fileImporter(isPresented: $picking, allowedContentTypes: DocumentPicker.importTypes) { result in
             if case .success(let url) = result {

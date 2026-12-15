@@ -134,6 +134,15 @@ struct PlaylistsView: View {
         }
         .listStyle(.insetGrouped).scrollContentBackground(.hidden).background(Theme.bg)
         .scrollDismissesKeyboard(.interactively)
+        .overlay(alignment: .top) {
+            if !loaded {
+                SkeletonRows(count: 7).padding(.horizontal, Metrics.page).padding(.top, 16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .background(Theme.bg)
+                    .transition(.opacity)
+            }
+        }
+        .motion(Motion.fade, value: loaded)
         .refreshable { await load() }
     }
 
@@ -142,7 +151,7 @@ struct PlaylistsView: View {
             CoverView(src: art, size: 56, radius: 6)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.ytp(16, .medium)).foregroundStyle(Theme.text).lineLimit(1)
-                Text(sub).font(.ytp(13)).foregroundStyle(Theme.muted).lineLimit(1)
+                Text(sub).font(.ytp(13)).foregroundStyle(Theme.muted).lineLimit(1).contentTransition(.numericText())
             }
         }
         .frame(minHeight: 56)

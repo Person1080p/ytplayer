@@ -11,19 +11,33 @@ struct ArtistView: View {
     @State private var loading = true
     @State private var failure: LoadFailure?
     @State private var expanded = false
+    @State private var reveals = RevealTracker()
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 20) {
-                if loading { Spinner() }
+                if loading && page == nil { artistSkeleton }
                 if let f = failure, !f.offline { ErrorLine(f.message) }
                 if failure?.offline == true { MutedText("You appear to be offline.", size: 14) }
                 if let page { content(page) }
             }
             .padding(.horizontal, Metrics.page).padding(.bottom, 24)
         }
+        .background(alignment: .top) { HeroBackdrop(src: page?.thumbnail) }
         .navigationBarTitleDisplayMode(.inline)
+        .motion(Motion.fade, value: loading)
         .task(id: id) { await load() }
+    }
+
+    private var artistSkeleton: some View {
+        VStack(spacing: 12) {
+            SkeletonBlock(width: 190, height: 190, radius: 95)
+            SkeletonBlock(width: 180, height: 26, radius: 8)
+            SkeletonBlock(width: 120, height: 12, radius: 4)
+            SkeletonRows(count: 4)
+        }
+        .frame(maxWidth: .infinity).padding(.top, 8).shimmer()
+        .accessibilityHidden(true)
     }
 
     @ViewBuilder private func content(_ page: ArtistPage) -> some View {
@@ -31,16 +45,19 @@ struct ArtistView: View {
             CoverView(src: page.thumbnail, size: min(200, UIScreen.main.bounds.width * 0.44), round: true)
             Text(page.name).font(.ytp(32, .bold)).foregroundStyle(Theme.text).multilineTextAlignment(.center)
             if let stats = page.stats, !stats.isEmpty { MutedText(stats) }
-            FlowRow {
-                Button { Task { await player.play(tracks: page.topSongs, startingAt: 0) } } label: { Label("Play", systemImage: "play.fill") }
-                    .buttonStyle(.pill(.primary)).disabled(page.topSongs.isEmpty)
-                Button { Task { await shuffle(page) } } label: { Label("Shuffle", systemImage: "shuffle") }.buttonStyle(.pill())
-                if page.radioPlaylistId != nil {
-                    Button { Task { await radio(page) } } label: { Label("Radio", systemImage: "dot.radiowaves.left.and.right") }.buttonStyle(.pill())
+            GlassGroup(spacing: 8) {
+                FlowRow {
+                    Button { Task { await player.play(tracks: page.topSongs, startingAt: 0) } } label: { Label("Play", systemImage: "play.fill") }
+                        .buttonStyle(.glassCapsule(prominent: true)).disabled(page.topSongs.isEmpty)
+                    Button { Task { await shuffle(page) } } label: { Label("Shuffle", systemImage: "shuffle") }.buttonStyle(.glassCapsule())
+                    if page.radioPlaylistId != nil {
+                        Button { Task { await radio(page) } } label: { Label("Radio", systemImage: "dot.radiowaves.left.and.right") }.buttonStyle(.glassCapsule())
+                    }
                 }
             }
         }
         .frame(maxWidth: .infinity).padding(.top, 8)
+        .revealOnce(id: "\(id)-hero", tracker: reveals)
 
         if !page.topSongs.isEmpty {
             HStack(spacing: 8) {
@@ -143,7 +160,7 @@ struct BrowseGridView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
                 PageTitle(title ?? page?.title ?? "")
-                if loading { Spinner() }
+                if loading && page == nil { SkeletonGrid() }
                 if let f = failure, !f.offline { ErrorLine(f.message) }
                 if let page {
                     if page.items.isEmpty { MutedText("Nothing here.", size: 14) } else { CardGrid(items: page.items) }
@@ -152,6 +169,7 @@ struct BrowseGridView: View {
             .padding(.horizontal, Metrics.page).padding(.bottom, 24)
         }
         .navigationBarTitleDisplayMode(.inline)
+        .motion(Motion.fade, value: loading)
         .task(id: id + (params ?? "")) {
             loading = true
             do { page = try await AppEnvironment.shared.data.music.browseGrid(id: id, params: params) } catch { failure = LoadFailure.from(error) }

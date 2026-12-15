@@ -117,12 +117,12 @@ struct LibraryView: View {
                     .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { importOpen = false } } }
             }
             .presentationDetents([.large]).presentationDragIndicator(.visible)
-            .presentationBackground(Theme.bg).presentationCornerRadius(18).preferredColorScheme(.dark)
+            .ytpSheetBackground(Theme.bg).preferredColorScheme(.dark)
         }
         .sheet(item: $matchEntry) { entry in
             MatchSheet(entry: entry) { model.libraryTick += 1 }
                 .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
-                .presentationBackground(Theme.bg2).presentationCornerRadius(18).preferredColorScheme(.dark)
+                .ytpSheetBackground(Theme.bg2).preferredColorScheme(.dark)
         }
     }
 
@@ -131,7 +131,7 @@ struct LibraryView: View {
             header.plainRow(top: 0, bottom: 8)
             ForEach(lib.recentJobs) { JobCard(job: $0).plainRow(bottom: 8) }
             if let f = lib.failure, !f.offline { ErrorLine(f.message).plainRow() }
-            if !lib.loaded { Spinner().plainRow() }
+            if !lib.loaded { SkeletonRows(count: 8).plainRow() }
             else if lib.entries.isEmpty && filtering {
                 ContentUnavailableView.search.plainRow()
             }
@@ -182,9 +182,12 @@ struct LibraryView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(subtitle).font(.ytp(12)).foregroundStyle(Theme.muted)
-            HStack(spacing: 12) {
-                bigButton("Play", "play.fill", primary: true) { Task { await player.play(tracks: playable, startingAt: 0) } }
-                bigButton("Shuffle", "shuffle", primary: false) { Task { await player.play(tracks: playable.shuffled(), startingAt: 0) } }
+                .contentTransition(.numericText()).motion(Motion.smooth, value: subtitle)
+            GlassGroup(spacing: 12) {
+                HStack(spacing: 12) {
+                    bigButton("Play", "play.fill", primary: true) { Task { await player.play(tracks: playable, startingAt: 0) } }
+                    bigButton("Shuffle", "shuffle", primary: false) { Task { await player.play(tracks: playable.shuffled(), startingAt: 0) } }
+                }
             }
         }
     }
@@ -199,12 +202,9 @@ struct LibraryView: View {
 
     private func bigButton(_ title: String, _ symbol: String, primary: Bool, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Label(title, systemImage: symbol).font(.ytp(16, .semibold))
-                .foregroundStyle(primary ? Color.white : Theme.accent)
-                .frame(maxWidth: .infinity).padding(.vertical, 12)
-                .background(RoundedRectangle(cornerRadius: 12).fill(primary ? Theme.accent : Theme.bg3))
+            Label(title, systemImage: symbol).frame(maxWidth: .infinity)
         }
-        .buttonStyle(.plain).disabled(playable.isEmpty).opacity(playable.isEmpty ? 0.4 : 1)
+        .buttonStyle(.glassCapsule(prominent: primary)).disabled(playable.isEmpty)
     }
 
     // MARK: rows

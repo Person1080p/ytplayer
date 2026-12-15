@@ -15,6 +15,8 @@ final class HomeModel {
     var moreFailed = false
     var moreError = ""
     var loadedOnce = false
+    /// Shelves that already played their entrance (fade-and-rise once, not on every scroll).
+    @ObservationIgnored let reveals = RevealTracker()
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var folderCount = -1
     @ObservationIgnored private var loadedKey: String?
@@ -241,10 +243,12 @@ struct HomeView: View {
                 // so the LazyVStack never confuses two shelves or reuses one's cached height for another.
                 ForEach(home.sections.top) { section in
                     ShelfView(title: section.shelf.title, items: section.shelf.items, rows: section.shelf.rows)
+                        .revealOnce(id: section.id, tracker: home.reveals)
                 }
                 states
                 ForEach(home.sections.feed) { section in
                     ShelfView(title: section.shelf.title, items: section.shelf.items, rows: section.shelf.rows)
+                        .revealOnce(id: section.id, tracker: home.reveals)
                 }
                 // The paging sentinel (all iOS versions): the LazyVStack realises it only when it is about to come on
                 // screen, i.e. when the end of the feed is close. Its id is the token, so after each page a fresh one
@@ -298,7 +302,7 @@ struct HomeView: View {
                 }.buttonStyle(.plain)
             }
             Button(home.loading ? "Refreshing…" : "Refresh") { Task { await home.load(refresh: true, youtubeOn: model.youtubeOn) } }
-                .buttonStyle(.pill(small: true)).disabled(home.loading)
+                .buttonStyle(.glassCapsule(small: true)).disabled(home.loading)
                 .accessibilityHint(model.youtubeOn ? "Get a fresh feed from YouTube Music" : "Build the feed again from your libraries")
         }
     }
@@ -316,7 +320,16 @@ struct HomeView: View {
                 ErrorLine(f.message).padding(.vertical, 8)
             }
         }
-        if home.loading && home.sections.all.isEmpty { Spinner() }
+        if home.loading && home.sections.all.isEmpty {
+            // Skeleton shelves while the first feed loads (shimmer; static under Reduce Motion).
+            VStack(alignment: .leading, spacing: 0) {
+                SkeletonShelf()
+                SkeletonShelf()
+            }
+            .transition(.opacity)
+            .accessibilityElement()
+            .accessibilityLabel("Loading")
+        }
     }
 
     @ViewBuilder private var footer: some View {

@@ -51,7 +51,7 @@ struct QueueView: View {
                 .plainRow(bottom: 8)
             if mode == .upNext { upNext } else { historyList }
         }
-        .pageList()
+        .sheetList()
         // Edit mode only while reordering: an always-active edit mode makes the table swallow the rows' tap gestures
         // (`TrackRow` uses onTapGesture), which killed jump-to-track.
         .environment(\.editMode, .constant(mode == .upNext && reordering ? .active : .inactive))

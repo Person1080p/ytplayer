@@ -9,6 +9,8 @@ struct CoverView: View {
     var round = false
     var videoId: String?
     var radius: CGFloat?
+    /// Cross-fade to a new image (track changes in Now Playing / the mini player) instead of swapping it at once.
+    var crossfade = false
 
     @Environment(AppModel.self) private var model
     @State private var image: UIImage?
@@ -19,6 +21,8 @@ struct CoverView: View {
             Theme.bg3
             if let image {
                 Image(uiImage: image).resizable().scaledToFill()
+                    .id(ObjectIdentifier(image))
+                    .transition(.opacity)
             } else {
                 Text("♪").font(.system(size: max(14, size * 0.4))).foregroundStyle(Theme.muted)
             }
@@ -47,7 +51,8 @@ struct CoverView: View {
         }
         guard let url else { image = nil; return }
         let img = await ImageCache.shared.image(for: url)
-        if !Task.isCancelled { image = img }
+        guard !Task.isCancelled, img !== image else { return }
+        if crossfade { withAnimation(Motion.crossfade) { image = img } } else { image = img }
     }
 }
 #endif

@@ -18,6 +18,7 @@ struct CollectionView: View {
     @State private var moreFailed = false
     @State private var linked: Bool?
     @State private var linkBusy = false
+    @State private var reveals = RevealTracker()
 
     private var isAlbum: Bool { id.hasPrefix("MPRE") }
     private var isPodcast: Bool { id.hasPrefix("MPSP") }
@@ -27,10 +28,11 @@ struct CollectionView: View {
             LazyVStack(alignment: .leading, spacing: 12) {
                 header
                 if !tracks.isEmpty { actions }
-                if loading { Spinner() }
+                if loading && tracks.isEmpty { SkeletonRows() }
                 if let f = failure, !f.offline { ErrorLine(f.message) }
                 ForEach(Array(tracks.enumerated()), id: \.offset) { i, t in
                     TrackRow(track: t) { Task { await player.play(tracks: tracks, startingAt: i) } }
+                        .revealOnce(id: "\(id)-\(i)", tracker: reveals, delay: Double(min(i, 8)) * 0.03)
                         .onAppear { if isPodcast, i >= tracks.count - 3 { Task { await more() } } }
                 }
                 if loadingMore { Spinner() }
@@ -40,7 +42,9 @@ struct CollectionView: View {
             }
             .padding(.horizontal, Metrics.page).padding(.bottom, 24)
         }
+        .background(alignment: .top) { HeroBackdrop(src: info?.thumbnail ?? tracks.first?.thumbnail) }
         .navigationBarTitleDisplayMode(.inline)
+        .motion(Motion.fade, value: loading)
         .task(id: id) { await load() }
     }
 
@@ -68,7 +72,7 @@ struct CollectionView: View {
                     Button(artist) { model.push(.artistByName(Format.firstArtist(artist))) }
                         .buttonStyle(LinkButtonStyle(color: Theme.muted)).font(.ytp(15))
                 }
-                MutedText(countText, size: 13)
+                MutedText(countText, size: 13).contentTransition(.numericText()).motion(Motion.smooth, value: tracks.count)
             }
             Spacer(minLength: 0)
         }
@@ -76,13 +80,13 @@ struct CollectionView: View {
     }
 
     private var actions: some View {
-        FlowRow {
+        GlassGroup(spacing: 8) { FlowRow {
             PlayActions(tracks: tracks)
-            Button("Save a copy") { model.openPicker(tracks) }.buttonStyle(.pill())
-            Button { toggleLink() } label: { Label(linked == true ? "Linked in Playlists" : "Link in Playlists", systemImage: "link") }
-                .buttonStyle(.pill(linked == true ? .on : .ghost)).disabled(linkBusy)
+            Button("Save a copy") { model.openPicker(tracks) }.buttonStyle(.glassCapsule())
+            Button { toggleLink() } label: { Label(linked == true ? "Linked in Playlists" : "Link in Playlists", systemImage: linked == true ? "link.circle.fill" : "link") }
+                .buttonStyle(.glassCapsule()).disabled(linkBusy)
                 .accessibilityHint("Show this on your Playlists page. It opens from YouTube Music each time, so it stays up to date.")
-        }
+        } }
     }
 
     private func load() async {

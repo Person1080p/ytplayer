@@ -7,6 +7,7 @@ import YTPCore
 struct NowPlayingView: View {
     @Environment(PlayerEngine.self) private var player
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         if let item = player.queue.current {
@@ -26,8 +27,7 @@ struct NowPlayingView: View {
                 GeometryReader { g in
                     // Fills the height the rest leaves over, so the controls never clip on short screens (SE).
                     let side = max(0, min(400, g.size.width, g.size.height))
-                    CoverView(src: track.thumbnail, size: side, videoId: track.videoId, radius: 14)
-                        .shadow(color: .black.opacity(0.5), radius: 30, y: 20)
+                    NowPlayingArtwork(track: track, side: side)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
@@ -37,13 +37,13 @@ struct NowPlayingView: View {
                 .padding(.top, 14)
                 .contentShape(Rectangle())
                 .modifier(NowPlayingDragGesture(startOpen: true))
-            SeekBar(position: snap.position, duration: snap.duration, buffered: snap.buffered) { player.seek(to: $0) }
+            SeekBar(position: snap.position, duration: snap.duration, buffered: snap.buffered, glass: true) { player.seek(to: $0) }
                 .padding(.top, 10)
-            controls(track).padding(.top, 8)
+            controls(track).padding(.top, 10)
             Button { Task { await player.playRadio(from: track) } } label: {
                 Label("Start radio from this song", systemImage: "dot.radiowaves.left.and.right")
             }
-            .buttonStyle(.pill()).padding(.top, 14)
+            .buttonStyle(.glassCapsule(small: true, style: .clear)).padding(.top, 16)
         }
         .frame(maxWidth: 520)
         .padding(.horizontal, 24)
@@ -56,68 +56,135 @@ struct NowPlayingView: View {
     private func header(_ track: Track) -> some View {
         HStack {
             Button { withAnimation(NowPlayingPanel.toggleAnimation) { model.nowPlayingOpen = false } } label: {
-                Image(systemName: "chevron.down").font(.system(size: 22, weight: .semibold)).foregroundStyle(Theme.text)
-                    .frame(width: 44, height: 44).contentShape(Rectangle())
+                Image(systemName: "chevron.down").font(.system(size: 16, weight: .bold))
             }
+            .buttonStyle(.glassCircle(40, style: .clear))
             .accessibilityLabel("Close")
             Spacer()
             Caption("Now playing")
             Spacer()
-            MoreButton(track: track).frame(width: 44)
+            MoreButton(track: track, glassDiameter: 40)
         }
     }
 
     private func meta(_ track: Track, _ snap: PlayerSnapshot) -> some View {
         VStack(spacing: 6) {
-            Text(track.title).font(.ytp(22, .bold)).foregroundStyle(Theme.text).multilineTextAlignment(.center).lineLimit(2)
-            HStack(spacing: 0) {
-                if model.youtubeOn && !track.artist.isEmpty {
-                    Button { model.goToArtist(named: track.artist) } label: { Text(track.artist) }
-                        .buttonStyle(LinkButtonStyle(color: Theme.muted)).accessibilityHint("Go to artist")
-                } else {
-                    Text(track.artist)
+            // A track change slides the old title/artist out and the new one in (a fade under Reduce Motion). The
+            // ZStack overlaps the outgoing and incoming text so the layout never jumps.
+            ZStack {
+                VStack(spacing: 6) {
+                    Text(track.title).font(.ytp(22, .bold)).foregroundStyle(Theme.text).multilineTextAlignment(.center).lineLimit(2)
+                    HStack(spacing: 0) {
+                        if model.youtubeOn && !track.artist.isEmpty {
+                            Button { model.goToArtist(named: track.artist) } label: { Text(track.artist) }
+                                .buttonStyle(LinkButtonStyle(color: Theme.muted)).accessibilityHint("Go to artist")
+                        } else {
+                            Text(track.artist)
+                        }
+                        if let album = track.album, !album.isEmpty { Text(" · \(album)") }
+                    }
+                    .font(.ytp(15)).foregroundStyle(Theme.muted).lineLimit(1)
                 }
-                if let album = track.album, !album.isEmpty { Text(" · \(album)") }
+                .id(track.videoId)
+                .transition(metaTransition)
             }
-            .font(.ytp(15)).foregroundStyle(Theme.muted).lineLimit(1)
+            .motion(Motion.smooth, value: track.videoId)
             SourceBadge(snapshot: snap).frame(minHeight: 18)
         }
         .frame(maxWidth: .infinity)
     }
 
+    private var metaTransition: AnyTransition {
+        if reduceMotion { return .opacity }
+        return .asymmetric(insertion: .opacity.combined(with: .offset(x: 36)),
+                           removal: .opacity.combined(with: .offset(x: -36)))
+    }
+
     private func controls(_ track: Track) -> some View {
-        HStack {
-            HeartButton(track: track, size: 22)
-            Spacer()
-            Button { player.previous() } label: {
-                Image(systemName: "backward.end.fill").font(.system(size: 30)).foregroundStyle(Theme.text).frame(width: 48, height: 48)
-            }.buttonStyle(.plain).accessibilityLabel("Previous")
-            Spacer()
-            PlayPauseButton(size: 72, glyph: 34, ringInset: -7, ringWidth: 3)
-            Spacer()
-            Button { player.next() } label: {
-                Image(systemName: "forward.end.fill").font(.system(size: 30)).foregroundStyle(Theme.text).frame(width: 48, height: 48)
-            }.buttonStyle(.plain).accessibilityLabel("Next")
-            Spacer()
-            // Opens the queue sheet over Now Playing (Apple Music style); the panel stays open underneath.
-            Button { model.openQueue() } label: {
-                Image(systemName: "list.bullet").font(.system(size: 22)).foregroundStyle(Theme.text)
-                    .frame(width: 44, height: 44).contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityLabel("Queue")
+        GlassGroup(spacing: 24) {
+            HStack {
+                HeartButton(track: track, size: 19, glassDiameter: 46)
+                Spacer(minLength: 4)
+                TransportButton(symbol: "backward.fill", label: "Previous", diameter: 58, glyph: 22) { player.previous() }
+                Spacer(minLength: 4)
+                PlayPauseButton(size: 76, glyph: 30, ringInset: -6, ringWidth: 3)
+                Spacer(minLength: 4)
+                TransportButton(symbol: "forward.fill", label: "Next", diameter: 58, glyph: 22) { player.next() }
+                Spacer(minLength: 4)
+                // Opens the queue sheet over Now Playing (Apple Music style); the panel stays open underneath.
+                TransportButton(symbol: "list.bullet", label: "Queue", diameter: 46, glyph: 17) { model.openQueue() }
+            }
         }
         .frame(maxWidth: 420)
     }
 }
 
-/// Blurred artwork behind Now Playing; drawn by the host inside the panel's rounded surface.
+/// The Now Playing artwork. Its natural (open) frame is measured on an empty stand-in, and the artwork itself is an
+/// overlay placed by `ArtworkFlightEffect`, so the flight's own transform never feeds back into the measurement.
+/// Shrinks a little with a closer shadow while paused and springs back on play (Apple Music); the image
+/// cross-fades at a track change.
+private struct NowPlayingArtwork: View {
+    let track: Track
+    let side: CGFloat
+    @Environment(\.nowPlayingFlight) private var flight
+    @Environment(PlayerEngine.self) private var player
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var natural: CGRect = .zero
+
+    var body: some View {
+        let paused = player.snapshot.playing ? 0.0 : 1.0
+        Color.clear
+            .frame(width: side, height: side)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(NowPlayingFlight.space)) } action: { natural = $0 }
+            .overlay {
+                CoverView(src: track.thumbnail, size: side, videoId: track.videoId, radius: 0, crossfade: true)
+                    .modifier(ArtworkFlightEffect(offset: flight.offset, paused: reduceMotion ? 0 : paused,
+                                                  flight: flight, natural: natural))
+                    .animation(Motion.bouncy.speed(0.8), value: paused)
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+/// Round glass transport button (previous / next / queue) with a bounce on every tap.
+struct TransportButton: View {
+    let symbol: String
+    let label: String
+    var diameter: CGFloat = 56
+    var glyph: CGFloat = 22
+    let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var taps = 0
+
+    var body: some View {
+        Button {
+            taps += 1
+            action()
+        } label: {
+            Image(systemName: symbol).font(.system(size: glyph, weight: .semibold))
+                .symbolEffect(.bounce, options: .speed(1.4), value: reduceMotion ? 0 : taps)
+        }
+        .buttonStyle(.glassCircle(diameter, style: .clear))
+        .accessibilityLabel(label)
+    }
+}
+
+/// Blurred artwork behind Now Playing; drawn by the host inside the panel's rounded surface. Its colours show
+/// through the glass controls; a dark gradient keeps the text legible. Cross-fades at a track change.
 struct NowPlayingBackdrop: View {
     let track: Track
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         GeometryReader { g in
-            CoverView(src: track.thumbnail, size: max(g.size.width, g.size.height), radius: 0)
-                .frame(width: g.size.width, height: g.size.height).clipped()
-                .scaleEffect(1.3).blur(radius: 60).saturation(1.4).opacity(0.35)
+            ZStack {
+                CoverView(src: track.thumbnail, size: max(g.size.width, g.size.height), radius: 0, crossfade: true)
+                    .frame(width: g.size.width, height: g.size.height).clipped()
+                    .scaleEffect(1.4).blur(radius: 70).saturation(1.7)
+                    .opacity(reduceTransparency ? 0.25 : 0.8)
+                LinearGradient(colors: [.black.opacity(0.25), .black.opacity(0.35), .black.opacity(0.65)],
+                               startPoint: .top, endPoint: .bottom)
+            }
         }
     }
 }

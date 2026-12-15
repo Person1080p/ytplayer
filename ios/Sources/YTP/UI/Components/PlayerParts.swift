@@ -37,7 +37,8 @@ struct SourceBadge: View {
     }
 }
 
-/// Play / pause button with the loading ring while `buffering && playing` (spec-ui 2.4, 5.4).
+/// Play / pause button with the loading ring while `buffering && playing` (spec-ui 2.4, 5.4): an accent-tinted
+/// glass circle; the glyph morphs between play and pause (`symbolEffect(.replace)`), with a haptic on each tap.
 struct PlayPauseButton: View {
     let size: CGFloat
     let glyph: CGFloat
@@ -45,18 +46,22 @@ struct PlayPauseButton: View {
     var ringWidth: CGFloat = 2.5
     @Environment(PlayerEngine.self) private var player
     @State private var spin = false
+    @State private var taps = 0
 
     var body: some View {
         let snap = player.snapshot
-        Button { player.toggle() } label: {
+        Button {
+            taps += 1
+            player.toggle()
+        } label: {
             ZStack {
-                Circle().fill(Theme.text)
                 Image(systemName: snap.playing ? "pause.fill" : "play.fill")
-                    .font(.system(size: glyph, weight: .bold)).foregroundStyle(Theme.bg)
+                    .font(.system(size: glyph, weight: .bold))
+                    .contentTransition(.symbolEffect(.replace))
                     .offset(x: snap.playing ? 0 : glyph * 0.06)
                 if snap.buffering && snap.playing {
                     Circle().trim(from: 0, to: 0.25)
-                        .stroke(Theme.accent, style: StrokeStyle(lineWidth: ringWidth, lineCap: .round))
+                        .stroke(Theme.text, style: StrokeStyle(lineWidth: ringWidth, lineCap: .round))
                         .padding(ringInset)
                         .rotationEffect(.degrees(spin ? 360 : 0))
                         .animation(.linear(duration: 0.8).repeatForever(autoreverses: false), value: spin)
@@ -64,26 +69,33 @@ struct PlayPauseButton: View {
                         .onDisappear { spin = false }
                 }
             }
-            .frame(width: size, height: size)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.glassCircle(size, tint: Theme.accent.opacity(0.85), foreground: .white))
+        .sensoryFeedback(.impact(weight: .medium), trigger: taps)
         .accessibilityLabel("Play/pause")
     }
 }
 
-/// Heart (spec-ui 3.6). Filled when in the library or loved on Last.fm.
+/// Heart (spec-ui 3.6). Filled when in the library or loved on Last.fm. Liking pops the heart (keyframes) with a
+/// haptic; `glassDiameter` puts it in a glass circle (Now Playing).
 struct HeartButton: View {
     let track: Track
     var size: CGFloat = 22
+    var glassDiameter: CGFloat?
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var loved: Bool?
     @State private var busy = false
+    @State private var pops = 0
+    @State private var taps = 0
 
     var body: some View {
         let liked = model.likedIDs.contains(track.videoId) || loved == true
-        Button {
+        let button = Button {
             guard !busy else { return }
             busy = true
+            taps += 1
+            if !liked && !reduceMotion { pops += 1 }
             Task {
                 let state = await model.setLiked(track, liked: !liked)
                 if let state { loved = state.lastfmLoved }
@@ -91,11 +103,28 @@ struct HeartButton: View {
             }
         } label: {
             Image(systemName: liked ? "heart.fill" : "heart")
-                .font(.system(size: size)).foregroundStyle(liked ? Theme.accent : Theme.text)
-                .frame(width: 40, height: 40).contentShape(Circle())
+                .font(.system(size: size, weight: glassDiameter == nil ? .regular : .semibold))
+                .foregroundStyle(liked ? Theme.accent : Theme.text)
+                .contentTransition(.symbolEffect(.replace))
+                .keyframeAnimator(initialValue: 1.0, trigger: pops) { view, scale in
+                    view.scaleEffect(scale)
+                } keyframes: { _ in
+                    SpringKeyframe(1.4, duration: 0.14, spring: .snappy)
+                    SpringKeyframe(0.9, duration: 0.12, spring: .snappy)
+                    SpringKeyframe(1.0, duration: 0.3, spring: .bouncy)
+                }
+                .frame(width: glassDiameter == nil ? 40 : nil, height: glassDiameter == nil ? 40 : nil)
+                .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        Group {
+            if let d = glassDiameter {
+                button.buttonStyle(.glassCircle(d, style: .clear))
+            } else {
+                button.buttonStyle(.plain)
+            }
+        }
         .disabled(busy)
+        .sensoryFeedback(.impact(weight: .light), trigger: taps)
         .accessibilityLabel(liked ? "Remove from library" : "Add to library")
         .accessibilityAddTraits(liked ? .isSelected : [])
         .task(id: track.videoId) {
@@ -115,6 +144,7 @@ struct ProfileToggle: View {
         let on = model.status.profile.active == .fresh
         HStack(spacing: 8) {
             Text("Fresh start").font(.ytp(compact ? 13 : 15, .medium)).foregroundStyle(on ? Theme.accent : Theme.text)
+                .lineLimit(1).fixedSize()
             Toggle("Fresh start", isOn: Binding(get: { on }, set: { set($0) }))
                 .labelsHidden().tint(Theme.accent).disabled(busy)
                 .scaleEffect(compact ? 0.8 : 0.9)

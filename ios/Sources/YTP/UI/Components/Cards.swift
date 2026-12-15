@@ -25,9 +25,9 @@ struct HomeCard: View {
     var body: some View {
         let isArtist = item.kind == .artist
         if let route = itemRoute(item) {
-            NavigationLink(value: route) { card(isArtist) }.buttonStyle(.plain)
+            NavigationLink(value: route) { card(isArtist) }.buttonStyle(.pressScale)
         } else {
-            card(isArtist).pressMenu(track: item.track) {
+            card(isArtist).pressMenu(track: item.track, pressScale: Motion.pressScale) {
                 if let onPlay { onPlay() } else if let t = item.track { Task { await player.playRadio(from: t) } }
             }
         }
@@ -89,6 +89,7 @@ struct ShelfView: View {
                         // Stable per-item ids (videoId / playlistId / browseId, `#n` only for real duplicates).
                         ForEach(Array(zip(items.indices, items.stableIDs)), id: \.1) { i, _ in
                             HomeCard(item: items[i], onPlay: playHandler(i))
+                                .shelfScrollTransition()
                         }
                     }
                     .fixedSize(horizontal: false, vertical: true)
@@ -142,12 +143,23 @@ struct ShelfView: View {
 }
 
 extension View {
-    /// Material band behind the status bar so scrolled content never collides with the clock/battery text.
+    /// Band behind the status bar so scrolled content never collides with the clock/battery text: on iOS 26+ a
+    /// soft fade from the page colour (like the system scroll edge effect), a material band before.
+    @ViewBuilder
     func statusBarBackdrop() -> some View {
-        overlay(alignment: .top) {
-            Color.clear.frame(height: 0)
-                .background(.ultraThinMaterial, ignoresSafeAreaEdges: .top)
-                .allowsHitTesting(false)
+        if #available(iOS 26.0, *) {
+            overlay(alignment: .top) {
+                Color.clear.frame(height: 14)
+                    .background(LinearGradient(colors: [Theme.bg, Theme.bg.opacity(0.85), Theme.bg.opacity(0)],
+                                               startPoint: .top, endPoint: .bottom), ignoresSafeAreaEdges: .top)
+                    .allowsHitTesting(false)
+            }
+        } else {
+            overlay(alignment: .top) {
+                Color.clear.frame(height: 0)
+                    .background(.ultraThinMaterial, ignoresSafeAreaEdges: .top)
+                    .allowsHitTesting(false)
+            }
         }
     }
 }
@@ -168,14 +180,14 @@ struct PlayActions: View {
     var body: some View {
         Button { Task { await player.play(tracks: tracks, startingAt: 0) } } label: {
             Label("Play", systemImage: "play.fill")
-        }.buttonStyle(.pill(.primary)).disabled(tracks.isEmpty)
+        }.buttonStyle(.glassCapsule(prominent: true)).disabled(tracks.isEmpty)
         Button { Task { await player.play(tracks: tracks.shuffled(), startingAt: 0) } } label: {
             Label("Shuffle", systemImage: "shuffle")
-        }.buttonStyle(.pill()).disabled(tracks.isEmpty)
+        }.buttonStyle(.glassCapsule()).disabled(tracks.isEmpty)
         Button {
             Task { await player.enqueue(tracks, at: .end) }
         } label: { Label("Queue all", systemImage: "list.bullet") }
-            .buttonStyle(.pill()).disabled(tracks.isEmpty)
+            .buttonStyle(.glassCapsule()).disabled(tracks.isEmpty)
     }
 }
 
