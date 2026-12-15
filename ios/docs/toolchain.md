@@ -203,3 +203,8 @@ Typical loop: `ios/scripts/mac-sim-build.sh && ios/scripts/mac-sim-run.sh --os 2
 
 ### Things the user may need to do on the Mac
 Nothing so far (Xcode first-launch checks pass; no sudo was needed). If macOS ever shows a "developer tools access" or license prompt, run `sudo xcodebuild -license accept` and `sudo xcodebuild -runFirstLaunch` once. `pkg-config` is absent, so `xcodebuild -list` prints a harmless sqlite3 pkg-config warning (iOS/macOS use the SDK's SQLite).
+
+## Binary SDK version (2026-12-15)
+- xtool's lld records the deployment target (17.0) as the SDK in the app binary's LC_BUILD_VERSION. iOS uses that field to decide whether an app gets the iOS 26+ Liquid Glass design, so device builds showed the old flat tab bar while Xcode-built simulator builds (sdk 27.0) showed glass.
+- package-ipa.sh reads the real SDK version from the darwin SDK's SDKSettings.json, and repack_ipa.py `--sdk-version` patches the main executable's LC_BUILD_VERSION `sdk` field.
+- Check with: `llvm-objdump --macho --private-headers Payload/YTP.app/YTP | grep -A4 LC_BUILD_VERSION`.

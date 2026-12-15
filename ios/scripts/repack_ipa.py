@@ -188,6 +188,30 @@ def stamp_version(app, a):
     log('stamped ' + ', '.join(f'{k}={v}' for k, v in stamps.items()))
 
 
+def patch_sdk_version(binary, version):
+    """Set the `sdk` field of LC_BUILD_VERSION (0x32) in a thin 64-bit Mach-O to `version` (X.Y[.Z])."""
+    import struct
+    parts = [int(x) for x in version.split('.')] + [0, 0]
+    encoded = (parts[0] << 16) | (parts[1] << 8) | parts[2]
+    with open(binary, 'r+b') as fh:
+        data = bytearray(fh.read())
+        magic, _cpu, _sub, _ftype, ncmds = struct.unpack_from('<IiiII', data, 0)
+        if magic != 0xFEEDFACF:
+            raise SystemExit(f'{binary}: not a thin 64-bit Mach-O (magic {magic:#x})')
+        off, found = 32, False
+        for _ in range(ncmds):
+            cmd, size = struct.unpack_from('<II', data, off)
+            if cmd == 0x32:  # LC_BUILD_VERSION: cmd, cmdsize, platform, minos, sdk, ntools
+                old = struct.unpack_from('<I', data, off + 16)[0]
+                struct.pack_into('<I', data, off + 16, encoded)
+                log(f'binary sdk {old >> 16}.{(old >> 8) & 0xff}.{old & 0xff} -> {version}')
+                found = True
+            off += size
+        if not found:
+            raise SystemExit(f'{binary}: no LC_BUILD_VERSION')
+        fh.seek(0); fh.write(data); fh.truncate()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--ipa', required=True)
@@ -201,6 +225,7 @@ def main():
     ap.add_argument('--short-version', help='CFBundleShortVersionString to stamp, e.g. 1.0.46')
     ap.add_argument('--build-number', help='CFBundleVersion to stamp; must rise with every build so installers update in place')
     ap.add_argument('--commit', help='YTPCommit shown on the Settings version line')
+    ap.add_argument('--sdk-version', help='real iOS SDK version (e.g. 27.2) to record in the app binary; xtool\'s lld writes the deployment target there, and iOS only gives apps built against SDK 26+ the Liquid Glass design')
     ap.add_argument('--built-at', type=int, help='YTPBuiltAt in epoch seconds; the commit time keeps the IPA deterministic')
     a = ap.parse_args()
 
@@ -220,6 +245,9 @@ def main():
         raise SystemExit(f'expected one .app in Payload, got {apps}')
     app = os.path.join(a.stage, 'Payload', apps[0])
     stamp_version(app, a)
+    if a.sdk_version:
+        exe = plistlib.load(open(os.path.join(app, 'Info.plist'), 'rb'))['CFBundleExecutable']
+        patch_sdk_version(os.path.join(app, exe), a.sdk_version)
 
     xc = a.xcframework
     slice_dir = os.path.join(xc, 'ios-arm64')
