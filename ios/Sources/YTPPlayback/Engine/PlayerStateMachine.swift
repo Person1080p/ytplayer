@@ -100,7 +100,7 @@ public struct PlayerStateMachine: Sendable {
     public static let boundaryLead: Double = 15
     /// A Plex/Jellyfin item that hasn't produced audio this long after it became due (its source resolved, or the
     /// gapless advance into it) falls back to the next source for that song, within the background time iOS gives.
-    public static let libraryStartTimeout: TimeInterval = 12
+    public static let libraryStartTimeout: TimeInterval = 6
     public static let warmDelay: TimeInterval = 8
     public static let failuresResetAfter: Double = 30
     /// A halted player (rate 0 without a pause) is told to play again after this long, at most `maxHaltKicks` times,

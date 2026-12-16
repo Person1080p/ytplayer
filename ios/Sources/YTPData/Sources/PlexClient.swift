@@ -156,8 +156,12 @@ public final class PlexClient: PlexService, MatchedLibrary, Sendable {
     }
 
     func rawSearch(_ query: String, limit: Int) async throws -> [LibraryItem] {
-        let req = try serverRequest("/hubs/search", query: [("query", query), ("limit", String(limit)), ("includeCollections", "0")])
-        let res = try await http.send(req)
+        try await rawSearch(query, limit: limit, via: http, timeout: 8)
+    }
+
+    func rawSearch(_ query: String, limit: Int, via transport: any HTTPTransport, timeout: Double) async throws -> [LibraryItem] {
+        let req = try serverRequest("/hubs/search", query: [("query", query), ("limit", String(limit)), ("includeCollections", "0")], timeout: timeout)
+        let res = try await transport.send(req)
         guard res.isSuccess else { throw YTPError.http(status: res.status, message: "Plex search failed (HTTP \(res.status))") }
         let v = try JSONValue.parse(res.body)
         var out: [LibraryItem] = []
@@ -165,6 +169,19 @@ public final class PlexClient: PlexService, MatchedLibrary, Sendable {
             out += (hub["Metadata"]?.arrayValue ?? []).compactMap(Self.parse)
         }
         return out
+    }
+
+    /// Lightweight artwork search on a separate HTTP transport with a short timeout (never blocks playback).
+    func artworkSearch(_ track: Track, via transport: any HTTPTransport, timeout: Double = 2.5) async throws -> (thumb: String, confidence: Double)? {
+        guard isConfigured() else { return nil }
+        let titleQ = Matching.normalize(track.title)
+        guard !titleQ.isEmpty else { return nil }
+        let hits = try await rawSearch(titleQ, limit: 15, via: transport, timeout: timeout)
+        let ranked = Matching.rankHits(hits, want: Matching.Want(track)) {
+            Matching.Candidate(title: $0.title, artist: $0.artist, albumArtist: $0.albumArtist, album: $0.album, duration: $0.duration)
+        }
+        guard let best = ranked.first, best.score >= Matching.matchThreshold, let thumb = best.hit.thumbnail else { return nil }
+        return (thumb, best.score)
     }
 
     func itemByID(_ itemId: String) async throws -> LibraryItem? {

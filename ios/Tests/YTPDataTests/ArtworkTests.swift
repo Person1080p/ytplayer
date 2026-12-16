@@ -203,6 +203,40 @@ private final class Counter: @unchecked Sendable {
         s.clearCache()
         #expect(s.cached(for: track) == nil)
     }
+
+    @Test func highPriorityJumpsAheadOfQueuedLowPriorityWork() async throws {
+        final class OrderLog: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String] = []
+            func record(_ name: String) { lock.withLock { items.append(name) } }
+            var all: [String] { lock.withLock { items } }
+        }
+        let slots = ArtworkSlots(limit: 1)
+        let log = OrderLog()
+        let hold = Task {
+            await slots.run(priority: .low) {
+                log.record("first")
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                return "first"
+            }
+        }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        let low = Task {
+            await slots.run(priority: .low) {
+                log.record("low")
+                return "low"
+            }
+        }
+        try await Task.sleep(nanoseconds: 15_000_000)
+        let high = Task {
+            await slots.run(priority: .high) {
+                log.record("high")
+                return "high"
+            }
+        }
+        _ = await (hold.value, low.value, high.value)
+        #expect(log.all == ["first", "high", "low"])
+    }
 }
 
 /// `YTP_LIVE=1 swift test --filter ArtworkLive`: three well-known albums through each real provider.

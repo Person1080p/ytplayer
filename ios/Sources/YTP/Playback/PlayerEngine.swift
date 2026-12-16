@@ -44,6 +44,7 @@ final class PlayerEngine: PlayerControlling {
     @ObservationIgnored private var listener: Task<Void, Never>?
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var preloadTask: Task<Void, Never>?
+    @ObservationIgnored private var radioTask: Task<Void, Never>?
     @ObservationIgnored private var tickTimer: Timer?
     @ObservationIgnored private var purgeTimer: Timer?
     @ObservationIgnored private var lifecycle: [NSObjectProtocol] = []
@@ -103,13 +104,13 @@ final class PlayerEngine: PlayerControlling {
         cast.playIntent = { [weak self] in self?.machine.snapshot.playing ?? false }
         cast.onFlow = { [weak self] action in self?.castFlow(action) }
         nowPlaying.betterArtworkURL = { track in
-            guard let cover = await artwork.betterCover(for: track) else { return nil }
+            guard let cover = await artwork.betterCover(for: track, priority: .high) else { return nil }
             return await artwork.url(for: cover)
         }
         nowPlaying.prefetchArtwork = { track in artwork.prefetchCover(track) }
         artwork.setFolderArtDirectory(env.paths.folderArt)
         let folder = env.folder
-        Task.detached(priority: .utility) { folder.restoreAtLaunch() }
+        Task.detached(priority: .userInitiated) { folder.restoreAtLaunch() }
 
         let device = settings.devicePrefs()
         crossfadeSetting = device.crossfadeSeconds
@@ -336,6 +337,8 @@ final class PlayerEngine: PlayerControlling {
 
     func play(tracks: [Track], startingAt index: Int) async {
         guard !tracks.isEmpty else { return }
+        radioTask?.cancel()
+        radioTask = nil
         session.activate()
         let q = await queueService.replace(tracks, index: max(0, min(index, tracks.count - 1)))
         apply(q, play: true)
@@ -343,25 +346,39 @@ final class PlayerEngine: PlayerControlling {
 
     /// Song radio. On the song that is playing (Now Playing / CarPlay radio button, or a menu on the current row) the
     /// song keeps playing untouched (same queue item: no reload, seek, pause or Now Playing reset) and only up next is
-    /// replaced; on another song that song plays from 0 followed by its radio. The player isn't touched while the
-    /// radio is fetched, and a failed fetch leaves playback and the queue as they were.
+    /// replaced; on another song that song starts playing at once (never waiting for the YouTube radio API before
+    /// audio begins), and the radio up-next list fills in asynchronously once it arrives.
     func playRadio(from track: Track) async {
-        let wasCurrent = queue.current?.uid
+        radioTask?.cancel()
+        radioTask = nil
         let onCurrent = queue.current?.track.videoId == track.videoId
-        trace("radio", "\(track.videoId)\(onCurrent ? " (current song, keeps playing)" : "")")
-        do {
-            let q = try await queueService.startRadio(from: track)
-            if wasCurrent != nil, q.current?.uid == wasCurrent {
+        trace("radio", "\(track.videoId)\(onCurrent ? " (current song, keeps playing)" : " (playing immediately, radio in background)")")
+        if onCurrent {
+            do {
+                let q = try await queueService.startRadio(from: track)
                 apply(q)
-            } else {
-                session.activate()
-                apply(q, play: true)
+            } catch {
+                let e = YTPError.wrap(error)
+                guard e != .cancelled else { return }
+                trace("radio", "\(track.videoId) failed: \(e.message)", outcome: "error")
+                notifier.toast(e.isOffline ? "Couldn't start the radio while offline" : "Couldn't start the radio right now")
             }
-        } catch {
-            let e = YTPError.wrap(error)
-            guard e != .cancelled else { return }
-            trace("radio", "\(track.videoId) failed: \(e.message)", outcome: "error")
-            notifier.toast(e.isOffline ? "Couldn't start the radio while offline" : "Couldn't start the radio right now")
+            return
+        }
+        // Play the tapped song immediately (instant for local folder / cache), then fetch radio up-next in parallel.
+        await play(tracks: [track], startingAt: 0)
+        let queueService = self.queueService
+        radioTask = Task { [weak self] in
+            do {
+                let q = try await queueService.startRadio(from: track)
+                guard let self, !Task.isCancelled, self.queue.current?.track.videoId == track.videoId else { return }
+                self.apply(q)
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                let e = YTPError.wrap(error)
+                guard e != .cancelled else { return }
+                self.trace("radio", "\(track.videoId) up-next failed: \(e.message)", outcome: "error")
+            }
         }
     }
 
@@ -377,6 +394,8 @@ final class PlayerEngine: PlayerControlling {
     }
 
     func jump(toIndex index: Int) async {
+        radioTask?.cancel()
+        radioTask = nil
         session.activate()
         do {
             let q = try await queueService.setIndex(index)
@@ -387,6 +406,7 @@ final class PlayerEngine: PlayerControlling {
     }
 
     func reloadSource(videoId: String) async {
+        resolver.clearUnreachable()
         await resolver.invalidate(videoId: videoId)
         perform(machine.reloadSource(videoId: videoId, now: Date()))
     }
@@ -594,11 +614,17 @@ final class PlayerEngine: PlayerControlling {
         case 2: walk.resolve = ResolveOptions(startAfter: lastClient, bypassCache: true)
         default: break
         }
+        // If the state machine fell back from a silent/failed Plex or Jellyfin item, put that remote library in
+        // unreachable cooldown so consecutive songs don't each wait out another timeout.
+        for src in req.skipSources where src == .plex || src == .jellyfin {
+            resolver.markUnreachable(src)
+        }
         let resolver = self.resolver
         let factory = self.factory
         let walkOptions = walk
         // In the background a picked-folder file is copied into the app's storage first (data protection, providers).
         let stage = !foreground
+        let loadStarted = Date()
         loadTask = Task { [weak self] in
             var resolved: PlayableSource?
             do {
@@ -608,15 +634,19 @@ final class PlayerEngine: PlayerControlling {
                 let source = try await Self.playbackRequest { try await resolver.resolve(req.track, budgetKbps: budget, walk: walkOptions) }
                 try Task.checkCancellation()
                 guard let self, self.machine.generation == req.generation else { return }
-                self.trace("source", "\(req.track.videoId) gen \(req.generation): \(PlaybackTrace.describe(source))")
+                let resolveMs = Int(Date().timeIntervalSince(loadStarted) * 1000)
+                self.trace("source", "\(req.track.videoId) gen \(req.generation): \(PlaybackTrace.describe(source)) (\(resolveMs) ms)")
                 resolved = source
                 self.sendSource(source, generation: req.generation)
+                let makeStarted = Date()
                 let item = try await factory.make(source, track: req.track, uid: req.uid, budget: budget, downloadFirst: req.recovery >= 2,
                                                   stage: stage)
                 guard !Task.isCancelled, self.machine.generation == req.generation else {
                     item.release()
                     return
                 }
+                let makeMs = Int(Date().timeIntervalSince(makeStarted) * 1000)
+                if makeMs >= 50 { self.trace("item", "built \(req.track.videoId) gen \(req.generation) in \(makeMs) ms") }
                 self.currentItem = item
                 let seek = self.pendingSeek
                 self.pendingSeek = nil
@@ -817,7 +847,10 @@ final class PlayerEngine: PlayerControlling {
     }
 
     private func networkChanged(_ status: NetworkMonitor.Status) {
-        if status.interface != quality.interface { quality.interfaceChanged(to: status.interface) }
+        if status.interface != quality.interface {
+            quality.interfaceChanged(to: status.interface)
+            resolver.clearUnreachable()
+        }
         if quality.estimateKbps == nil, let initial = QualityController.initialEstimate(constrained: status.constrained, slowCellular: status.slowCellular) {
             quality = QualityController(pref: quality.pref, estimateKbps: initial, interface: status.interface)
         }
@@ -825,7 +858,10 @@ final class PlayerEngine: PlayerControlling {
         if status.online != online {
             online = status.online
             // Back online: streams waiting out the outage retry at once, then the machine resumes what waited.
-            if status.online { StreamSession.networkRestored() }
+            if status.online {
+                resolver.clearUnreachable()
+                StreamSession.networkRestored()
+            }
             perform(machine.setOnline(status.online, now: Date()))
         }
     }
@@ -844,7 +880,10 @@ final class PlayerEngine: PlayerControlling {
         machine.setCrossfade(fg ? Double(crossfadeSetting) : 0)
         if fg {
             let cache = self.cache
-            Task { await cache.purge() }
+            Task.detached(priority: .background) {
+                try? await Task.sleep(for: .seconds(4))
+                await cache.purge()
+            }
         }
     }
 

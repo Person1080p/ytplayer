@@ -44,7 +44,6 @@ public actor AudioCacheStore: AudioCacheService {
     // MARK: AudioCacheService
 
     public func stats() async -> AudioCacheStats {
-        scanIfNeeded()
         rescan()   // the user may have added or deleted files in Files
         let bytes = entries.values.reduce(Int64(0)) { $0 + $1.bytes }
         return AudioCacheStats(available: true, hours: retention.hours, files: entries.count, bytes: bytes)
@@ -219,13 +218,14 @@ public actor AudioCacheStore: AudioCacheService {
         Self.excludeFromBackup(directory)
         if let legacyDirectory { CacheMigration.migrate(from: legacyDirectory, to: directory) }
         scanPinned()
-        guard let names = try? fm.contentsOfDirectory(atPath: directory.path) else { return }
-        for name in names {
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
+        guard let urls = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { return }
+        for url in urls {
+            let name = url.lastPathComponent
             guard let id = CacheNaming.cachedId(fileName: name) else { continue }
-            let url = directory.appendingPathComponent(name)
-            guard let attrs = try? fm.attributesOfItem(atPath: url.path),
-                  let modified = attrs[.modificationDate] as? Date else { continue }
-            let bytes = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            guard let values = try? url.resourceValues(forKeys: Set(keys)),
+                  let modified = values.contentModificationDate else { continue }
+            let bytes = Int64(values.fileSize ?? 0)
             if let existing = entries[id], existing.modified >= modified { continue }
             entries[id] = Entry(url: url, modified: modified, bytes: bytes)
         }
@@ -271,12 +271,14 @@ public actor AudioCacheStore: AudioCacheService {
 
     private func scanPinned() {
         let fm = FileManager.default
-        guard let names = try? fm.contentsOfDirectory(atPath: pinnedDirectory.path) else { return }
-        for name in names {
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
+        guard let urls = try? fm.contentsOfDirectory(at: pinnedDirectory, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { return }
+        for url in urls {
+            let name = url.lastPathComponent
             guard let id = CacheNaming.cachedId(fileName: name) else { continue }
-            let url = pinnedDirectory.appendingPathComponent(name)
-            guard let attrs = try? fm.attributesOfItem(atPath: url.path), let modified = attrs[.modificationDate] as? Date else { continue }
-            pinnedEntries[id] = Entry(url: url, modified: modified, bytes: (attrs[.size] as? NSNumber)?.int64Value ?? 0)
+            guard let values = try? url.resourceValues(forKeys: Set(keys)),
+                  let modified = values.contentModificationDate else { continue }
+            pinnedEntries[id] = Entry(url: url, modified: modified, bytes: Int64(values.fileSize ?? 0))
         }
     }
 }

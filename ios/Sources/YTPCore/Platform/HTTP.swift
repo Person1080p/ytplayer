@@ -74,23 +74,49 @@ public final class URLSessionTransport: HTTPTransport, @unchecked Sendable {
     }
 
     public func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        try Task.checkCancellation()
         var r = URLRequest(url: request.url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: request.timeout)
         r.httpMethod = request.method.rawValue
         r.httpBody = request.body
         for (k, v) in request.headers { r.setValue(v, forHTTPHeaderField: k) }
         let session = self.session
-        do {
-            let (data, response): (Data, URLResponse) = try await withCheckedThrowingContinuation { cont in
-                let task = session.dataTask(with: r) { data, response, error in
-                    if let error {
-                        cont.resume(throwing: error)
-                    } else if let response {
-                        cont.resume(returning: (data ?? Data(), response))
-                    } else {
-                        cont.resume(throwing: URLError(.badServerResponse))
-                    }
+        final class TaskBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var task: URLSessionDataTask?
+            private var cancelled = false
+            func set(_ t: URLSessionDataTask) {
+                let shouldCancel: Bool = lock.withLock {
+                    task = t
+                    return cancelled
                 }
-                task.resume()
+                if shouldCancel { t.cancel() }
+            }
+            func cancel() {
+                let t: URLSessionDataTask? = lock.withLock {
+                    cancelled = true
+                    return task
+                }
+                t?.cancel()
+            }
+        }
+        let box = TaskBox()
+        do {
+            let (data, response): (Data, URLResponse) = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { cont in
+                    let task = session.dataTask(with: r) { data, response, error in
+                        if let error {
+                            cont.resume(throwing: error)
+                        } else if let response {
+                            cont.resume(returning: (data ?? Data(), response))
+                        } else {
+                            cont.resume(throwing: URLError(.badServerResponse))
+                        }
+                    }
+                    box.set(task)
+                    task.resume()
+                }
+            } onCancel: {
+                box.cancel()
             }
             try Task.checkCancellation()
             guard let http = response as? HTTPURLResponse else {

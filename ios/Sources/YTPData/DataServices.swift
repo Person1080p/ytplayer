@@ -33,7 +33,8 @@ public struct DataServices: Sendable {
     public var librarySources: [any LibrarySource] { [plex, jellyfin, folder] }
 
     public init(store: DataStore, youtube: any YouTubeMusicAPI, youtubeAuth: any YouTubeAuthService,
-                audioCache: any AudioCacheService, http: any HTTPTransport, secrets: any SecretStore,
+                audioCache: any AudioCacheService, http: any HTTPTransport, artworkHTTP: (any HTTPTransport)? = nil,
+                secrets: any SecretStore,
                 clock: any Clock = SystemClock(), random: any RandomSource = SystemRandom(),
                 changes: ChangeBroadcaster, notifier: any UserNotifying = SilentNotifier()) {
         self.store = store
@@ -67,7 +68,7 @@ public struct DataServices: Sendable {
         let pl = playlists
         reporter.artHook.set { await pl.artOnPlay(videoId: $0) }
         artwork = ArtworkResolver(settings: kv, secrets: secrets,
-                                  service: ArtworkService.standard(settings: kv, db: store.db, http: http, clock: clock, plex: plex, lastfm: lastfm))
+                                  service: ArtworkService.standard(settings: kv, db: store.db, http: http, artworkHTTP: artworkHTTP, clock: clock, plex: plex, lastfm: lastfm))
         lyrics = LyricsService(db: store.db, http: http, youtube: youtube, clock: clock)
     }
 }

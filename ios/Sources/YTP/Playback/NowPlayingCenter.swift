@@ -29,9 +29,9 @@ final class NowPlayingCenter {
     private var artworkTask: Task<Void, Never>?
     /// The thumbnail being loaded right now, so repeated updates for the same song don't restart the load.
     private var artworkLoading: String?
-    var artworkURL: (String?) async -> URL? = { _ in nil }
+    var artworkURL: @Sendable (String?) async -> URL? = { _ in nil }
     /// The album cover from the Artwork sources (nil = keep the thumbnail), and a warm-up for the next song.
-    var betterArtworkURL: (Track) async -> URL? = { _ in nil }
+    var betterArtworkURL: @Sendable (Track) async -> URL? = { _ in nil }
     var prefetchArtwork: (Track) -> Void = { _ in }
 
     /// Pushes when something the lock screen shows changed, or `force` (after a seek).
@@ -112,17 +112,26 @@ final class NowPlayingCenter {
         guard let thumb = track.thumbnail else { return }
         let resolve = artworkURL
         let better = betterArtworkURL
-        artworkTask = Task { [weak self] in
-            // The thumbnail first (instant), then the looked-up album cover replaces it.
+        artworkTask = Task.detached(priority: .utility) { [weak self] in
+            // The thumbnail first (instant), then the looked-up album cover replaces it without ever delaying audio.
             let image: UIImage?
             if let url = await resolve(thumb) { image = await ImageCache.shared.image(for: url) } else { image = nil }
-            guard let self, !Task.isCancelled, self.artworkLoading == thumb else { return }
-            if let image { self.apply(image, for: track, thumb: thumb, source: "thumbnail") }
-            if let url = await better(track), let cover = await ImageCache.shared.image(for: url),
-               !Task.isCancelled, self.artworkLoading == thumb {
-                self.apply(cover, for: track, thumb: thumb, source: "cover")
+            guard !Task.isCancelled else { return }
+            if let image {
+                await MainActor.run { [weak self] in
+                    guard let self, self.artworkLoading == thumb else { return }
+                    self.apply(image, for: track, thumb: thumb, source: "thumbnail")
+                }
             }
-            if self.artworkLoading == thumb { self.artworkLoading = nil }
+            if let url = await better(track), let cover = await ImageCache.shared.image(for: url), !Task.isCancelled {
+                await MainActor.run { [weak self] in
+                    guard let self, self.artworkLoading == thumb else { return }
+                    self.apply(cover, for: track, thumb: thumb, source: "cover")
+                }
+            }
+            await MainActor.run { [weak self] in
+                if self?.artworkLoading == thumb { self?.artworkLoading = nil }
+            }
         }
     }
 

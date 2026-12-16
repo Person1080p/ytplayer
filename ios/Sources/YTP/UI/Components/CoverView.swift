@@ -1,6 +1,7 @@
 #if os(iOS)
 import SwiftUI
 import YTPCore
+import YTPData
 
 /// Artwork with the placeholder, round variant and the "no audio" badge (spec-ui 2.5, 3.1).
 struct CoverView: View {
@@ -47,16 +48,28 @@ struct CoverView: View {
     private func load() async {
         let artwork = AppEnvironment.shared.data.artwork
         // Already looked up: go straight to the album cover, no thumbnail flash.
-        if let track, let better = artwork.cachedCover(for: track) {
+        if let track, let better = await Task.detached(priority: .userInitiated, operation: { artwork.cachedCover(for: track) }).value {
             if await show(better) { return }
         }
         guard let s = src, !s.isEmpty else {
             image = nil
-            if let track, let better = await artwork.betterCover(for: track) { _ = await show(better) }
+            if let track { await upgradeCover(for: track, artwork: artwork) }
             return
         }
         await show(s)
-        if let track, let better = await artwork.betterCover(for: track), !Task.isCancelled { _ = await show(better, upgrade: true) }
+        if let track, !Task.isCancelled { await upgradeCover(for: track, artwork: artwork) }
+    }
+
+    private func upgradeCover(for track: Track, artwork: ArtworkResolver) async {
+        let high = size >= 120
+        // Small list thumbnails settle briefly so fast scrolling doesn't flood artwork APIs.
+        if !high {
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled else { return }
+        }
+        let better = await artwork.betterCover(for: track, priority: high ? .high : .low)
+        guard !Task.isCancelled, let better else { return }
+        _ = await show(better, upgrade: true)
     }
 
     /// Loads `source` (https or pseudo URL) and shows it; false when it couldn't be fetched (an upgrade keeps the

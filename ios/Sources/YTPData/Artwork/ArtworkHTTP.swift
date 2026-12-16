@@ -34,9 +34,10 @@ struct ArtworkFetcher: Sendable {
 
     func json(_ url: URL) async throws -> JSONValue? {
         await limiter.wait()
+        try Task.checkCancellation()
         var h = headers
         h["Accept"] = "application/json"
-        let res = try await http.send(HTTPRequest(url: url, headers: h, timeout: 10))
+        let res = try await http.send(HTTPRequest(url: url, headers: h, timeout: 5))
         if res.status == 404 { return nil }
         guard res.isSuccess else { throw YTPError.http(status: res.status, message: "artwork lookup HTTP \(res.status)") }
         return try JSONValue.parse(res.body)
@@ -44,7 +45,8 @@ struct ArtworkFetcher: Sendable {
 
     func exists(_ url: URL) async -> Bool {
         await limiter.wait()
-        guard let res = try? await http.send(HTTPRequest(method: .head, url: url, headers: headers, timeout: 8)) else { return false }
+        guard !Task.isCancelled else { return false }
+        guard let res = try? await http.send(HTTPRequest(method: .head, url: url, headers: headers, timeout: 4)) else { return false }
         return res.isSuccess
     }
 }

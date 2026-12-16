@@ -157,7 +157,9 @@ public final class ArtworkResolver: ArtworkResolving, @unchecked Sendable {
     public func cachedCover(for track: Track) -> String? { service?.cached(for: track) }
 
     /// Looks the cover up (cache, then the provider walk). nil = keep the thumbnail.
-    public func betterCover(for track: Track) async -> String? { await service?.resolve(track) }
+    public func betterCover(for track: Track, priority: ArtworkPriority = .low) async -> String? {
+        await service?.resolve(track, priority: priority)
+    }
 
     public func prefetchCover(_ track: Track) { service?.prefetch(track) }
 

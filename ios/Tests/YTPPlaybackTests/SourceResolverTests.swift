@@ -218,4 +218,54 @@ final class FakeMissing: MissingAudioStore, @unchecked Sendable {
         _ = try await r.reresolveYouTube(videoId: "abcdefghijk", level: .high, startAfter: .androidVR)
         #expect(yt.invalidated == ["abcdefghijk"])
     }
+
+    @Test func slowRemoteFallsBackFastWhenLocalCopyIsReadyAndCoolsDown() async throws {
+        final class SlowLibrary: LibrarySource, @unchecked Sendable {
+            let id: LibrarySourceId = .plex
+            private let lock = NSLock()
+            private var _calls = 0
+            var calls: Int { lock.withLock { _calls } }
+            func isReady() async -> Bool { true }
+            func search(_ query: String, limit: Int) async throws -> [Track] { [] }
+            func choice(for track: Track) async throws -> LibraryChoice { LibraryChoice() }
+            func setMatch(videoId: String, itemId: String) async throws -> Track { throw YTPError.notFound("x") }
+            func clearMatch(videoId: String, mode: LibraryChoice.Mode) async throws {}
+            func findItem(for track: Track) async throws -> LibraryItem? {
+                lock.withLock { _calls += 1 }
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+                return nil
+            }
+            func stream(for item: LibraryItem, budgetKbps: Int?) async throws -> LibraryStream {
+                LibraryStream(url: URL(string: "https://plex.example/1")!, kbps: 320)
+            }
+        }
+        let dir = tempDir()
+        try Data([1, 2, 3]).write(to: dir.appendingPathComponent("Band - Song [\(track.videoId)].m4a"))
+        let slow = SlowLibrary()
+        let clock = ManualClock()
+        let cache = AudioCacheStore(directory: dir, settings: MemoryKV([SettingsKey.audioCacheHours: "3"]), clock: clock)
+        let r = PlaybackSourceResolver(planner: FakePlanner(order: [.plex, .youtube]),
+                                       libraries: [slow, FakeLibrary(.jellyfin), FakeLibrary(.local)],
+                                       folder: FakeFolder(root: nil), cache: cache, youtube: FakeYouTube(),
+                                       deferred: FakeDeferred(), missing: FakeMissing(),
+                                       libraryLegTimeout: 5, localFallbackTimeout: 0.15, remoteCooldown: 60, clock: clock)
+        let t0 = Date()
+        let first = try await r.resolve(track, budgetKbps: nil)
+        let firstElapsed = Date().timeIntervalSince(t0)
+        #expect(first.audioSource == .cache)
+        #expect(firstElapsed < 1.5, "should use the shorter localFallbackTimeout, not libraryLegTimeout")
+        #expect(slow.calls == 1)
+
+        // Second song during cooldown skips Plex immediately (0 ms, no call).
+        let t1 = Date()
+        let second = try await r.resolve(track, budgetKbps: nil)
+        #expect(second.audioSource == .cache)
+        #expect(Date().timeIntervalSince(t1) < 0.2)
+        #expect(slow.calls == 1, "Plex should stay in unreachable cooldown")
+
+        // Clearing unreachable (e.g. network change) retries Plex again.
+        r.clearUnreachable()
+        _ = try await r.resolve(track, budgetKbps: nil)
+        #expect(slow.calls == 2)
+    }
 }

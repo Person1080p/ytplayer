@@ -36,6 +36,7 @@ final class AppEnvironment {
         self.secrets = secrets
         let http = URLSessionTransport()
         self.http = http
+        let artworkHTTP = URLSessionTransport()
         let clock = SystemClock()
         let random = SystemRandom()
         let model = AppModel()
@@ -55,7 +56,7 @@ final class AppEnvironment {
                                clock: clock, random: random, changes: changes, notifier: notifier)
         audioCache = AudioCacheStore(directory: paths.audioCache, legacyDirectory: paths.legacyAudioCache, settings: store.settings, clock: clock)
         data = DataServices(store: store, youtube: youtube.api, youtubeAuth: youtube.auth, audioCache: audioCache,
-                            http: http, secrets: secrets, clock: clock, random: random, changes: changes, notifier: notifier)
+                            http: http, artworkHTTP: artworkHTTP, secrets: secrets, clock: clock, random: random, changes: changes, notifier: notifier)
         folder = FolderAccessManager(index: data.folder, settings: store.settings, artDirectory: paths.folderArt, changes: changes,
                                    documents: paths.documents)
         let resolver = PlaybackSourceResolver(planner: data.planner, libraries: data.librarySources, folder: folder,
@@ -90,10 +91,15 @@ final class AppEnvironment {
         let sync = self.sync
         syncNetwork.start { Task { await sync.trigger(.network) } }
         Task { await sync.start() }
-        Task {
-            await data.imports.failInterruptedJobs()
-            await audioCache.purge()
-            await data.reporter.retryPending()
+        // Defer non-urgent launch housekeeping so cold-start playback never queues behind cache purge or DB writes.
+        let imports = data.imports
+        let cache = audioCache
+        let reporter = data.reporter
+        Task.detached(priority: .background) {
+            try? await Task.sleep(for: .seconds(5))
+            await imports.failInterruptedJobs()
+            await cache.purge()
+            await reporter.retryPending()
         }
     }
 }

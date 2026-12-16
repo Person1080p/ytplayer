@@ -4,12 +4,17 @@ import YTPCore
 /// The device music folder as a library (index in `folder_files`, picks in `folder_picks`; spec-playback 4.2).
 /// The app's scanner (agent B, `FolderAccess`) writes the index. `stream(for:)` is not used for the folder:
 /// the engine resolves `LibraryItem.relativePath` against `FolderAccess.rootURL()`.
-public final class FolderLibrary: LibrarySource, FolderIndexStore, Sendable {
+public final class FolderLibrary: LibrarySource, FolderIndexStore, @unchecked Sendable {
     public let id: LibrarySourceId = .local
     let db: SQLiteDatabase
     let settings: any KeyValueStore
+    private let cacheLock = NSLock()
+    /// In-memory cache of playable folder rows so `findItem` doesn't full-scan SQLite on every track start.
+    private var cachedPlayable: [FolderFileRow]?
 
     public init(db: SQLiteDatabase, settings: any KeyValueStore) { self.db = db; self.settings = settings }
+
+    private func invalidateCache() { cacheLock.withLock { cachedPlayable = nil } }
 
     static let columns = "path,id,title,artist,album_artist,album,duration,codec,size,mtime,norm_title,norm_artist,cover,playable"
 
@@ -55,6 +60,7 @@ public final class FolderLibrary: LibrarySource, FolderIndexStore, Sendable {
                           r.normTitle, r.normArtist, r.cover, r.playable])
             }
         }
+        invalidateCache()
     }
 
     public func remove(paths: [String]) {
@@ -62,11 +68,13 @@ public final class FolderLibrary: LibrarySource, FolderIndexStore, Sendable {
         _ = try? db.transaction {
             for p in paths { try db.execute("DELETE FROM folder_files WHERE path=?1", [p]) }
         }
+        invalidateCache()
     }
 
     public func removeAll() {
         _ = try? db.execute("DELETE FROM folder_files")
         _ = try? db.execute("DELETE FROM folder_picks")
+        invalidateCache()
     }
 
     public func pick(for videoId: String) -> FolderPick? {
@@ -95,7 +103,12 @@ public final class FolderLibrary: LibrarySource, FolderIndexStore, Sendable {
         return ((try? db.queryOne("SELECT COUNT(*) FROM folder_files"))?[0].int ?? 0) > 0
     }
 
-    private func playableRows() -> [FolderFileRow] { rows().filter(\.playable) }
+    private func playableRows() -> [FolderFileRow] {
+        if let hit = cacheLock.withLock({ cachedPlayable }) { return hit }
+        let loaded = ((try? db.query("SELECT \(Self.columns) FROM folder_files WHERE playable=1 ORDER BY path")) ?? []).compactMap(Self.row)
+        cacheLock.withLock { cachedPlayable = loaded }
+        return loaded
+    }
 
     public func search(_ query: String, limit: Int) async throws -> [Track] {
         let nq = Matching.normalize(query)

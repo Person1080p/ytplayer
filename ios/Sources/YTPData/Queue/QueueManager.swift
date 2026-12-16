@@ -65,7 +65,19 @@ public actor QueueManager: QueueService, QueueProfileHandling {
     }
 
     public func replace(_ newTracks: [Track], index: Int) async -> Queue {
-        tracks.upsert(newTracks)
+        if newTracks.count <= 50 {
+            tracks.upsert(newTracks)
+        } else {
+            // Large lists (e.g. tapping a song in Library or shuffling Library): upsert only the immediate neighborhood
+            // synchronously so playback starts at once, and finish upserting the rest in the background.
+            let clamped = max(0, min(index, newTracks.count - 1))
+            let lo = max(0, clamped - 5)
+            let hi = min(newTracks.count - 1, clamped + 5)
+            tracks.upsert(Array(newTracks[lo...hi]))
+            let rest = Array(newTracks[..<lo]) + Array(newTracks[(hi + 1)...])
+            let store = tracks
+            Task.detached(priority: .utility) { store.upsert(rest) }
+        }
         queue.replace(newTracks, index: index, uid: { random.queueUID() })
         return commit()
     }

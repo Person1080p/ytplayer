@@ -15,10 +15,14 @@ final class FolderAccessManager: FolderAccess, @unchecked Sendable {
     let documents: URL
 
     private let lock = NSLock()
+    /// Serialises bookmark restoration so concurrent `rootURL()` calls at cold launch wait for `root` instead of
+    /// seeing `restored == true` while `root` is still nil.
+    private let restoreLock = NSLock()
     private var root: URL?
     private var restored = false
     private var current = FolderState()
     private var scanTask: Task<Void, Never>?
+    private var deferredScanTask: Task<Void, Never>?
     private var mode: FolderMode = .picked
     private static let modeKey = "folder.mode"
     /// Stored in `folder.bookmark` in the app's-folder mode (it needs none, but `FolderLibrary.isReady` looks for one).
@@ -114,6 +118,7 @@ final class FolderAccessManager: FolderAccess, @unchecked Sendable {
     }
 
     func remove() async {
+        deferredScanTask?.cancel()
         scanTask?.cancel()
         let old: URL? = lock.withLock {
             let o = root
@@ -132,21 +137,27 @@ final class FolderAccessManager: FolderAccess, @unchecked Sendable {
         publish()
     }
 
-    /// At launch: resolve the bookmark and rescan (incremental) when access is granted.
+    /// At launch: resolve the bookmark immediately so playback can open folder files right away, and defer the
+    /// incremental rescan by a few seconds so cold-start playback never contends with NSFileCoordinator or SQLite.
     func restoreAtLaunch() {
         restoreIfNeeded()
-        if lock.withLock({ current.state == .ready }) { startScan() }
+        guard lock.withLock({ current.state == .ready }) else { return }
+        deferredScanTask?.cancel()
+        deferredScanTask = Task.detached(priority: .background) { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard let self, !Task.isCancelled else { return }
+            if self.lock.withLock({ self.current.state == .ready }) { self.startScan() }
+        }
     }
 
     // MARK: internals
 
     private func restoreIfNeeded() {
-        let go: Bool = lock.withLock {
-            if restored { return false }
-            restored = true
-            return true
-        }
-        guard go else { return }
+        if lock.withLock({ restored }) { return }
+        restoreLock.lock()
+        defer { restoreLock.unlock() }
+        if lock.withLock({ restored }) { return }
+        defer { lock.withLock { restored = true } }
         guard let b64 = settings.string(SettingsKey.folderBookmark) else {
             lock.withLock { current = FolderState() }
             return
@@ -187,6 +198,7 @@ final class FolderAccessManager: FolderAccess, @unchecked Sendable {
     }
 
     private func startScan() {
+        deferredScanTask?.cancel()
         guard let root = lock.withLock({ root }) else { return }
         scanTask?.cancel()
         lock.withLock {

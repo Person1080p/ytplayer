@@ -77,13 +77,36 @@ public final class PlaybackSourceResolver: Sendable {
     /// A Plex/Jellyfin leg (lookup + stream URL) that takes longer than this counts as "can't play it right now" and
     /// the walk moves on (an unreachable server away from home must not hold every song's load past its timeout).
     let libraryLegTimeout: Double
+    /// Shorter timeout for a remote library leg when a local copy (music folder or fresh audio cache) is already ready
+    /// on disk later in the plan, so an unreachable/slow LAN server never stalls local playback.
+    let localFallbackTimeout: Double
+    /// How long a remote library (Plex/Jellyfin) that just failed or timed out is skipped when another source follows.
+    let remoteCooldown: Double
+    let clock: any Clock
+    private let reachability = RemoteReachability()
 
     public init(planner: any SourcePlanning, libraries: [any LibrarySource], folder: any FolderAccess, cache: AudioCacheStore,
                 youtube: any YouTubeStreamResolver, deferred: any DeferredResolving, missing: any MissingAudioStore,
-                libraryLegTimeout: Double = 12) {
+                libraryLegTimeout: Double = 8, localFallbackTimeout: Double = 2.5, remoteCooldown: Double = 60,
+                clock: any Clock = SystemClock()) {
         self.planner = planner; self.libraries = libraries; self.folder = folder; self.cache = cache
         self.youtube = youtube; self.deferred = deferred; self.missing = missing
         self.libraryLegTimeout = libraryLegTimeout
+        self.localFallbackTimeout = localFallbackTimeout
+        self.remoteCooldown = remoteCooldown
+        self.clock = clock
+    }
+
+    /// Marks a remote library (Plex/Jellyfin) temporarily unreachable (e.g., its stream never produced audio), so
+    /// subsequent songs with a fallback source don't each wait out another timeout.
+    public func markUnreachable(_ source: SourceId) {
+        guard source == .plex || source == .jellyfin, remoteCooldown > 0 else { return }
+        reachability.markUnreachable(source, until: clock.now().addingTimeInterval(remoteCooldown))
+    }
+
+    /// Clears unreachable backoff (network changed, source settings changed, or explicit reload).
+    public func clearUnreachable(_ source: SourceId? = nil) {
+        reachability.clear(source)
     }
 
     public static let noSourceMessage = "No audio source is on. Turn one on in Settings → Audio sources."
@@ -93,6 +116,7 @@ public final class PlaybackSourceResolver: Sendable {
         case played(PlayableSource)
         case notThere
         case failed(YTPError)
+        case timedOut
     }
 
     public func resolve(_ track: Track, budgetKbps: Int?, options: ResolveOptions = .default) async throws -> PlayableSource {
@@ -102,8 +126,34 @@ public final class PlaybackSourceResolver: Sendable {
     public func resolve(_ track: Track, budgetKbps: Int?, walk: SourceWalkOptions) async throws -> PlayableSource {
         let id = track.videoId
         let plan = await planner.plan(for: id)
+        // If a remote library (Plex/Jellyfin) sits ahead of a local source (music folder or YouTube audio cache),
+        // pre-check local availability concurrently so we know in milliseconds whether a local copy is ready and
+        // can cap the remote wait to `localFallbackTimeout` (and reuse the result without duplicating work).
+        let firstRemoteIdx = plan.firstIndex { ($0 == .plex || $0 == .jellyfin) && !walk.skipSources.contains($0) }
+        var precheckedLocal: Tried?
+        var precheckedCache: PlayableSource?
+        let hasLocalAfterRemote: Bool = {
+            guard let rIdx = firstRemoteIdx else { return false }
+            return plan[(rIdx + 1)...].contains {
+                ($0 == .local && !walk.skipLocal && !walk.skipSources.contains(.local))
+                    || ($0 == .youtube && !walk.skipCache && !walk.skipSources.contains(.youtube))
+            }
+        }()
+        if hasLocalAfterRemote {
+            let checkFolder = plan.contains(.local) && !walk.skipLocal && !walk.skipSources.contains(.local)
+            let checkCache = plan.contains(.youtube) && !walk.skipCache && !walk.skipSources.contains(.youtube)
+            async let localAttempt: Tried? = checkFolder ? libraryLeg(.local, track: track, budgetKbps: budgetKbps) : nil
+            async let cacheAttempt: PlayableSource? = checkCache ? fastCachedFile(for: id, budgetKbps: budgetKbps) : nil
+            precheckedLocal = await localAttempt
+            precheckedCache = await cacheAttempt
+        }
+        let hasReadyLocal: Bool = {
+            if case .played = precheckedLocal { return true }
+            return precheckedCache != nil
+        }()
+
         var failure: YTPError?
-        for source in plan {
+        for (idx, source) in plan.enumerated() {
             try Task.checkCancellation()
             if walk.skipSources.contains(source) {
                 // Skipped (its copy failed this session): a failure, never "not found" (the song isn't marked missing,
@@ -114,15 +164,39 @@ public final class PlaybackSourceResolver: Sendable {
             let tried: Tried
             switch source {
             case .youtube:
-                tried = await youtubeLeg(track, budgetKbps: budgetKbps, walk: walk)
+                if let cached = precheckedCache {
+                    tried = .played(cached)
+                } else {
+                    tried = await youtubeLeg(track, budgetKbps: budgetKbps, walk: walk)
+                }
             case .local:
                 if walk.skipLocal { continue }
-                tried = await libraryLeg(source, track: track, budgetKbps: budgetKbps)
+                if let local = precheckedLocal {
+                    tried = local
+                } else {
+                    tried = await libraryLeg(source, track: track, budgetKbps: budgetKbps)
+                }
             case .plex, .jellyfin:
-                let timeout = libraryLegTimeout
-                let fallback = Tried.failed(unavailable(source, id: id))
-                tried = await Self.race(seconds: timeout, timedOut: fallback) { [self] in
-                    await self.libraryLeg(source, track: track, budgetKbps: budgetKbps)
+                let hasFallbackAfter = plan[(idx + 1)...].contains { !walk.skipSources.contains($0) && !($0 == .local && walk.skipLocal) }
+                if hasFallbackAfter && reachability.isUnreachable(source, now: clock.now()) {
+                    tried = .failed(unavailable(source, id: id))
+                } else {
+                    let timeout = hasReadyLocal ? min(libraryLegTimeout, localFallbackTimeout) : libraryLegTimeout
+                    let raced = await Self.race(seconds: timeout, timedOut: Tried.timedOut) { [self] in
+                        await self.libraryLeg(source, track: track, budgetKbps: budgetKbps)
+                    }
+                    switch raced {
+                    case .timedOut:
+                        markUnreachable(source)
+                        PlaybackDiagnostics.shared.record("source", "\(source.rawValue) lookup timed out (\(String(format: "%.1f", timeout)) s); cooling down")
+                        tried = .failed(unavailable(source, id: id))
+                    case .failed(let e):
+                        if !(e == .cancelled && Task.isCancelled) { markUnreachable(source) }
+                        tried = .failed(e)
+                    case .played, .notThere:
+                        reachability.clear(source)
+                        tried = raced
+                    }
                 }
             }
             switch tried {
@@ -137,6 +211,8 @@ public final class PlaybackSourceResolver: Sendable {
                 // engine waiting for a load that would never report back.
                 if e == .cancelled && Task.isCancelled { throw e }
                 failure = e == .cancelled ? .unavailable("The audio source stopped answering") : e
+            case .timedOut:
+                failure = unavailable(source, id: id)
             }
         }
         try Task.checkCancellation()
@@ -145,6 +221,14 @@ public final class PlaybackSourceResolver: Sendable {
         if plan.isEmpty { throw YTPError.notConfigured(msg.isEmpty ? Self.noSourceMessage : msg) }
         missing.mark(id, reason: msg)
         throw YTPError.notFound(msg + Self.pickCopySuffix)
+    }
+
+    /// Checks only the on-device audio cache (zero network calls) for a known YouTube video id.
+    private func fastCachedFile(for videoId: String, budgetKbps: Int?) async -> PlayableSource? {
+        guard !MediaID.isLibraryOnlyId(videoId), !MediaID.isDeferredId(videoId) else { return nil }
+        guard let video = try? await deferred.youtubeVideoID(for: videoId),
+              let file = await cache.freshFile(for: video, budgetKbps: budgetKbps) else { return nil }
+        return .cachedFile(file, kbps: 130)
     }
 
     func libraryLeg(_ source: SourceId, track: Track, budgetKbps: Int?) async -> Tried {
@@ -297,6 +381,31 @@ final class RaceGate<T: Sendable>: @unchecked Sendable {
                 return nil
             }
             if let ready { c.resume(returning: ready) }
+        }
+    }
+}
+
+/// Remembers recently unreachable remote libraries (Plex / Jellyfin) so consecutive songs don't each wait out a timeout.
+private final class RemoteReachability: @unchecked Sendable {
+    private let lock = NSLock()
+    private var skipUntil: [SourceId: Date] = [:]
+
+    func isUnreachable(_ source: SourceId, now: Date) -> Bool {
+        lock.withLock {
+            guard let until = skipUntil[source] else { return false }
+            if now < until { return true }
+            skipUntil[source] = nil
+            return false
+        }
+    }
+
+    func markUnreachable(_ source: SourceId, until: Date) {
+        lock.withLock { skipUntil[source] = until }
+    }
+
+    func clear(_ source: SourceId? = nil) {
+        lock.withLock {
+            if let source { skipUntil[source] = nil } else { skipUntil.removeAll() }
         }
     }
 }
