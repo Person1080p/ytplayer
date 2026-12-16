@@ -8,6 +8,7 @@ struct NowPlayingView: View {
     @Environment(PlayerEngine.self) private var player
     @Environment(AppModel.self) private var model
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.verticalSizeClass) private var vsc
     @AppStorage(LyricsPrefs.openKey) private var lyricsOpen = false
     @AppStorage(LyricsPrefs.showButtonKey) private var lyricsButton = true
 
@@ -21,29 +22,45 @@ struct NowPlayingView: View {
 
     /// The header, artwork and title block drag the panel down; so does the panel surface behind every gap (see
     /// `NowPlayingHost`). The seek bar, the transport controls and the radio button keep their touches.
+    @ViewBuilder
     private func content(_ track: Track) -> some View {
+        if vsc == .compact { landscape(track) } else { portrait(track) }
+    }
+
+    /// The artwork area; the lyrics (a scroll view, so no panel drag) replace it, the transport stays.
+    private func artworkArea(_ track: Track) -> some View {
+        ZStack {
+            GeometryReader { g in
+                // Fills the height the rest leaves over, so the controls never clip on short screens (SE).
+                let side = max(0, min(400, g.size.width, g.size.height))
+                NowPlayingArtwork(track: track, side: side)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .opacity(showLyrics ? 0 : 1)
+            .contentShape(Rectangle())
+            .modifier(NowPlayingDragGesture(startOpen: true))
+            if showLyrics {
+                LyricsView(track: track).transition(.opacity)
+            }
+        }
+        .motion(Motion.fade, value: showLyrics)
+    }
+
+    private func radioButton(_ track: Track) -> some View {
+        Button { Task { await player.playRadio(from: track) } } label: {
+            Label("Start radio from this song", systemImage: "dot.radiowaves.left.and.right")
+        }
+        .buttonStyle(.glassCapsule(small: true, style: .clear))
+    }
+
+    private func portrait(_ track: Track) -> some View {
         let snap = player.snapshot
         return VStack(spacing: 0) {
             VStack(spacing: 12) {
                 header(track)
                     .contentShape(Rectangle())
                     .modifier(NowPlayingDragGesture(startOpen: true))
-                // The artwork area; the lyrics (a scroll view, so no panel drag) replace it, the transport stays.
-                ZStack {
-                    GeometryReader { g in
-                        // Fills the height the rest leaves over, so the controls never clip on short screens (SE).
-                        let side = max(0, min(400, g.size.width, g.size.height))
-                        NowPlayingArtwork(track: track, side: side)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                    .opacity(showLyrics ? 0 : 1)
-                    .contentShape(Rectangle())
-                    .modifier(NowPlayingDragGesture(startOpen: true))
-                    if showLyrics {
-                        LyricsView(track: track).transition(.opacity)
-                    }
-                }
-                .motion(Motion.fade, value: showLyrics)
+                artworkArea(track)
             }
             meta(track, snap)
                 .padding(.top, 14)
@@ -52,16 +69,41 @@ struct NowPlayingView: View {
             SeekBar(position: snap.position, duration: snap.duration, buffered: snap.buffered, glass: true) { player.seek(to: $0) }
                 .padding(.top, 10)
             controls(track).padding(.top, 10)
-            Button { Task { await player.playRadio(from: track) } } label: {
-                Label("Start radio from this song", systemImage: "dot.radiowaves.left.and.right")
-            }
-            .buttonStyle(.glassCapsule(small: true, style: .clear)).padding(.top, 16)
+            radioButton(track).padding(.top, 16)
         }
         .frame(maxWidth: 520)
         .padding(.horizontal, 24)
         .padding(.top, 4)
         // Comfortable clearance above the home indicator (the safe area already excludes it).
         .padding(.bottom, 18)
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+    }
+
+    /// Landscape (iPhone): artwork or lyrics on the left, everything else on the right. The panel drag still works
+    /// from the header, the artwork and the title block.
+    private func landscape(_ track: Track) -> some View {
+        let snap = player.snapshot
+        return HStack(spacing: 28) {
+            artworkArea(track)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 0) {
+                header(track)
+                    .contentShape(Rectangle())
+                    .modifier(NowPlayingDragGesture(startOpen: true))
+                Spacer(minLength: 4)
+                meta(track, snap)
+                    .contentShape(Rectangle())
+                    .modifier(NowPlayingDragGesture(startOpen: true))
+                Spacer(minLength: 6)
+                SeekBar(position: snap.position, duration: snap.duration, buffered: snap.buffered, glass: true) { player.seek(to: $0) }
+                controls(track).padding(.top, 6)
+                Spacer(minLength: 4)
+            }
+            .frame(maxWidth: 440)
+        }
+        .padding(.horizontal, 24)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
     }
 

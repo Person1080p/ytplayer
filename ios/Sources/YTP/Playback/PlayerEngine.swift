@@ -253,6 +253,31 @@ final class PlayerEngine: PlayerControlling {
         perform(machine.userPlay(now: Date(), backendUsable: backendUsable))
     }
 
+    /// What the "Play YTP Music" Shortcuts action did (`PlayYTPIntent`).
+    enum IntentPlayOutcome: Sendable { case resumed, shuffledLibrary, nothingToPlay }
+
+    /// The "Play YTP Music" action (a car / Bluetooth Shortcuts automation, Siri). It may run on a cold background
+    /// launch: it waits for the saved queue, then resumes it (already playing: nothing to do); with an empty queue it
+    /// shuffles the library's playable songs.
+    func playFromIntent() async -> IntentPlayOutcome {
+        for _ in 0..<50 where !queueRestored { try? await Task.sleep(for: .milliseconds(100)) }
+        trace("intent", "Play YTP Music · queue \(queue.items.count) · \(stateLine)")
+        if queue.current != nil {
+            if !machine.snapshot.playing { play(from: "shortcut") }
+            return .resumed
+        }
+        let entries = (try? await library.liked(LikedFilter())) ?? []
+        let tracks = entries.compactMap { e -> Track? in
+            e.status == .unmatched || e.status == .error ? nil : e.track
+        }
+        guard !tracks.isEmpty else {
+            trace("intent", "nothing to play: empty queue and library", outcome: "error")
+            return .nothingToPlay
+        }
+        await play(tracks: tracks.shuffled(), startingAt: 0)
+        return .shuffledLibrary
+    }
+
     func pause(from origin: String) {
         playWhenRestored = false
         trace("pause", "\(origin) · \(stateLine)")

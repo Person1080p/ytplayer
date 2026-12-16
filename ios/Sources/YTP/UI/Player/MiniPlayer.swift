@@ -11,7 +11,9 @@ import YTPCore
 ///   with `MiniPlayerClearance`.
 enum MiniPlayerHost {
     /// Whether the system tab bar accessory hosts the mini player (else the floating `MiniPlayerBar`).
-    static var usesSystemAccessory: Bool {
+    /// In landscape (compact height) the tab bar is replaced by a side rail, so the floating capsule is used.
+    static func usesSystemAccessory(compactHeight: Bool = false) -> Bool {
+        if compactHeight { return false }
         if #available(iOS 26.1, *) { return true }
         return false
     }
@@ -22,6 +24,8 @@ struct MiniPlayerBar: View {
     /// Whether this tab is the selected one (only that one reports its cover frame for the artwork flight).
     var active = true
     @Environment(PlayerEngine.self) private var player
+    @Environment(\.verticalSizeClass) private var vsc
+    private var compactHeight: Bool { vsc == .compact }
 
     var body: some View {
         if let item = player.queue.current {
@@ -31,7 +35,8 @@ struct MiniPlayerBar: View {
                 .glassSurface(Capsule(), interactive: true)
                 .contentShape(Capsule())
                 .modifier(MiniPlayerInteractions())
-                .padding(.horizontal, 10).padding(.bottom, 6)
+                .frame(maxWidth: compactHeight ? 560 : .infinity)
+                .padding(.horizontal, 10).padding(.bottom, compactHeight ? 8 : 6)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
         }
     }

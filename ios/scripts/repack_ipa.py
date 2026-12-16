@@ -228,6 +228,7 @@ def main():
     ap.add_argument('--build-number', help='CFBundleVersion to stamp; must rise with every build so installers update in place')
     ap.add_argument('--commit', help='YTPCommit shown on the Settings version line')
     ap.add_argument('--sdk-version', help='real iOS SDK version (e.g. 27.2) to record in the app binary; xtool\'s lld writes the deployment target there, and iOS only gives apps built against SDK 26+ the Liquid Glass design')
+    ap.add_argument('--appintents', help='Metadata.appintents folder (from scripts/mac-appintents-metadata.sh) to put in the .app, so Shortcuts/Siri see the app\'s App Intents; xtool doesn\'t generate it')
     ap.add_argument('--built-at', type=int, help='YTPBuiltAt in epoch seconds; the commit time keeps the IPA deterministic')
     a = ap.parse_args()
 
@@ -304,7 +305,18 @@ def main():
             castv = plistlib.load(fh).get('CFBundleShortVersionString')
         log(f'GoogleCast.framework {castv} embedded')
 
-    # 7. Zip.
+    # 7. App Intents metadata (Shortcuts "Play YTP Music"): the folder Xcode's appintentsmetadataprocessor writes
+    #    into the .app; made on the Mac from the same sources (scripts/mac-appintents-metadata.sh).
+    if a.appintents:
+        actions = os.path.join(a.appintents, 'extract.actionsdata')
+        if not os.path.isfile(actions):
+            raise SystemExit(f'{a.appintents} has no extract.actionsdata')
+        with open(actions) as fh:
+            names = sorted(json.load(fh).get('actions', {}))
+        copytree(a.appintents, os.path.join(app, 'Metadata.appintents'))
+        log(f'Metadata.appintents embedded (actions: {", ".join(names)})')
+
+    # 8. Zip.
     write_ipa(a.stage, a.out)
     after = os.path.getsize(a.out)
     size = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(app) for f in fs)

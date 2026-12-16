@@ -70,6 +70,8 @@ final class RemoteCommands {
         c.seekBackwardCommand.isEnabled = false
         c.dislikeCommand.isEnabled = false
         c.bookmarkCommand.isEnabled = false
+        PlaybackTrace.record("remote", "commands registered: play pause toggle next previous position like repeat shuffle"
+            + " · app state \(PlaybackTrace.appState)")
     }
 
     /// Enables/disables per the queue and track (next is off at the end without autoplay or repeat; no scrubbing on lives).
@@ -94,6 +96,14 @@ final class RemoteCommands {
         }
         c.changeShuffleModeCommand.isEnabled = queue.remaining > 1
         c.changeShuffleModeCommand.currentShuffleType = .off
+        let enabled = "next \(c.nextTrackCommand.isEnabled ? "on" : "off") · position \(c.changePlaybackPositionCommand.isEnabled ? "on" : "off")"
+            + " · like \(c.likeCommand.isEnabled ? (liked ? "on, liked" : "on") : "off")"
+        if enabled != lastEnabled {
+            lastEnabled = enabled
+            PlaybackTrace.record("remote", "enabled: play pause toggle previous on · \(enabled)")
+        }
     }
+
+    private var lastEnabled = ""
 }
 #endif

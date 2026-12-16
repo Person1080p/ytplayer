@@ -2,7 +2,8 @@
 # Install + launch YTP in the iOS Simulator on the Mac, open deep links, screenshot, copy shots + log back.
 #   ./mac-sim-run.sh [--device NAME] [--os 27.0|17.0] [--url ytp://...]... [--shots DIR] [--wait SECS]
 #                    [--background-after SECS] [--wait-after SECS] [--collect-crashes] [--keep-data] [--crossfade N]
-#                    [--boundary-race] [--now-playing] [--toast TEXT] [--panel F]
+#                    [--boundary-race] [--now-playing] [--toast TEXT] [--panel F] [--landscape]
+#   --landscape launches with `-ytpLandscape YES` (the app rotates its scene to landscape right at launch).
 # Deep links are passed as launch arguments (see below), one fresh launch per URL.
 # Playback repro (e.g. a song boundary): `--url https://youtu.be/<id> --background-after 8 --wait-after 40`
 #   opens the link, sends YTP to the background after 8 s (launches Settings), waits 40 s, screenshots, and records
@@ -20,7 +21,7 @@
 # Shots: 00-launch.png, then NN-<slug>.png per --url; log: app.log.
 set -euo pipefail
 MAC="${MAC_HOST:-mac}"
-DEVICE=""; OS=27.0; WAIT=6; BG_AFTER=""; WAIT_AFTER=0; CRASHES=0; WIPE=1; XFADE=""; RACE=0; NP=0; TOAST=""; PANEL=""
+DEVICE=""; OS=27.0; WAIT=6; BG_AFTER=""; WAIT_AFTER=0; CRASHES=0; WIPE=1; XFADE=""; RACE=0; NP=0; TOAST=""; PANEL=""; LAND=0
 SHOTS=/home/user/Documents/web-mail-prj/yt-prj/ios/.sim-shots
 URLS=()
 while [[ $# -gt 0 ]]; do case $1 in
@@ -28,14 +29,14 @@ while [[ $# -gt 0 ]]; do case $1 in
   --shots) SHOTS=$2; shift 2;; --wait) WAIT=$2; shift 2;;
   --background-after) BG_AFTER=$2; shift 2;; --wait-after) WAIT_AFTER=$2; shift 2;;
   --collect-crashes) CRASHES=1; shift;; --keep-data) WIPE=0; shift;; --crossfade) XFADE=$2; shift 2;; --boundary-race) RACE=1; shift;;
-  --now-playing) NP=1; shift;; --lyrics) LYR=1; shift;; --toast) TOAST=$2; shift 2;; --panel) PANEL=$2; shift 2;; *) echo "unknown arg $1"; exit 2;; esac; done
+  --now-playing) NP=1; shift;; --lyrics) LYR=1; shift;; --toast) TOAST=$2; shift 2;; --panel) PANEL=$2; shift 2;; --landscape) LAND=1; shift;; *) echo "unknown arg $1"; exit 2;; esac; done
 if [[ -z $DEVICE ]]; then [[ $OS == 17.0 ]] && DEVICE="iPhone 15 Pro" || DEVICE="iPhone 18 Pro"; fi
 mkdir -p "$SHOTS"
 TAG="${OS//./-}"
 RDIR="~/ytp-ci/shots/$TAG"
 ssh "$MAC" "rm -rf $RDIR; mkdir -p $RDIR"
 QURLS=""; for u in "${URLS[@]:-}"; do [[ -n $u ]] && QURLS+=" '${u//\'/}'"; done
-ssh "$MAC" "DEVICE='$DEVICE' OS='$OS' WAIT='$WAIT' RDIR='$RDIR' BG_AFTER='$BG_AFTER' WAIT_AFTER='$WAIT_AFTER' CRASHES='$CRASHES' WIPE='$WIPE' XFADE='$XFADE' RACE='$RACE' NP='$NP' LYR='${LYR:-}' PANEL='$PANEL' TOAST='${TOAST//\'/}' bash -s --$QURLS" <<'REMOTE'
+ssh "$MAC" "DEVICE='$DEVICE' OS='$OS' WAIT='$WAIT' RDIR='$RDIR' BG_AFTER='$BG_AFTER' WAIT_AFTER='$WAIT_AFTER' CRASHES='$CRASHES' WIPE='$WIPE' XFADE='$XFADE' RACE='$RACE' NP='$NP' LYR='${LYR:-}' PANEL='$PANEL' LAND='$LAND' TOAST='${TOAST//\'/}' bash -s --$QURLS" <<'REMOTE'
 set -euo pipefail
 RDIR=${RDIR/#\~/$HOME}
 MARK=$(mktemp); START=$(date +%s)
@@ -67,6 +68,7 @@ for u in "$@"; do
   [[ $RACE == 1 ]] && XARGS+=(-ytpBoundaryRace YES)
   [[ $NP == 1 ]] && XARGS+=(-ytpNowPlaying YES)
   [[ ${LYR:-} == 1 ]] && XARGS+=(-lyrics.open YES)
+  [[ $LAND == 1 ]] && XARGS+=(-ytpLandscape YES)
   [[ -n $TOAST ]] && XARGS+=(-ytpToast "$TOAST")
   [[ -n $PANEL ]] && XARGS+=(-ytpPanelFraction "$PANEL")
   xcrun simctl launch "$UDID" com.ytp.music -ytpOpenURL "$u" ${XARGS[@]+"${XARGS[@]}"} >/dev/null

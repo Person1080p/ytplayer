@@ -23,29 +23,55 @@ struct CollectionView: View {
     private var isAlbum: Bool { id.hasPrefix("MPRE") }
     private var isPodcast: Bool { id.hasPrefix("MPSP") }
 
+    @Environment(\.verticalSizeClass) private var vsc
+
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 12) {
-                header
-                if !tracks.isEmpty { actions }
-                if loading && tracks.isEmpty { SkeletonRows() }
-                if let f = failure, !f.offline { ErrorLine(f.message) }
-                ForEach(Array(tracks.enumerated()), id: \.offset) { i, t in
-                    TrackRow(track: t) { Task { await player.play(tracks: tracks, startingAt: i) } }
-                        .revealOnce(id: "\(id)-\(i)", tracker: reveals, delay: Double(min(i, 8)) * 0.03)
-                        .onAppear { if isPodcast, i >= tracks.count - 3 { Task { await more() } } }
+        Group {
+            if vsc == .compact {
+                // Landscape: the hero and actions stay on the left, the track list scrolls on the right.
+                HStack(alignment: .top, spacing: 16) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            header
+                            if !tracks.isEmpty { actions }
+                        }
+                        .padding(.leading, Metrics.page).padding(.bottom, 24)
+                    }
+                    .frame(width: 320)
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 12) { rows }
+                            .padding(.trailing, Metrics.page).padding(.bottom, 24).padding(.top, 8)
+                    }
                 }
-                if loadingMore { Spinner() }
-                if moreFailed {
-                    Button("Couldn't load more episodes. Try again") { Task { await more() } }.buttonStyle(LinkButtonStyle())
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        header
+                        if !tracks.isEmpty { actions }
+                        rows
+                    }
+                    .padding(.horizontal, Metrics.page).padding(.bottom, 24)
                 }
             }
-            .padding(.horizontal, Metrics.page).padding(.bottom, 24)
         }
         .background(alignment: .top) { HeroBackdrop(src: info?.thumbnail ?? tracks.first?.thumbnail) }
         .navigationBarTitleDisplayMode(.inline)
         .motion(Motion.fade, value: loading)
         .task(id: id) { await load() }
+    }
+
+    @ViewBuilder private var rows: some View {
+        if loading && tracks.isEmpty { SkeletonRows() }
+        if let f = failure, !f.offline { ErrorLine(f.message) }
+        ForEach(Array(tracks.enumerated()), id: \.offset) { i, t in
+            TrackRow(track: t) { Task { await player.play(tracks: tracks, startingAt: i) } }
+                .revealOnce(id: "\(id)-\(i)", tracker: reveals, delay: Double(min(i, 8)) * 0.03)
+                .onAppear { if isPodcast, i >= tracks.count - 3 { Task { await more() } } }
+        }
+        if loadingMore { Spinner() }
+        if moreFailed {
+            Button("Couldn't load more episodes. Try again") { Task { await more() } }.buttonStyle(LinkButtonStyle())
+        }
     }
 
     private var heading: String {

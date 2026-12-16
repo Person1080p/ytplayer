@@ -10,9 +10,26 @@ struct RootView: View {
     /// Live Now Playing drag, shared by the mini player and the host; only the host re-renders per drag frame.
     @State private var nowPlayingPanel = NowPlayingPanel()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Landscape on iPhone: the bottom tab bar gives way to a side rail (it would eat a third of the height).
+    @Environment(\.verticalSizeClass) private var vsc
 
     var body: some View {
         @Bindable var model = model
+        let rail = vsc == .compact
+        HStack(spacing: 0) {
+            if rail { SideRail().ignoresSafeArea(.keyboard).transition(.opacity) }
+            tabs(rail: rail)
+        }
+        .background(Theme.bg.ignoresSafeArea())
+        .overlay { NowPlayingHost() }
+        .environment(nowPlayingPanel)
+        .overlay(alignment: .bottom) { ToastView() }
+        .fullScreenCover(isPresented: $model.showSignIn) { GoogleSignInSheet() }
+        .appSheets()
+        .sheet(item: $model.safariURL) { url in SafariView(url: url).ignoresSafeArea() }
+    }
+
+    private func tabs(rail: Bool) -> some View {
         TabView(selection: tabSelection) {
             tabRoot(.home) { HomeView() }
                 .tabItem { Label("Home", systemImage: model.tab == .home ? "house.fill" : "house") }.tag(AppModel.Tab.home)
@@ -26,15 +43,8 @@ struct RootView: View {
                 .tabItem { Label("Settings", systemImage: "gearshape") }.tag(AppModel.Tab.settings)
         }
         .tint(Theme.accent)
-        .modifier(SystemMiniPlayerAccessory())
+        .modifier(SystemMiniPlayerAccessory(enabled: !rail))
         .ytpTabBarChrome()
-        .background(Theme.bg.ignoresSafeArea())
-        .overlay { NowPlayingHost() }
-        .environment(nowPlayingPanel)
-        .overlay(alignment: .bottom) { ToastView() }
-        .fullScreenCover(isPresented: $model.showSignIn) { GoogleSignInSheet() }
-        .appSheets()
-        .sheet(item: $model.safariURL) { url in SafariView(url: url).ignoresSafeArea() }
     }
 
     private var tabSelection: Binding<AppModel.Tab> {
@@ -47,21 +57,89 @@ struct RootView: View {
     private func tabRoot<C: View>(_ tab: AppModel.Tab, @ViewBuilder content: () -> C) -> some View {
         NavigationStack(path: Binding(get: { model.paths[tab] ?? [] }, set: { model.paths[tab] = $0 })) {
             content()
+                .modifier(ReadableWidth(enabled: tab != .home))
                 .background(Theme.bg.ignoresSafeArea())
                 .modifier(TabStatusBarBackdrop(enabled: tab == .search))   // Home applies its own; Library/Playlists/Settings have a large-title nav bar
                 .modifier(MiniPlayerClearance())
                 .routeDestinations()
         }
+        .toolbar(vsc == .compact ? .hidden : .automatic, for: .tabBar)
         .modifier(TabCrossFade(selected: model.tab == tab))
         // Before iOS 26.1 the mini player floats above the tab bar. A `.safeAreaInset` on the NavigationStack did
         // not reach the scroll views on device (Home's last row and the artist bio stayed under the bar), so instead
         // every page, root and pushed, reserves the room itself via `MiniPlayerClearance`. On iOS 26.1+ it is the
         // system tab bar accessory (see `SystemMiniPlayerAccessory`), which the system makes room for.
         .overlay(alignment: .bottom) {
-            if !MiniPlayerHost.usesSystemAccessory { MiniPlayerBar(active: model.tab == tab) }
+            if !MiniPlayerHost.usesSystemAccessory(compactHeight: vsc == .compact) { MiniPlayerBar(active: model.tab == tab) }
         }
         .animation(Motion.resolved(Motion.smooth, reduceMotion: reduceMotion), value: player.queue.current == nil)
         .id(model.profileGeneration)
+    }
+}
+
+/// Landscape: lists keep a readable column instead of stretching over the whole width (centred, 700 pt at most).
+struct ReadableWidth: ViewModifier {
+    var enabled = true
+    @Environment(\.verticalSizeClass) private var vsc
+    func body(content: Content) -> some View {
+        if enabled, vsc == .compact {
+            content.frame(maxWidth: 700).frame(maxWidth: .infinity)
+        } else {
+            content
+        }
+    }
+}
+
+private extension Route {
+    /// Pages with their own landscape layout (hero beside the list) or a grid that wants the full width.
+    var isHero: Bool {
+        switch self {
+        case .collection, .artist, .artistByName, .browse: return true
+        default: return false
+        }
+    }
+}
+
+/// Landscape navigation: a slim vertical glass rail with the five tabs, replacing the bottom tab bar.
+private struct SideRail: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let items: [(AppModel.Tab, String, String, String)] = [
+        (.home, "Home", "house", "house.fill"), (.search, "Search", "magnifyingglass", "magnifyingglass"),
+        (.library, "Library", "books.vertical", "books.vertical.fill"),
+        (.playlists, "Playlists", "music.note.list", "music.note.list"), (.settings, "Settings", "gearshape", "gearshape.fill"),
+    ]
+
+    var body: some View {
+        GlassGroup(spacing: 8) {
+            VStack(spacing: 2) {
+                ForEach(Self.items, id: \.0) { tab, title, symbol, filled in
+                    let selected = model.tab == tab
+                    Button {
+                        if selected { model.popToRoot(tab) }
+                        model.tab = tab
+                    } label: {
+                        VStack(spacing: 2) {
+                            Image(systemName: selected ? filled : symbol).font(.system(size: 19, weight: .semibold))
+                            Text(title).font(.ytp(10, .medium)).lineLimit(1).minimumScaleFactor(0.8)
+                        }
+                        .foregroundStyle(selected ? Theme.accent : Theme.muted)
+                        .frame(width: 60, height: 50)
+                        .background { if selected { Capsule().fill(Color.white.opacity(0.1)) } }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.pressScale)
+                    .accessibilityLabel(title)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .padding(.vertical, 6).padding(.horizontal, 4)
+            .glassSurface(Capsule(), interactive: false)
+        }
+        .motion(Motion.snappy, value: model.tab)
+        .padding(.leading, 8).padding(.trailing, 2)
+        .frame(maxHeight: .infinity)
     }
 }
 
@@ -70,9 +148,10 @@ struct RootView: View {
 /// iOS 26.1+, where the mini player is the system tab bar accessory and the system insets the pages for it.
 struct MiniPlayerClearance: ViewModifier {
     @Environment(PlayerEngine.self) private var player
+    @Environment(\.verticalSizeClass) private var vsc
     func body(content: Content) -> some View {
         content.safeAreaInset(edge: .bottom, spacing: 0) {
-            if player.queue.current != nil, !MiniPlayerHost.usesSystemAccessory {
+            if player.queue.current != nil, !MiniPlayerHost.usesSystemAccessory(compactHeight: vsc == .compact) {
                 Color.clear.frame(height: Metrics.miniHeight + 12)
             }
         }
@@ -81,10 +160,12 @@ struct MiniPlayerClearance: ViewModifier {
 
 /// iOS 26.1+: the mini player as the system tab bar accessory, shown only while something is loaded.
 private struct SystemMiniPlayerAccessory: ViewModifier {
+    /// False in landscape, where the floating capsule replaces it.
+    let enabled: Bool
     @Environment(PlayerEngine.self) private var player
     func body(content: Content) -> some View {
         if #available(iOS 26.1, *) {
-            content.tabViewBottomAccessory(isEnabled: player.queue.current != nil) { MiniPlayerAccessory() }
+            content.tabViewBottomAccessory(isEnabled: enabled && player.queue.current != nil) { MiniPlayerAccessory() }
         } else {
             content
         }
@@ -105,6 +186,7 @@ struct ToastView: View {
     @Environment(AppModel.self) private var model
     @Environment(PlayerEngine.self) private var player
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.verticalSizeClass) private var vsc
 
     var body: some View {
         let top = model.nowPlayingOpen
@@ -114,7 +196,7 @@ struct ToastView: View {
                     .font(.ytp(15, .semibold)).foregroundStyle(Theme.text).multilineTextAlignment(.center)
                     .padding(.vertical, 12).padding(.horizontal, 20)
                     .glassSurface(Capsule())
-                    .frame(maxWidth: UIScreen.main.bounds.width * 0.9)
+                    .frame(maxWidth: min(UIScreen.main.bounds.width, 560) * 0.9)
                     .padding(top ? .top : .bottom, top ? 58 : bottomInset)
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: top ? -24 : 24))
                         .combined(with: .scale(scale: 0.9)))
@@ -128,9 +210,10 @@ struct ToastView: View {
 
     /// Above the tab bar and, while something is loaded, the mini player (the system accessory on iOS 26.1+).
     private var bottomInset: CGFloat {
-        let tabBar: CGFloat = 49
+        let landscape = vsc == .compact
+        let tabBar: CGFloat = landscape ? 0 : 49
         guard player.queue.current != nil else { return tabBar + 18 }
-        if MiniPlayerHost.usesSystemAccessory { return tabBar + Metrics.accessoryHeight + 8 + 16 }
+        if MiniPlayerHost.usesSystemAccessory(compactHeight: landscape) { return tabBar + Metrics.accessoryHeight + 8 + 16 }
         return tabBar + Metrics.miniHeight + 6 + 16
     }
 }
@@ -151,6 +234,7 @@ extension View {
                 case .settings(let page): SettingsPageView(page: page)
                 }
             }
+            .modifier(ReadableWidth(enabled: !route.isHero))
             .background(Theme.bg.ignoresSafeArea())
             .modifier(MiniPlayerClearance())
         }
@@ -172,6 +256,7 @@ private struct AppSheets: ViewModifier {
             switch sheet {
             case .queue:
                 QueueSheet()
+                    .modifier(ReadableWidth())
                     .presentationDetents([.large])
                     .presentationDragIndicator(.visible)
                     .ytpSheetBackground(Theme.bg)

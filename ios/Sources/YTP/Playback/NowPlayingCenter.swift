@@ -47,6 +47,7 @@ final class NowPlayingCenter {
                 info[MPNowPlayingInfoPropertyPlaybackRate] = 0.0
                 center.nowPlayingInfo = info
                 center.playbackState = .paused
+                Self.trace("publish (queue empty) · keeps \"\(info[MPMediaItemPropertyTitle] as? String ?? "-")\" · rate 0 · state paused")
             }
             return
         }
@@ -85,6 +86,16 @@ final class NowPlayingCenter {
         if let artwork { info[MPMediaItemPropertyArtwork] = artwork }
         center.nowPlayingInfo = info
         center.playbackState = snapshot.playing ? .playing : .paused
+        Self.trace("publish \"\(track.title)\" · \(track.artist) · art \(artwork != nil ? "yes" : "no")"
+            + " · rate \(snapshot.playing ? 1 : 0) · state \(snapshot.playing ? "playing" : "paused")"
+            + " · \(snapshot.isLive ? "live" : "\(Int(snapshot.position))/\(Int(duration)) s") · \(queue.index + 1)/\(queue.items.count)"
+            + (force ? " · forced" : ""))
+    }
+
+    /// One line per Now Playing publish in the playback diagnostics log (Settings → playback diagnostics), so a
+    /// device log shows what the lock screen / car was given.
+    private static func trace(_ text: String) {
+        PlaybackTrace.record("nowplaying", text)
     }
 
     /// MediaPlayer calls the request handler on its own queue (`_onQueue_pushNowPlayingInfoAndRetry`). A closure
@@ -106,16 +117,16 @@ final class NowPlayingCenter {
             let image: UIImage?
             if let url = await resolve(thumb) { image = await ImageCache.shared.image(for: url) } else { image = nil }
             guard let self, !Task.isCancelled, self.artworkLoading == thumb else { return }
-            if let image { self.apply(image, for: track, thumb: thumb) }
+            if let image { self.apply(image, for: track, thumb: thumb, source: "thumbnail") }
             if let url = await better(track), let cover = await ImageCache.shared.image(for: url),
                !Task.isCancelled, self.artworkLoading == thumb {
-                self.apply(cover, for: track, thumb: thumb)
+                self.apply(cover, for: track, thumb: thumb, source: "cover")
             }
             if self.artworkLoading == thumb { self.artworkLoading = nil }
         }
     }
 
-    private func apply(_ image: UIImage, for track: Track, thumb: String) {
+    private func apply(_ image: UIImage, for track: Track, thumb: String, source: String) {
         let art = Self.makeArtwork(image)
         artwork = art
         artworkFor = thumb
@@ -123,6 +134,7 @@ final class NowPlayingCenter {
         guard (info[MPMediaItemPropertyTitle] as? String) == track.title else { return }
         info[MPMediaItemPropertyArtwork] = art
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        Self.trace("artwork \(source) \(Int(image.size.width * image.scale))x\(Int(image.size.height * image.scale)) for \"\(track.title)\"")
     }
 }
 #endif

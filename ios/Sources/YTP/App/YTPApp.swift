@@ -35,6 +35,15 @@ struct YTPApp: App {
     @MainActor private static func screenshotHooks() async {
         let defaults = UserDefaults.standard
         let model = AppEnvironment.shared.model
+        if defaults.bool(forKey: "ytpLandscape") {
+            // `--landscape`: the simulator cannot be rotated from the command line, so ask the scene to rotate.
+            try? await Task.sleep(for: .milliseconds(500))
+            let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+            scene?.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
+            // A deep link that presents a sheet can land after the first request; ask again once it is up.
+            try? await Task.sleep(for: .seconds(3))
+            scene?.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
+        }
         if defaults.bool(forKey: "ytpNowPlaying") {
             for _ in 0..<40 where AppEnvironment.shared.player.queue.current == nil {
                 try? await Task.sleep(for: .milliseconds(250))

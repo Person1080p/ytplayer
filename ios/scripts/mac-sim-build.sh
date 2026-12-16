@@ -39,6 +39,8 @@ $PB -c "Add :UILaunchScreen dict" "$APP/Info.plist" 2>/dev/null || true
 cp Resources/AppIcon.png "$APP/AppIcon.png"
 # SwiftPM resource bundles (none today, but copy any that appear)
 find "$P" -maxdepth 1 -name '*.bundle' -exec cp -R {} "$APP/" \;
+# App Intents metadata (Shortcuts actions), written by Xcode's ExtractAppIntentsMetadata step for the YTP target.
+[[ -d "$P/YTP.appintents/Metadata.appintents" ]] && cp -R "$P/YTP.appintents/Metadata.appintents" "$APP/"
 plutil -lint "$APP/Info.plist" >/dev/null
 # The simulator rejects the restricted CarPlay entitlement on an ad-hoc signature ("Security policy issue"),
 # so the app entitlements (only com.apple.developer.carplay-audio) are dropped: sign with none.

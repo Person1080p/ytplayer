@@ -80,6 +80,18 @@ BUILT_AT=$(git log -1 --format=%ct)   # epoch seconds, as the Settings version l
 # only gives apps linked against SDK 26+ the Liquid Glass design).
 SDK_VERSION=$(python3 -I -c 'import json,sys,glob; f=glob.glob(sys.argv[1]+"/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk/SDKSettings.json"); print(json.load(open(f[0]))["Version"] if f else "")' "$HOME/.swiftpm/swift-sdks/darwin.artifactbundle")
 
+# App Intents metadata (Shortcuts "Play YTP Music", docs/CAR.md): xtool doesn't generate Metadata.appintents, so it
+# is made on the Mac mini (scripts/mac-appintents-metadata.sh). Without the Mac the IPA is still built, but Shortcuts
+# won't list YTP's actions in it; set YTP_NO_APPINTENTS=1 to skip the Mac on purpose.
+INTENTS=""
+if [[ "${YTP_NO_APPINTENTS:-}" != 1 ]]; then
+  if ./scripts/mac-appintents-metadata.sh .build-intents; then
+    INTENTS=.build-intents/Metadata.appintents
+  else
+    echo "WARNING: no App Intents metadata (Mac mini unreachable or its build failed): this IPA has no Shortcuts actions"
+  fi
+fi
+
 # The embedded CPython is 3.13, so its bytecode must be compiled by a 3.13 host (Ubuntu 24.04 ships 3.12 as python3).
 PY=$(command -v python3.13 || command -v python3)
 "$PY" -I scripts/repack_ipa.py \
@@ -96,4 +108,5 @@ PY=$(command -v python3.13 || command -v python3)
   --build-number "$BUILD" \
   --commit "$COMMIT" \
   --built-at "$BUILT_AT" \
-  ${SDK_VERSION:+--sdk-version "$SDK_VERSION"}
+  ${SDK_VERSION:+--sdk-version "$SDK_VERSION"} \
+  ${INTENTS:+--appintents "$INTENTS"}

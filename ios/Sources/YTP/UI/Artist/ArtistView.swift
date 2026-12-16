@@ -13,15 +13,36 @@ struct ArtistView: View {
     @State private var expanded = false
     @State private var reveals = RevealTracker()
 
+    @Environment(\.verticalSizeClass) private var vsc
+
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 20) {
-                if loading && page == nil { artistSkeleton }
-                if let f = failure, !f.offline { ErrorLine(f.message) }
-                if failure?.offline == true { MutedText("You appear to be offline.", size: 14) }
-                if let page { content(page) }
+        Group {
+            if vsc == .compact, let page {
+                // Landscape: the hero (cover, name, play buttons) on the left, the songs and shelves on the right.
+                HStack(alignment: .top, spacing: 16) {
+                    ScrollView {
+                        hero(page).padding(.leading, Metrics.page).padding(.bottom, 24)
+                    }
+                    .frame(width: 300)
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 20) {
+                            if let f = failure, !f.offline { ErrorLine(f.message) }
+                            rest(page)
+                        }
+                        .padding(.trailing, Metrics.page).padding(.bottom, 24).padding(.top, 8)
+                    }
+                }
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 20) {
+                        if loading && page == nil { artistSkeleton }
+                        if let f = failure, !f.offline { ErrorLine(f.message) }
+                        if failure?.offline == true { MutedText("You appear to be offline.", size: 14) }
+                        if let page { content(page) }
+                    }
+                    .padding(.horizontal, Metrics.page).padding(.bottom, 24)
+                }
             }
-            .padding(.horizontal, Metrics.page).padding(.bottom, 24)
         }
         .background(alignment: .top) { HeroBackdrop(src: page?.thumbnail) }
         .navigationBarTitleDisplayMode(.inline)
@@ -41,9 +62,14 @@ struct ArtistView: View {
     }
 
     @ViewBuilder private func content(_ page: ArtistPage) -> some View {
+        hero(page)
+        rest(page)
+    }
+
+    private func hero(_ page: ArtistPage) -> some View {
         VStack(spacing: 10) {
-            CoverView(src: page.thumbnail, size: min(200, UIScreen.main.bounds.width * 0.44), round: true)
-            Text(page.name).font(.ytp(32, .bold)).foregroundStyle(Theme.text).multilineTextAlignment(.center)
+            CoverView(src: page.thumbnail, size: vsc == .compact ? 130 : min(200, UIScreen.main.bounds.width * 0.44), round: true)
+            Text(page.name).font(.ytp(vsc == .compact ? 26 : 32, .bold)).foregroundStyle(Theme.text).multilineTextAlignment(.center)
             if let stats = page.stats, !stats.isEmpty { MutedText(stats) }
             GlassGroup(spacing: 8) {
                 FlowRow {
@@ -58,7 +84,9 @@ struct ArtistView: View {
         }
         .frame(maxWidth: .infinity).padding(.top, 8)
         .revealOnce(id: "\(id)-hero", tracker: reveals)
+    }
 
+    @ViewBuilder private func rest(_ page: ArtistPage) -> some View {
         if !page.topSongs.isEmpty {
             HStack(spacing: 8) {
                 SectionTitle("Top songs")
