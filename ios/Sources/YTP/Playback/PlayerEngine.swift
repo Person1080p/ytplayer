@@ -111,6 +111,13 @@ final class PlayerEngine: PlayerControlling {
         artwork.setFolderArtDirectory(env.paths.folderArt)
         let folder = env.folder
         Task.detached(priority: .userInitiated) { folder.restoreAtLaunch() }
+        // Warm embedded Python + yt-dlp after launch settles so the first YouTube song doesn't pay a 3–4 s import stall.
+        if YtDlpEngine.isBundled {
+            Task.detached(priority: .utility) {
+                try? await Task.sleep(for: .seconds(3))
+                _ = try? await YtDlpEngine.shared.ensureReady()
+            }
+        }
 
         let device = settings.devicePrefs()
         crossfadeSetting = device.crossfadeSeconds

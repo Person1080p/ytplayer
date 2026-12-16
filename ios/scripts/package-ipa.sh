@@ -87,6 +87,9 @@ INTENTS=""
 if [[ "${YTP_NO_APPINTENTS:-}" != 1 ]]; then
   if ./scripts/mac-appintents-metadata.sh .build-intents; then
     INTENTS=.build-intents/Metadata.appintents
+  elif [[ -f .build-intents/Metadata.appintents/extract.actionsdata ]]; then
+    INTENTS=.build-intents/Metadata.appintents
+    echo "WARNING: Mac mini metadata refresh failed; reusing cached $INTENTS"
   else
     echo "WARNING: no App Intents metadata (Mac mini unreachable or its build failed): this IPA has no Shortcuts actions"
   fi

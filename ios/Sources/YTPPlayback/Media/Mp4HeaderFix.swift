@@ -172,9 +172,9 @@ public struct Mp4HeaderGate: Sendable {
     public private(set) var result: Mp4HeaderFix.Result?
     private var need: Int64
 
-    public init(total: Int64) {
+    public init(total: Int64, initialRead: Int64 = Mp4HeaderFix.firstRead) {
         self.total = total
-        self.need = min(Mp4HeaderFix.firstRead, total)
+        self.need = min(max(8, initialRead), total)
     }
 
     /// Decided: bytes may be served (patched through `overlay`).

@@ -80,19 +80,23 @@ public final class PlaybackSourceResolver: Sendable {
     /// Shorter timeout for a remote library leg when a local copy (music folder or fresh audio cache) is already ready
     /// on disk later in the plan, so an unreachable/slow LAN server never stalls local playback.
     let localFallbackTimeout: Double
-    /// How long a remote library (Plex/Jellyfin) that just failed or timed out is skipped when another source follows.
+    /// Timeout for a remote library leg when another fallback source (e.g. YouTube) follows it.
+    let fallbackRemoteTimeout: Double
+    /// Base cooldown for a remote library (Plex/Jellyfin) that just failed or timed out; consecutive timeouts while
+    /// away from home escalate (1× → 5× → 15×) and reset immediately on network change or any successful lookup.
     let remoteCooldown: Double
     let clock: any Clock
     private let reachability = RemoteReachability()
 
     public init(planner: any SourcePlanning, libraries: [any LibrarySource], folder: any FolderAccess, cache: AudioCacheStore,
                 youtube: any YouTubeStreamResolver, deferred: any DeferredResolving, missing: any MissingAudioStore,
-                libraryLegTimeout: Double = 8, localFallbackTimeout: Double = 2.5, remoteCooldown: Double = 60,
-                clock: any Clock = SystemClock()) {
+                libraryLegTimeout: Double = 8, localFallbackTimeout: Double = 2.5, fallbackRemoteTimeout: Double = 4,
+                remoteCooldown: Double = 60, clock: any Clock = SystemClock()) {
         self.planner = planner; self.libraries = libraries; self.folder = folder; self.cache = cache
         self.youtube = youtube; self.deferred = deferred; self.missing = missing
         self.libraryLegTimeout = libraryLegTimeout
         self.localFallbackTimeout = localFallbackTimeout
+        self.fallbackRemoteTimeout = fallbackRemoteTimeout
         self.remoteCooldown = remoteCooldown
         self.clock = clock
     }
@@ -101,7 +105,7 @@ public final class PlaybackSourceResolver: Sendable {
     /// subsequent songs with a fallback source don't each wait out another timeout.
     public func markUnreachable(_ source: SourceId) {
         guard source == .plex || source == .jellyfin, remoteCooldown > 0 else { return }
-        reachability.markUnreachable(source, until: clock.now().addingTimeInterval(remoteCooldown))
+        _ = reachability.markUnreachable(source, now: clock.now(), baseCooldown: remoteCooldown)
     }
 
     /// Clears unreachable backoff (network changed, source settings changed, or explicit reload).
@@ -181,14 +185,21 @@ public final class PlaybackSourceResolver: Sendable {
                 if hasFallbackAfter && reachability.isUnreachable(source, now: clock.now()) {
                     tried = .failed(unavailable(source, id: id))
                 } else {
-                    let timeout = hasReadyLocal ? min(libraryLegTimeout, localFallbackTimeout) : libraryLegTimeout
+                    let timeout: Double
+                    if hasReadyLocal {
+                        timeout = min(libraryLegTimeout, localFallbackTimeout)
+                    } else if hasFallbackAfter {
+                        timeout = min(libraryLegTimeout, fallbackRemoteTimeout)
+                    } else {
+                        timeout = libraryLegTimeout
+                    }
                     let raced = await Self.race(seconds: timeout, timedOut: Tried.timedOut) { [self] in
                         await self.libraryLeg(source, track: track, budgetKbps: budgetKbps)
                     }
                     switch raced {
                     case .timedOut:
-                        markUnreachable(source)
-                        PlaybackDiagnostics.shared.record("source", "\(source.rawValue) lookup timed out (\(String(format: "%.1f", timeout)) s); cooling down")
+                        let wait = remoteCooldown > 0 ? reachability.markUnreachable(source, now: clock.now(), baseCooldown: remoteCooldown) : 0
+                        PlaybackDiagnostics.shared.record("source", "\(source.rawValue) lookup timed out (\(String(format: "%.1f", timeout)) s); cooling down \(Int(wait)) s")
                         tried = .failed(unavailable(source, id: id))
                     case .failed(let e):
                         if !(e == .cancelled && Task.isCancelled) { markUnreachable(source) }
@@ -386,9 +397,11 @@ final class RaceGate<T: Sendable>: @unchecked Sendable {
 }
 
 /// Remembers recently unreachable remote libraries (Plex / Jellyfin) so consecutive songs don't each wait out a timeout.
+/// Escalates consecutive failures (1× → 5× → 15× base cooldown) while away from home; resets on success or network change.
 private final class RemoteReachability: @unchecked Sendable {
     private let lock = NSLock()
     private var skipUntil: [SourceId: Date] = [:]
+    private var strikes: [SourceId: Int] = [:]
 
     func isUnreachable(_ source: SourceId, now: Date) -> Bool {
         lock.withLock {
@@ -399,13 +412,27 @@ private final class RemoteReachability: @unchecked Sendable {
         }
     }
 
-    func markUnreachable(_ source: SourceId, until: Date) {
-        lock.withLock { skipUntil[source] = until }
+    @discardableResult
+    func markUnreachable(_ source: SourceId, now: Date, baseCooldown: Double) -> Double {
+        lock.withLock {
+            let n = (strikes[source] ?? 0) + 1
+            strikes[source] = n
+            let multiplier: Double = n == 1 ? 1 : (n == 2 ? 5 : 15)
+            let wait = baseCooldown * multiplier
+            skipUntil[source] = now.addingTimeInterval(wait)
+            return wait
+        }
     }
 
     func clear(_ source: SourceId? = nil) {
         lock.withLock {
-            if let source { skipUntil[source] = nil } else { skipUntil.removeAll() }
+            if let source {
+                skipUntil[source] = nil
+                strikes[source] = nil
+            } else {
+                skipUntil.removeAll()
+                strikes.removeAll()
+            }
         }
     }
 }

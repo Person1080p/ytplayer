@@ -15,6 +15,7 @@ import sys
 import time
 
 _ydl = None
+_ydl_full = None
 _config = {}
 _log = []
 
@@ -54,10 +55,20 @@ def _ytdlp_version():
         return None
 
 
-def _new_ydl():
+def _new_ydl(fast=True):
     import yt_dlp
 
     c = _config
+    clients = list(c.get('clients') or DEFAULT_CLIENTS)
+    yt_args = {
+        'player_client': [clients[0]] if fast and clients else clients,
+        # Fast path skips webpage, initial_data, DASH, and HLS manifests so a normal VOD resolves in a single
+        # /youtubei/v1/player POST (~100 ms instead of 5 serial requests taking 1.4–6 s). Livestreams or videos
+        # without progressive formats on the primary client fall back to `_new_ydl(fast=False)`.
+        'skip': ['dash', 'hls', 'translated_subs'] if fast else ['dash', 'translated_subs'],
+    }
+    if fast:
+        yt_args['player_skip'] = ['webpage', 'configs', 'js', 'initial_data']
     params = {
         'quiet': True,
         'no_warnings': False,
@@ -71,11 +82,7 @@ def _new_ydl():
         'extractor_retries': 1,
         'js_runtimes': {},
         'remote_components': [],
-        'extractor_args': {'youtube': {
-            'player_client': c.get('clients') or DEFAULT_CLIENTS,
-            # DASH manifests are never used (progressive itag 140/141 URLs only); HLS stays for livestreams.
-            'skip': ['dash', 'translated_subs'],
-        }},
+        'extractor_args': {'youtube': yt_args},
         'check_formats': False,
     }
     if c.get('cache_dir'):
@@ -115,7 +122,7 @@ def setup(config_json):
 
     Returns {"ok": true, "version", "python", "path", "updated", "update_error"}.
     """
-    global _ydl, _config
+    global _ydl, _ydl_full, _config
     try:
         _config = json.loads(config_json or '{}')
         ca = _config.get('ca_file')
@@ -125,6 +132,7 @@ def setup(config_json):
         if _config.get('cache_dir'):
             os.makedirs(_config['cache_dir'], exist_ok=True)
         _ydl = None
+        _ydl_full = None
         update_dir = _config.get('update_dir')
         yt_dlp, update_error = _import_ytdlp(update_dir)
         path = os.path.dirname(yt_dlp.__file__)
@@ -237,40 +245,58 @@ def _classify(msg):
     return 'other'
 
 
-_format_spec = None
-
-
-def _select_format(spec):
+def _select_format(ydl, spec):
     """YoutubeDL builds its format selector once from params['format']; rebuild it when the spec changes."""
-    global _format_spec
-    if spec != _format_spec or _ydl.params.get('format') != spec:
-        _ydl.params['format'] = spec
-        _ydl.format_selector = _ydl.build_format_selector(spec)
-        _format_spec = spec
+    if ydl.params.get('format') != spec:
+        ydl.params['format'] = spec
+        ydl.format_selector = ydl.build_format_selector(spec)
+
+
+def _extract(ydl, video_id, spec):
+    _select_format(ydl, spec)
+    info = ydl.extract_info(f'https://www.youtube.com/watch?v={video_id}', download=False, process=True)
+    return _result(video_id, info)
 
 
 def resolve(video_id, options_json='{}'):
     """Resolves one video. Options: format, fresh. Returns the `_result` dict on success,
     {"ok": false, "error", "kind"} otherwise."""
-    global _ydl, _format_spec
+    global _ydl, _ydl_full
     started = time.monotonic()
     del _log[:]
+    used = None
     try:
         opts = json.loads(options_json or '{}')
+        spec = opts.get('format') or _config.get('format') or DEFAULT_FORMAT
         if _ydl is None or opts.get('fresh'):
-            _ydl = _new_ydl()
-            _format_spec = None
-        _select_format(opts.get('format') or _config.get('format') or DEFAULT_FORMAT)
-        info = _ydl.extract_info(f'https://www.youtube.com/watch?v={video_id}', download=False, process=True)
-        out = _result(video_id, info)
+            _ydl = _new_ydl(fast=True)
+            _ydl_full = None
+        used = _ydl
+        try:
+            out = _extract(_ydl, video_id, spec)
+        except BaseException as fast_err:
+            if isinstance(fast_err, KeyboardInterrupt):
+                raise
+            fast_msg = str(fast_err)
+            if fast_msg.startswith('ERROR: '):
+                fast_msg = fast_msg[7:]
+            fast_kind = _classify(fast_msg)
+            # Terminal errors won't succeed on a slower full extract; only retry full mode for missing formats,
+            # livestreams (HLS skipped in fast mode), or extractor quirks.
+            if fast_kind in ('gone', 'rate', 'bot', 'login', 'network', 'ssl'):
+                raise
+            if _ydl_full is None:
+                _ydl_full = _new_ydl(fast=False)
+            used = _ydl_full
+            out = _extract(_ydl_full, video_id, spec)
     except BaseException as e:  # DownloadError, ExtractorError, KeyboardInterrupt from a cancelled call, ...
         msg = str(e)
         if msg.startswith('ERROR: '):
             msg = msg[7:]
         out = {'ok': False, 'error': msg, 'kind': _classify(msg), 'type': type(e).__name__}
     try:
-        if _ydl is not None and _config.get('cookie_file'):
-            _ydl.cookiejar.save()
+        if used is not None and _config.get('cookie_file'):
+            used.cookiejar.save()
     except Exception as e:
         _keep('warning', f'cookie save failed: {e}')
     out['ms'] = int((time.monotonic() - started) * 1000)

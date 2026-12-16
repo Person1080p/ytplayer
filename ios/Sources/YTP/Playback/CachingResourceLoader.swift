@@ -189,6 +189,12 @@ final class ItemFactory {
             return prepared(Self.fileAsset(file), source: source, track: track, uid: uid, cacheVideoId: r.videoId, stream: nil,
                             knownDuration: fix?.duration ?? r.durationSeconds)
         }
+        if r.itag != 18, let hlsURL = await LocalStreamServer.shared.register(stream) {
+            stream.startStreaming()
+            return prepared(AVURLAsset(url: hlsURL), source: source, track: track, uid: uid, cacheVideoId: r.videoId, stream: stream,
+                            knownDuration: r.durationSeconds)
+        }
+        stream.startStreaming()
         return prepared(stream.makeAsset(), source: source, track: track, uid: uid, cacheVideoId: r.videoId, stream: stream,
                         knownDuration: r.durationSeconds)
     }

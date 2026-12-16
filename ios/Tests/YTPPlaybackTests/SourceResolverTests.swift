@@ -267,5 +267,13 @@ final class FakeMissing: MissingAudioStore, @unchecked Sendable {
         r.clearUnreachable()
         _ = try await r.resolve(track, budgetKbps: nil)
         #expect(slow.calls == 2)
+
+        // Second consecutive timeout after cooldown expires escalates to 5x (300 s), still skipped at +90 s.
+        clock.advance(61)
+        _ = try await r.resolve(track, budgetKbps: nil)
+        #expect(slow.calls == 3)
+        clock.advance(90)
+        _ = try await r.resolve(track, budgetKbps: nil)
+        #expect(slow.calls == 3, "escalated cooldown should still skip Plex at +90 s")
     }
 }

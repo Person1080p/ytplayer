@@ -23,6 +23,14 @@ import YTPPlayback
 final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDataDelegate, @unchecked Sendable {
     static let scheme = "ytpaudio"
     static let readPiece = 1 << 20
+    /// Progressive chunks served to the loopback HLS reader (backpressured per send).
+    static let httpReadPiece = 256 * 1024
+    /// Bounded googlevideo range size: small enough that mid-song seeks jump immediately on cellular without waiting
+    /// for a multi-megabyte chunk to drain, while still well below YouTube's throttle threshold.
+    static let streamChunkSize: Int64 = 1 * 1024 * 1024
+    /// Keep slot 1 uncontested until the header + first ~10 s fragment (~160–256 KB) have arrived so a second
+    /// parallel download never steals cellular bandwidth from time-to-first-audio.
+    static let firstPlayableBytes: Int64 = 256 * 1024
 
     let queue: DispatchQueue
     let part: CachePartFile
@@ -32,6 +40,11 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
     private let onSpeed: @Sendable (Double) -> Void
     private var session: URLSession?
     private var pending: [AVAssetResourceLoadingRequest] = []
+    private var httpReaders: [UUID: HTTPReader] = [:]
+    private var headerWaiters: [@Sendable (Result<Mp4HeaderFix.Result, YTPError>) -> Void] = []
+    private var onInvalidate: (@Sendable () -> Void)?
+    private var terminalError: YTPError?
+    private let createdAt = Date()
     private var tasks: [Int: Chunk] = [:]
     private var invalidated = false
     private var reresolving = false
@@ -50,6 +63,23 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
     private var gate: Mp4HeaderGate
     private let lengthLock = NSLock()
     private var indexedLength: Double?
+
+    final class HTTPReader {
+        let range: ClosedRange<Int64>
+        var cursor: Int64
+        var inFlight = false
+        let onChunk: @Sendable (Data, Bool, @escaping @Sendable () -> Void) -> Void
+        let onError: @Sendable () -> Void
+        init(range: ClosedRange<Int64>,
+             onChunk: @escaping @Sendable (Data, Bool, @escaping @Sendable () -> Void) -> Void,
+             onError: @escaping @Sendable () -> Void) {
+            self.range = range
+            self.cursor = range.lowerBound
+            self.onChunk = onChunk
+            self.onError = onError
+        }
+        var end: Int64 { range.upperBound + 1 }
+    }
 
     final class Chunk {
         let range: ClosedRange<Int64>
@@ -72,7 +102,9 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
         self.reresolve = reresolve
         self.onSpeed = onSpeed
         self.queue = DispatchQueue(label: "ytp.stream.\(resolved.videoId)")
-        self.gate = Mp4HeaderGate(total: part.total)
+        // 4 KiB covers ftyp + moov + sidx (~1.1 KiB on normal songs) so the HLS playlist can be served from the very
+        // first TCP packet; longer mixes whose sidx exceeds 4 KiB ask for exact box.end automatically.
+        self.gate = Mp4HeaderGate(total: part.total, initialRead: 4 * 1024)
         super.init()
         let ops = OperationQueue()
         ops.maxConcurrentOperationCount = 1
@@ -135,10 +167,71 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
     /// The client that produced the URL (recovery step 1 starts after it).
     var client: InnerTubeClientKind { queue.sync { resolved.client } }
 
+    /// MIME type for the loopback HTTP server.
+    var mediaMIME: String { queue.sync { resolved.itag == 18 ? "video/mp4" : "audio/mp4" } }
+
     func makeAsset() -> AVURLAsset {
         let asset = AVURLAsset(url: assetURL)
         asset.resourceLoader.setDelegate(self, queue: queue)
         return asset
+    }
+
+    /// Starts fetching from byte 0 immediately so the head + first fragment overlap AVPlayerItem setup.
+    func startStreaming() {
+        queue.async { self.schedule() }
+    }
+
+    func setOnInvalidate(_ handler: @escaping @Sendable () -> Void) {
+        queue.async {
+            if self.invalidated {
+                handler()
+            } else {
+                self.onInvalidate = handler
+            }
+        }
+    }
+
+    /// Calls `completion` once the MP4 header (`moov` + `sidx`) has been examined (or on failure).
+    func waitForHeader(_ completion: @escaping @Sendable (Result<Mp4HeaderFix.Result, YTPError>) -> Void) {
+        queue.async {
+            if self.invalidated {
+                completion(.failure(.cancelled))
+                return
+            }
+            if let err = self.terminalError {
+                completion(.failure(err))
+                return
+            }
+            self.decideHeader()
+            if let result = self.gate.result {
+                completion(.success(result))
+                return
+            }
+            self.headerWaiters.append(completion)
+            self.schedule()
+        }
+    }
+
+    /// Registers a loopback HTTP reader for `range`, prioritizing `range.lowerBound` and streaming bytes progressively.
+    func addHTTPReader(id: UUID, range: ClosedRange<Int64>,
+                       onChunk: @escaping @Sendable (Data, Bool, @escaping @Sendable () -> Void) -> Void,
+                       onError: @escaping @Sendable () -> Void) {
+        queue.async {
+            if self.invalidated || self.terminalError != nil {
+                onError()
+                return
+            }
+            self.httpReaders[id] = HTTPReader(range: range, onChunk: onChunk, onError: onError)
+            self.serve()
+            self.schedule()
+        }
+    }
+
+    func removeHTTPReader(id: UUID) {
+        queue.async {
+            self.httpReaders.removeValue(forKey: id)
+            self.schedule()
+        }
     }
 
     /// Download-then-play (strategy B): fetch the whole file, return when it's complete.
@@ -163,6 +256,8 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
         queue.async {
             guard !self.invalidated else { return }
             self.invalidated = true
+            let inv = self.onInvalidate
+            self.onInvalidate = nil
             if let o = self.restoreObserver { NotificationCenter.default.removeObserver(o) }
             self.restoreObserver = nil
             for c in self.tasks.values { c.task?.cancel() }
@@ -170,9 +265,16 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
             self.session?.invalidateAndCancel()
             self.session = nil
             self.pending = []
+            let hw = self.headerWaiters
+            self.headerWaiters = []
+            for cb in hw { cb(.failure(.cancelled)) }
+            let readers = Array(self.httpReaders.values)
+            self.httpReaders = [:]
+            for r in readers { r.onError() }
             let w = self.waiters
             self.waiters = []
             for c in w { c.resume(throwing: YTPError.cancelled) }
+            inv?()
         }
     }
 
@@ -199,9 +301,16 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
         let decided = gate.update(available: part.available(from: 0)) { n in part.read(at: 0, maxLength: n).map { [UInt8]($0) } }
         guard decided, let result = gate.result else { return }
         lengthLock.withLock { indexedLength = result.duration }
+        let headMs = Int(Date().timeIntervalSince(createdAt) * 1000)
+        if let idx = result.index {
+            PlaybackDiagnostics.shared.record("stream", "\(videoId) head \(headMs) ms · hls \(idx.segments.count) segs")
+        }
         if let patch = result.patch {
             Log.info("stream \(videoId): length fix on the moov (\(patch.bytes.count) bytes), real length \(result.duration.map { String(format: "%.3f", $0) } ?? "from fragments") s")
         }
+        let hw = headerWaiters
+        headerWaiters = []
+        for cb in hw { cb(.success(result)) }
     }
 
     /// Answers every pending request as far as the part file allows.
@@ -237,13 +346,47 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
             }
         }
         pending = still
+        pumpHTTPReaders()
+    }
+
+    /// Streams available bytes to every loopback HTTP reader (backpressured per send).
+    private func pumpHTTPReaders() {
+        guard gate.isDecided, !httpReaders.isEmpty else { return }
+        for (id, reader) in Array(httpReaders) {
+            guard !reader.inFlight else { continue }
+            let want = reader.end - reader.cursor
+            guard want > 0 else {
+                httpReaders.removeValue(forKey: id)
+                continue
+            }
+            guard let raw = part.read(at: reader.cursor, maxLength: Int(min(Int64(Self.httpReadPiece), want))), !raw.isEmpty else {
+                continue
+            }
+            let data = gate.overlay(raw, at: reader.cursor)
+            reader.cursor += Int64(raw.count)
+            let isLast = reader.cursor >= reader.end
+            reader.inFlight = true
+            if isLast { httpReaders.removeValue(forKey: id) }
+            let queue = self.queue
+            reader.onChunk(data, isLast) { [weak self] in
+                queue.async { [weak self] in
+                    guard let self else { return }
+                    if let current = self.httpReaders[id] {
+                        current.inFlight = false
+                        self.pumpHTTPReaders()
+                    }
+                }
+            }
+        }
     }
 
     /// Starts chunk requests per `ChunkScheduler`.
     private func schedule() {
         guard !invalidated, !reresolving, session != nil else { return }
         // The head first: nothing plays before the length fix is decided.
-        let focus = gate.isDecided ? (pending.compactMap { $0.dataRequest?.currentOffset }.min() ?? 0) : 0
+        let loaderFocus = pending.compactMap { $0.dataRequest?.currentOffset }.min()
+        let httpFocus = httpReaders.values.map(\.cursor).min()
+        let focus = gate.isDecided ? ([loaderFocus, httpFocus].compactMap { $0 }.min() ?? 0) : 0
         let ids = Array(tasks.keys)
         let remaining = ids.compactMap { tasks[$0]?.remaining }
         for i in ChunkScheduler.toCancel(inFlight: remaining, have: part.ranges, focus: focus) where i < ids.count {
@@ -257,8 +400,12 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
             if Date() >= reresolveNotBefore { rejectAndReresolve(fromRejection: false) }
             return
         }
-        while let r = ChunkScheduler.next(total: part.total, have: part.ranges, inFlight: tasks.values.map(\.remaining),
-                                          focus: focus, prefetchAll: true) {
+        // Keep chunk 0 uncontested until the first playable audio fragment is in so cellular bandwidth isn't split
+        // during startup; once the first fragment is ready (or on a mid-song seek), run two 1 MiB chunks in parallel.
+        let limit = (focus < Self.firstPlayableBytes && part.available(from: 0) < min(Self.firstPlayableBytes, part.total)) ? 1 : ChunkScheduler.maxInFlight
+        while tasks.count < limit,
+              let r = ChunkScheduler.next(total: part.total, have: part.ranges, inFlight: tasks.values.map(\.remaining),
+                                          focus: focus, prefetchAll: true, chunkSize: Self.streamChunkSize) {
             start(r)
         }
     }
@@ -318,6 +465,9 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
         part.write(slice, at: chunk.cursor)
         chunk.cursor += Int64(slice.count)
         chunk.bytes += slice.count
+        if part.available(from: 0) >= min(Self.firstPlayableBytes, part.total), tasks.count < ChunkScheduler.maxInFlight {
+            schedule()
+        }
         serve()
     }
 
@@ -415,11 +565,18 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
 
     private func failAll(_ error: YTPError) {
         reresolving = false
+        terminalError = error
         for c in tasks.values { c.task?.cancel() }
         tasks = [:]
         let reqs = pending
         pending = []
         for r in reqs where !r.isFinished && !r.isCancelled { r.finishLoading(with: error) }
+        let hw = headerWaiters
+        headerWaiters = []
+        for cb in hw { cb(.failure(error)) }
+        let readers = Array(httpReaders.values)
+        httpReaders = [:]
+        for r in readers { r.onError() }
         finishWaiters(error)
     }
 
