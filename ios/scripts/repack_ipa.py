@@ -213,6 +213,41 @@ def patch_sdk_version(binary, version):
         fh.seek(0); fh.write(data); fh.truncate()
 
 
+def verify_appintents_binary(binary, actions_data):
+    """Fail if the app binary stripped AppIntents.framework or any intent/provider nominal type descriptor."""
+    import struct
+    with open(binary, 'rb') as fh:
+        data = fh.read()
+    magic, _cpu, _sub, _ftype, ncmds = struct.unpack_from('<IiiII', data, 0)
+    if magic != 0xFEEDFACF:
+        raise SystemExit(f'{binary}: not a thin 64-bit Mach-O (magic {magic:#x})')
+    off, has_appintents, strtab = 32, False, b''
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from('<II', data, off)
+        if cmd in (0xC, 0x80000018):  # LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB
+            str_off = struct.unpack_from('<I', data, off + 8)[0]
+            dylib = data[off + str_off:off + size].split(b'\x00', 1)[0]
+            if b'AppIntents.framework/AppIntents' in dylib:
+                has_appintents = True
+        elif cmd == 0x2:  # LC_SYMTAB
+            _symoff, _nsyms, stroff, strsize = struct.unpack_from('<IIII', data, off + 8)
+            strtab = data[stroff:stroff + strsize]
+        off += size
+    if not has_appintents:
+        raise SystemExit(f'{binary}: AppIntents.framework not linked (types were dead-stripped in release?)')
+    needed = []
+    for act in actions_data.get('actions', {}).values():
+        m = act.get('mangledTypeName')
+        if m:
+            needed.append(m)
+    prov = actions_data.get('autoShortcutProviderMangledName')
+    if prov:
+        needed.append(prov)
+    missing = [m for m in needed if f'_$s{m}Mn'.encode() not in strtab]
+    if missing:
+        raise SystemExit(f'{binary}: AppIntents types stripped from binary: {", ".join(missing)}')
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--ipa', required=True)
@@ -312,9 +347,12 @@ def main():
         if not os.path.isfile(actions):
             raise SystemExit(f'{a.appintents} has no extract.actionsdata')
         with open(actions) as fh:
-            names = sorted(json.load(fh).get('actions', {}))
+            actions_data = json.load(fh)
+        names = sorted(actions_data.get('actions', {}))
+        exe = plistlib.load(open(os.path.join(app, 'Info.plist'), 'rb'))['CFBundleExecutable']
+        verify_appintents_binary(os.path.join(app, exe), actions_data)
         copytree(a.appintents, os.path.join(app, 'Metadata.appintents'))
-        log(f'Metadata.appintents embedded (actions: {", ".join(names)})')
+        log(f'Metadata.appintents embedded (actions: {", ".join(names)}; binary verified)')
 
     # 8. Zip.
     write_ipa(a.stage, a.out)
