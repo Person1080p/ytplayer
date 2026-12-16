@@ -30,9 +30,25 @@ final class NowPlayingCenter {
     /// The thumbnail being loaded right now, so repeated updates for the same song don't restart the load.
     private var artworkLoading: String?
     var artworkURL: @Sendable (String?) async -> URL? = { _ in nil }
+    /// Instant cached / overridden cover URL, when already known (avoids flashing the thumbnail).
+    var cachedArtworkURL: @Sendable (Track) async -> URL? = { _ in nil }
     /// The album cover from the Artwork sources (nil = keep the thumbnail), and a warm-up for the next song.
     var betterArtworkURL: @Sendable (Track) async -> URL? = { _ in nil }
     var prefetchArtwork: (Track) -> Void = { _ in }
+
+    /// Clears cached artwork state so the next `update` immediately reloads the current track's cover
+    /// (e.g. after a manual artwork override or reset).
+    func invalidateArtwork() {
+        artworkTask?.cancel()
+        artworkTask = nil
+        artwork = nil
+        artworkFor = nil
+        artworkLoading = nil
+    }
+
+    private static func artworkKey(for track: Track) -> String {
+        "\(track.videoId)|\(track.thumbnail ?? "")"
+    }
 
     /// Pushes when something the lock screen shows changed, or `force` (after a seek).
     func update(track: Track?, snapshot: PlayerSnapshot, queue: Queue, force: Bool = false) {
@@ -51,13 +67,14 @@ final class NowPlayingCenter {
             }
             return
         }
-        // Artwork follows the song's thumbnail, not the queue-item uid: at a gapless boundary the uid changes before
-        // the queue reports the new track (the uid-keyed reload then fetched the OLD song's cover and never retried,
-        // so the lock screen kept the previous artwork under the new title). Checked before the "nothing changed" guard.
-        if track.thumbnail != artworkFor, track.thumbnail != artworkLoading {
+        // Artwork follows the song's id + thumbnail, not the queue-item uid: at a gapless boundary the uid changes
+        // before the queue reports the new track (the uid-keyed reload then fetched the OLD song's cover and never
+        // retried, so the lock screen kept the previous artwork under the new title). Checked before the guard.
+        let artKey = Self.artworkKey(for: track)
+        if artKey != artworkFor, artKey != artworkLoading {
             artwork = nil
             artworkFor = nil
-            loadArtwork(track)
+            loadArtwork(track, key: artKey)
         }
         if queue.items.indices.contains(queue.index + 1) { prefetchArtwork(queue.items[queue.index + 1].track) }
         let duration = snapshot.duration > 0 ? snapshot.duration : Double(track.duration ?? 0)
@@ -106,39 +123,47 @@ final class NowPlayingCenter {
         MPMediaItemArtwork(boundsSize: CGSize(width: 544, height: 544)) { @Sendable _ in image }
     }
 
-    private func loadArtwork(_ track: Track) {
+    private func loadArtwork(_ track: Track, key: String) {
         artworkTask?.cancel()
-        artworkLoading = track.thumbnail
-        guard let thumb = track.thumbnail else { return }
+        artworkLoading = key
+        let thumb = track.thumbnail
         let resolve = artworkURL
+        let cached = cachedArtworkURL
         let better = betterArtworkURL
         artworkTask = Task.detached(priority: .utility) { [weak self] in
-            // The thumbnail first (instant), then the looked-up album cover replaces it without ever delaying audio.
-            let image: UIImage?
-            if let url = await resolve(thumb) { image = await ImageCache.shared.image(for: url) } else { image = nil }
-            guard !Task.isCancelled else { return }
-            if let image {
+            // Instant override or already-cached album cover: apply directly without flashing the thumbnail.
+            if let url = await cached(track), let cover = await ImageCache.shared.image(for: url), !Task.isCancelled {
                 await MainActor.run { [weak self] in
-                    guard let self, self.artworkLoading == thumb else { return }
-                    self.apply(image, for: track, thumb: thumb, source: "thumbnail")
+                    guard let self, self.artworkLoading == key else { return }
+                    self.apply(cover, for: track, key: key, source: "cover")
+                    self.artworkLoading = nil
+                }
+                return
+            }
+            guard !Task.isCancelled else { return }
+            // The thumbnail first (instant), then the looked-up album cover replaces it without ever delaying audio.
+            if let thumb, let url = await resolve(thumb), let image = await ImageCache.shared.image(for: url), !Task.isCancelled {
+                await MainActor.run { [weak self] in
+                    guard let self, self.artworkLoading == key else { return }
+                    self.apply(image, for: track, key: key, source: "thumbnail")
                 }
             }
             if let url = await better(track), let cover = await ImageCache.shared.image(for: url), !Task.isCancelled {
                 await MainActor.run { [weak self] in
-                    guard let self, self.artworkLoading == thumb else { return }
-                    self.apply(cover, for: track, thumb: thumb, source: "cover")
+                    guard let self, self.artworkLoading == key else { return }
+                    self.apply(cover, for: track, key: key, source: "cover")
                 }
             }
             await MainActor.run { [weak self] in
-                if self?.artworkLoading == thumb { self?.artworkLoading = nil }
+                if self?.artworkLoading == key { self?.artworkLoading = nil }
             }
         }
     }
 
-    private func apply(_ image: UIImage, for track: Track, thumb: String, source: String) {
+    private func apply(_ image: UIImage, for track: Track, key: String, source: String) {
         let art = Self.makeArtwork(image)
         artwork = art
-        artworkFor = thumb
+        artworkFor = key
         var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
         guard (info[MPMediaItemPropertyTitle] as? String) == track.title else { return }
         info[MPMediaItemPropertyArtwork] = art

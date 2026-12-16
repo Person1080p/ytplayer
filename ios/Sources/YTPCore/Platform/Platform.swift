@@ -174,6 +174,8 @@ public struct AppPaths: Hashable, Sendable {
     public var appMusic: URL { documents.appendingPathComponent("Music", isDirectory: true) }
     /// Embedded cover art extracted from the music folder.
     public var folderArt: URL { base.appendingPathComponent("folder-art", isDirectory: true) }
+    /// User-picked custom photos for manual artwork overrides (`ytp-custom://<filename>`).
+    public var customArt: URL { base.appendingPathComponent("custom-art", isDirectory: true) }
     /// Image cache for remote artwork.
     public var artwork: URL { base.appendingPathComponent("art", isDirectory: true) }
 

@@ -53,6 +53,17 @@ public enum ArtworkSourceID: String, CaseIterable, Codable, Sendable {
         }
     }
 
+    public var shortTitle: String {
+        switch self {
+        case .plex: "Plex"
+        case .itunes: "iTunes"
+        case .deezer: "Deezer"
+        case .coverart: "Cover Art"
+        case .lastfm: "Last.fm"
+        case .youtube: "YouTube"
+        }
+    }
+
     public var detail: String {
         switch self {
         case .plex: "Covers from your own Plex music library"
@@ -107,10 +118,88 @@ public enum ArtworkSources {
     public static func signature(_ list: [ArtworkSourcePref]) -> String { walk(list).map(\.rawValue).joined(separator: ",") }
 }
 
+/// A user-chosen per-track cover override stored in `artwork_overrides`. Never expires and survives cache clears.
+public struct ArtworkOverride: Hashable, Sendable {
+    public static let originalSource = "original"
+    public static let customSource = "custom"
+    public static let photoSource = "photo"
+
+    public var videoId: String
+    /// `nil` when `source == "original"` (suppresses automatic lookup and displays `track.thumbnail`).
+    public var url: String?
+    /// Provider rawValue (`"itunes"`, `"deezer"`, …), `"custom"`, `"photo"`, or `"original"`.
+    public var source: String
+    public var at: Int
+
+    public init(videoId: String, url: String?, source: String, at: Int) {
+        self.videoId = videoId
+        self.url = url
+        self.source = source
+        self.at = at
+    }
+
+    public var isOriginal: Bool { source == Self.originalSource || url == nil }
+
+    public var sourceDisplayName: String {
+        if let id = ArtworkSourceID(rawValue: source) { return id.title }
+        switch source {
+        case Self.originalSource: return "Original thumbnail"
+        case Self.customSource: return "Custom URL"
+        case Self.photoSource: return "Photo library"
+        default: return source
+        }
+    }
+}
+
+/// A selectable cover candidate returned by a provider during manual artwork search.
+public struct ArtworkCandidate: Hashable, Identifiable, Sendable {
+    public var id: String { url }
+    /// `https://…` or a pseudo URL (`ytp-plex://…`) resolved by `ArtworkResolver.url(for:)`.
+    public var url: String
+    public var source: ArtworkSourceID
+    public var title: String
+    public var subtitle: String
+    public var confidence: Double
+
+    public init(url: String, source: ArtworkSourceID, title: String, subtitle: String, confidence: Double) {
+        self.url = url
+        self.source = source
+        self.title = title
+        self.subtitle = subtitle
+        self.confidence = confidence
+    }
+}
+
+/// Snapshot of where a track's currently shown artwork comes from (for the picker UI).
+public struct ArtworkCurrentInfo: Equatable, Sendable {
+    public var url: String?
+    public var sourceLabel: String
+    public var isOverridden: Bool
+    public var isOriginalOverride: Bool
+    public var override: ArtworkOverride?
+
+    public init(url: String?, sourceLabel: String, isOverridden: Bool, isOriginalOverride: Bool, override: ArtworkOverride? = nil) {
+        self.url = url
+        self.sourceLabel = sourceLabel
+        self.isOverridden = isOverridden
+        self.isOriginalOverride = isOriginalOverride
+        self.override = override
+    }
+}
+
 /// A source of album covers. Throws on transport trouble (the walk then skips it and doesn't negative-cache).
 public protocol ArtworkProvider: Sendable {
     var id: ArtworkSourceID { get }
     func find(_ query: ArtworkQuery) async throws -> ArtworkMatch?
+    func search(_ query: String, limit: Int) async throws -> [ArtworkCandidate]
+}
+
+public extension ArtworkProvider {
+    func search(_ query: String, limit: Int) async throws -> [ArtworkCandidate] {
+        let q = ArtworkQuery(artist: query, album: nil, title: query)
+        guard let m = try await find(q) else { return [] }
+        return [ArtworkCandidate(url: m.url, source: id, title: query, subtitle: id.title, confidence: m.confidence)]
+    }
 }
 
 /// Title / artist cleaning and the confidence maths shared by the providers.
@@ -147,5 +236,35 @@ public enum ArtworkText {
 
     public static func hasEnough(_ q: ArtworkQuery) -> Bool {
         !normalize(q.title).isEmpty && !primaryArtist(q.artist).isEmpty
+    }
+
+    /// Relevance score (0...1) for a free-text manual artwork query against a candidate's title and subtitle (artist/album).
+    public static func searchRelevance(query: String, title: String, subtitle: String, extraTitle: String? = nil) -> Double {
+        let qNorm = normalize(query)
+        guard !qNorm.isEmpty else { return 0 }
+        let tNorm = normalize(title)
+        let sNorm = normalize(subtitle)
+        let combined = normalize("\(subtitle) \(title)")
+        let reversed = normalize("\(title) \(subtitle)")
+        var best = max(
+            Matching.similarity(qNorm, combined),
+            Matching.similarity(qNorm, reversed),
+            Matching.similarity(qNorm, tNorm) * 0.92
+        )
+        if let extra = extraTitle, !extra.isEmpty {
+            let eCombined = normalize("\(subtitle) \(extra)")
+            best = max(best, Matching.similarity(qNorm, eCombined), Matching.similarity(qNorm, normalize(extra)) * 0.9)
+        }
+        let qTokens = Set(qNorm.split(separator: " ").map(String.init))
+        var cTokens = Set(combined.split(separator: " ").map(String.init))
+        if let extra = extraTitle, !extra.isEmpty {
+            cTokens.formUnion(normalize(extra).split(separator: " ").map(String.init))
+        }
+        if !qTokens.isEmpty {
+            let overlap = Double(qTokens.intersection(cTokens).count) / Double(qTokens.count)
+            let tokenScore = overlap * 0.85 + best * 0.15
+            if !sNorm.isEmpty || !tNorm.isEmpty { best = max(best, tokenScore) }
+        }
+        return min(1.0, max(0.0, best))
     }
 }

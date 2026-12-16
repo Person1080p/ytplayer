@@ -80,6 +80,9 @@ public enum Schema {
       id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL,
       attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, history_id INTEGER);
     CREATE INDEX IF NOT EXISTS scrobble_queue_target ON scrobble_queue(target, next_at);
+    -- Per-track manual artwork overrides (never expire, survive artwork cache clears and provider reordering).
+    CREATE TABLE IF NOT EXISTS artwork_overrides (
+      video_id TEXT PRIMARY KEY, url TEXT, source TEXT NOT NULL, at INTEGER NOT NULL);
     """
 
     /// Creates/updates the schema. v1 is the script above; v2 (server sync, `SyncSchema`) is additive and runs in one

@@ -68,7 +68,7 @@ public struct DataServices: Sendable {
         let pl = playlists
         reporter.artHook.set { await pl.artOnPlay(videoId: $0) }
         artwork = ArtworkResolver(settings: kv, secrets: secrets,
-                                  service: ArtworkService.standard(settings: kv, db: store.db, http: http, artworkHTTP: artworkHTTP, clock: clock, plex: plex, lastfm: lastfm))
+                                  service: ArtworkService.standard(settings: kv, db: store.db, http: http, artworkHTTP: artworkHTTP, clock: clock, plex: plex, lastfm: lastfm, changes: changes))
         lyrics = LyricsService(db: store.db, http: http, youtube: youtube, clock: clock)
     }
 }

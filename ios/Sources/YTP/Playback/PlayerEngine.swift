@@ -103,12 +103,17 @@ final class PlayerEngine: PlayerControlling {
         cast.artworkURL = { thumb in await artwork.url(for: thumb) }
         cast.playIntent = { [weak self] in self?.machine.snapshot.playing ?? false }
         cast.onFlow = { [weak self] action in self?.castFlow(action) }
+        nowPlaying.cachedArtworkURL = { track in
+            guard let cover = artwork.cachedCover(for: track) else { return nil }
+            return await artwork.url(for: cover)
+        }
         nowPlaying.betterArtworkURL = { track in
             guard let cover = await artwork.betterCover(for: track, priority: .high) else { return nil }
             return await artwork.url(for: cover)
         }
         nowPlaying.prefetchArtwork = { track in artwork.prefetchCover(track) }
         artwork.setFolderArtDirectory(env.paths.folderArt)
+        artwork.setCustomArtDirectory(env.paths.customArt)
         let folder = env.folder
         Task.detached(priority: .userInitiated) { folder.restoreAtLaunch() }
         // Warm embedded Python + yt-dlp after launch settles so the first YouTube song doesn't pay a 3–4 s import stall.
@@ -234,6 +239,11 @@ final class PlayerEngine: PlayerControlling {
                 case .devicePrefs(let p): self.devicePrefsChanged(p)
                 case .prefs: Task { await self.cache.purge() }
                 case .liked: self.refreshLiked(force: true)
+                case .artwork(let videoId):
+                    if self.queue.current?.track.videoId == videoId {
+                        self.nowPlaying.invalidateArtwork()
+                        self.syncNowPlaying(force: true)
+                    }
                 default: break
                 }
             }

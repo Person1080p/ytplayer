@@ -141,10 +141,13 @@ public final class LibraryHub: Sendable {
 
 /// `ArtworkResolving` for pseudo URLs (spec-server 8.4).
 public final class ArtworkResolver: ArtworkResolving, @unchecked Sendable {
+    public static let customPrefix = "ytp-custom://"
+
     let settings: any KeyValueStore
     let secrets: any SecretStore
     private let lock = NSLock()
     private var folderArt: URL?
+    private var customArt: URL?
 
     /// Album-cover lookup behind the thumbnail (nil in tests that only need the pseudo URLs).
     public let service: ArtworkService?
@@ -156,7 +159,7 @@ public final class ArtworkResolver: ArtworkResolving, @unchecked Sendable {
     /// The looked-up cover for a track if one is already cached (instant), else nil: show the thumbnail.
     public func cachedCover(for track: Track) -> String? { service?.cached(for: track) }
 
-    /// Looks the cover up (cache, then the provider walk). nil = keep the thumbnail.
+    /// Looks the cover up (per-track override, cache, then the provider walk). nil = keep the thumbnail.
     public func betterCover(for track: Track, priority: ArtworkPriority = .low) async -> String? {
         await service?.resolve(track, priority: priority)
     }
@@ -165,6 +168,79 @@ public final class ArtworkResolver: ArtworkResolving, @unchecked Sendable {
 
     /// Where agent B's scanner writes `<id>.jpg` cover files for `ytp-folder://<id>` (optional wiring).
     public func setFolderArtDirectory(_ url: URL?) { lock.withLock { folderArt = url } }
+
+    /// Where user-chosen Photos covers are written as JPEG files for `ytp-custom://<filename>`.
+    public func setCustomArtDirectory(_ url: URL?) { lock.withLock { customArt = url } }
+
+    public func customArtDirectory() -> URL? { lock.withLock { customArt } }
+
+    // MARK: Manual overrides & search
+
+    public func override(for videoId: String) -> ArtworkOverride? {
+        service?.override(for: videoId)
+    }
+
+    public func currentInfo(for track: Track) -> ArtworkCurrentInfo {
+        service?.currentInfo(for: track) ?? ArtworkCurrentInfo(url: track.thumbnail, sourceLabel: "Original thumbnail",
+                                                               isOverridden: false, isOriginalOverride: false)
+    }
+
+    public func setOverride(for videoId: String, url: String?, source: String) {
+        let previous = service?.override(for: videoId)?.url
+        service?.setOverride(for: videoId, url: url, source: source)
+        cleanupCustomFileIfUnused(previous, replacingWith: url)
+    }
+
+    public func setOriginalOverride(for videoId: String) {
+        setOverride(for: videoId, url: nil, source: ArtworkOverride.originalSource)
+    }
+
+    public func resetOverride(for track: Track) {
+        let previous = service?.override(for: track.videoId)?.url
+        service?.resetOverride(for: track)
+        cleanupCustomFileIfUnused(previous, replacingWith: nil)
+    }
+
+    /// Saves JPEG bytes into `custom-art/` and records a `"photo"` override for `videoId`. Returns `ytp-custom://<filename>`.
+    @discardableResult
+    public func setCustomPhoto(_ jpegData: Data, for videoId: String) throws -> String {
+        let pseudoURL = try saveCustomPhoto(jpegData, for: videoId)
+        setOverride(for: videoId, url: pseudoURL, source: ArtworkOverride.photoSource)
+        return pseudoURL
+    }
+
+    /// Writes JPEG bytes into `custom-art/` and returns its `ytp-custom://<filename>` pseudo URL.
+    public func saveCustomPhoto(_ jpegData: Data, for videoId: String) throws -> String {
+        guard let dir = lock.withLock({ customArt }) else {
+            throw YTPError.notConfigured("Custom artwork directory is not configured")
+        }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let safe = String(videoId.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? Character($0) : "_" }.prefix(40))
+        let name = "\(safe.isEmpty ? "art" : safe)-\(UUID().uuidString.prefix(8).lowercased()).jpg"
+        let file = dir.appendingPathComponent(name)
+        try jpegData.write(to: file, options: .atomic)
+        return Self.customPrefix + name
+    }
+
+    public func searchCandidates(query: String, track: Track? = nil, perProviderLimit: Int = 8) async -> [ArtworkCandidate] {
+        await service?.searchCandidates(query: query, track: track, perProviderLimit: perProviderLimit) ?? []
+    }
+
+    private func cleanupCustomFileIfUnused(_ oldURL: String?, replacingWith newURL: String?) {
+        guard let oldURL, oldURL != newURL, oldURL.hasPrefix(Self.customPrefix) else { return }
+        if service?.referencesOverrideURL(oldURL) == true { return }
+        guard let file = customArtFileURL(for: oldURL) else { return }
+        try? FileManager.default.removeItem(at: file)
+    }
+
+    private func customArtFileURL(for pseudoURL: String) -> URL? {
+        guard pseudoURL.hasPrefix(Self.customPrefix) else { return nil }
+        let name = String(pseudoURL.dropFirst(Self.customPrefix.count))
+        guard let dir = lock.withLock({ customArt }),
+              !name.isEmpty, !name.contains("/"), !name.contains("\\"), !name.contains(".."),
+              name.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil else { return nil }
+        return dir.appendingPathComponent(name)
+    }
 
     public func url(for thumbnail: String?) async -> URL? {
         guard let t = thumbnail, !t.isEmpty else { return nil }
@@ -185,6 +261,10 @@ public final class ArtworkResolver: ArtworkResolving, @unchecked Sendable {
             let id = String(t.dropFirst("ytp-folder://".count))
             guard let dir = lock.withLock({ folderArt }), MediaID.isValidAnyId(id) else { return nil }
             let file = dir.appendingPathComponent(id + ".jpg")
+            return FileManager.default.fileExists(atPath: file.path) ? file : nil
+        }
+        if t.hasPrefix(Self.customPrefix) {
+            guard let file = customArtFileURL(for: t) else { return nil }
             return FileManager.default.fileExists(atPath: file.path) ? file : nil
         }
         return nil

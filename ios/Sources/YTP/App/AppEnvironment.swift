@@ -57,6 +57,8 @@ final class AppEnvironment {
         audioCache = AudioCacheStore(directory: paths.audioCache, legacyDirectory: paths.legacyAudioCache, settings: store.settings, clock: clock)
         data = DataServices(store: store, youtube: youtube.api, youtubeAuth: youtube.auth, audioCache: audioCache,
                             http: http, artworkHTTP: artworkHTTP, secrets: secrets, clock: clock, random: random, changes: changes, notifier: notifier)
+        data.artwork.setFolderArtDirectory(paths.folderArt)
+        data.artwork.setCustomArtDirectory(paths.customArt)
         folder = FolderAccessManager(index: data.folder, settings: store.settings, artDirectory: paths.folderArt, changes: changes,
                                    documents: paths.documents)
         let resolver = PlaybackSourceResolver(planner: data.planner, libraries: data.librarySources, folder: folder,

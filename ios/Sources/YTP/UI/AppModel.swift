@@ -11,6 +11,7 @@ enum AppSheet: Identifiable, Equatable {
     case trackMenu(Track)
     case playlistPicker([Track])
     case audioSource(Track)
+    case artwork(Track)
     /// Up next / history (Now Playing button, mini player long-press, `ytp://queue`).
     case queue
 
@@ -19,6 +20,7 @@ enum AppSheet: Identifiable, Equatable {
         case .trackMenu(let t): return "menu-\(t.videoId)"
         case .playlistPicker: return "picker"
         case .audioSource(let t): return "source-\(t.videoId)"
+        case .artwork(let t): return "artwork-\(t.videoId)"
         case .queue: return "queue"
         }
     }
@@ -69,6 +71,8 @@ final class AppModel {
     var awaitingSpotifyExport: String?
     /// Bumped when an opened CSV filled in a Spotify playlist, so its screen reloads.
     var spotifyExportTick = 0
+    /// Bumped when a manual artwork override is set or cleared, so every `CoverView` refreshes live.
+    var artworkVersion = 0
 
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var listener: Task<Void, Never>?
@@ -113,6 +117,7 @@ final class AppModel {
         case .youtubeAuth(let a): status.ytmusic = a; scheduleStatusRefresh()
         case .plex, .jellyfin, .lastfm, .audioCache: scheduleStatusRefresh()
         case .folder(let f): status.folder = f
+        case .artwork: artworkVersion += 1
         default: break
         }
     }
@@ -178,6 +183,7 @@ final class AppModel {
     func openMenu(_ track: Track) { sheet = .trackMenu(track) }
     func openPicker(_ tracks: [Track]) { sheet = .playlistPicker(tracks) }
     func openAudioSource(_ track: Track) { sheet = .audioSource(track) }
+    func openArtwork(_ track: Track) { sheet = .artwork(track) }
     func closeSheet() { sheet = nil }
     /// Opens the queue sheet every time: if `.queue` is somehow still set (a dismissal that did not reach the
     /// binding), setting it again would be a no-op, so it is cleared first and set on the next turn.

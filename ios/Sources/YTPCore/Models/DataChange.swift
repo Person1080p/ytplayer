@@ -21,6 +21,7 @@ public enum DataChange: Hashable, Sendable {
     case lastfm
     case folder(FolderState)
     case audioCache
+    case artwork(videoId: String)
     case sync(SyncStatus)
 }
 

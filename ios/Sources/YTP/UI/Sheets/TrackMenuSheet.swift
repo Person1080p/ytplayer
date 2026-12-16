@@ -65,6 +65,7 @@ struct TrackMenuSheet: View {
                     if model.youtubeOn && !track.artist.isEmpty {
                         row("magnifyingglass", "Go to \(Format.firstArtist(track.artist))") { model.goToArtist(named: track.artist) }
                     }
+                    row("photo", "Change artwork…") { model.openArtwork(track) }
                     if !AudioSourceTabs.available(for: track, status: model.status).isEmpty {
                         row("arrow.triangle.2.circlepath", "Change audio source…") { model.openAudioSource(track) }
                     }

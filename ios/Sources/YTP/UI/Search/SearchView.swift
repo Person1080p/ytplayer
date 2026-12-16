@@ -206,7 +206,7 @@ struct SearchView: View {
             }
         }()
         let inner = HStack(spacing: 14) {
-            CoverView(src: item.thumbnail, size: 96, round: item.kind == .artist, videoId: item.track?.videoId, radius: 8)
+            CoverView(src: item.thumbnail, size: 96, round: item.kind == .artist, videoId: item.track?.videoId, radius: 8, track: item.track)
             VStack(alignment: .leading, spacing: 4) {
                 Caption(heading ?? "Top result · \(label)")
                 Text(item.title).font(.ytp(22, .bold)).foregroundStyle(Theme.text).lineLimit(2)

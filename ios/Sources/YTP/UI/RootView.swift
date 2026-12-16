@@ -261,13 +261,20 @@ private struct AppSheets: ViewModifier {
                     .presentationDragIndicator(.visible)
                     .ytpSheetBackground(Theme.bg)
                     .preferredColorScheme(.dark)
+            case .artwork(let t):
+                ArtworkPickerSheet(track: t)
+                    .modifier(ReadableWidth())
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                    .ytpSheetBackground(Theme.bg2)
+                    .preferredColorScheme(.dark)
             default:
                 Group {
                     switch sheet {
                     case .trackMenu(let t): TrackMenuSheet(track: t)
                     case .playlistPicker(let tracks): PlaylistPickerSheet(tracks: tracks)
                     case .audioSource(let t): AudioSourceSheet(track: t)
-                    case .queue: EmptyView()
+                    case .artwork, .queue: EmptyView()
                     }
                 }
                 .presentationDetents([.medium, .large])

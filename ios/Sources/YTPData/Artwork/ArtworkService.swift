@@ -17,6 +17,7 @@ public final class ArtworkService: @unchecked Sendable {
     private let settings: any KeyValueStore
     private let store: ArtworkStore
     private let providers: [ArtworkSourceID: any ArtworkProvider]
+    private let changes: ChangeBroadcaster?
     private let lock = NSLock()
     private var inflight: [String: Flight] = [:]
     private let slots = ArtworkSlots(limit: 2)
@@ -27,8 +28,9 @@ public final class ArtworkService: @unchecked Sendable {
         var waiters = 0
     }
 
-    public init(settings: any KeyValueStore, store: ArtworkStore, providers: [any ArtworkProvider], minimumConfidence: Double = ArtworkText.minimumConfidence) {
-        self.settings = settings; self.store = store; self.minimum = minimumConfidence
+    public init(settings: any KeyValueStore, store: ArtworkStore, providers: [any ArtworkProvider],
+                minimumConfidence: Double = ArtworkText.minimumConfidence, changes: ChangeBroadcaster? = nil) {
+        self.settings = settings; self.store = store; self.minimum = minimumConfidence; self.changes = changes
         var map: [ArtworkSourceID: any ArtworkProvider] = [:]
         for p in providers { map[p.id] = p }
         self.providers = map
@@ -43,22 +45,30 @@ public final class ArtworkService: @unchecked Sendable {
         return ArtworkText.hasEnough(ArtworkQuery(t))
     }
 
-    /// Instant: the cached cover, `nil` when unknown, a miss, or made under another order / toggles.
+    /// Instant: the per-track override or cached cover, `nil` when overridden to original, unknown, a miss,
+    /// or made under another order / toggles.
     public func cached(for track: Track) -> String? {
+        if let ov = store.override(for: track.videoId) {
+            return ov.isOriginal ? nil : ov.url
+        }
         guard Self.wantsLookup(track) else { return nil }
         let sig = ArtworkSources.signature(sources)
         if case .hit(let url, _)? = store.entry(ArtworkQuery(track).key, signature: sig) { return url }
         return nil
     }
 
-    /// True when a lookup would add nothing (own cover, or a remembered miss / hit).
+    /// True when a lookup would add nothing (manual override, own cover, or a remembered miss / hit).
     public func isResolved(_ track: Track) -> Bool {
+        if store.override(for: track.videoId) != nil { return true }
         guard Self.wantsLookup(track) else { return true }
         return store.entry(ArtworkQuery(track).key, signature: ArtworkSources.signature(sources)) != nil
     }
 
-    /// The better cover, from the cache or a provider walk. `nil` = use the thumbnail.
+    /// The better cover, from per-track overrides, the cache, or a provider walk. `nil` = use the thumbnail.
     public func resolve(_ track: Track, priority: ArtworkPriority = .low) async -> String? {
+        if let ov = store.override(for: track.videoId) {
+            return ov.isOriginal ? nil : ov.url
+        }
         guard Self.wantsLookup(track) else { return nil }
         let query = ArtworkQuery(track)
         let list = sources
@@ -98,6 +108,104 @@ public final class ArtworkService: @unchecked Sendable {
 
     public func clearCache() { store.clear() }
     public func cachedCount() -> Int { store.count() }
+
+    // MARK: Manual overrides & multi-candidate search
+
+    public func override(for videoId: String) -> ArtworkOverride? {
+        store.override(for: videoId)
+    }
+
+    public func currentInfo(for track: Track) -> ArtworkCurrentInfo {
+        if let ov = store.override(for: track.videoId) {
+            if ov.isOriginal {
+                return ArtworkCurrentInfo(url: track.thumbnail, sourceLabel: "Original thumbnail (manual)",
+                                          isOverridden: true, isOriginalOverride: true, override: ov)
+            }
+            return ArtworkCurrentInfo(url: ov.url, sourceLabel: "Manual · \(ov.sourceDisplayName)",
+                                      isOverridden: true, isOriginalOverride: false, override: ov)
+        }
+        if Self.wantsLookup(track),
+           case .hit(let url, let source)? = store.entry(ArtworkQuery(track).key, signature: ArtworkSources.signature(sources)) {
+            return ArtworkCurrentInfo(url: url, sourceLabel: "Automatic · \(source.title)",
+                                      isOverridden: false, isOriginalOverride: false)
+        }
+        let label = Self.wantsLookup(track) ? "Original thumbnail" : "Library cover"
+        return ArtworkCurrentInfo(url: track.thumbnail, sourceLabel: label,
+                                  isOverridden: false, isOriginalOverride: false)
+    }
+
+    public func setOverride(for videoId: String, url: String?, source: String) {
+        store.setOverride(videoId: videoId, url: url, source: source)
+        changes?.publish(.artwork(videoId: videoId))
+    }
+
+    public func setOriginalOverride(for videoId: String) {
+        setOverride(for: videoId, url: nil, source: ArtworkOverride.originalSource)
+    }
+
+    /// Clears the manual override and deletes the track's cache entry so automatic lookup runs fresh.
+    public func resetOverride(for track: Track) {
+        store.clearOverride(videoId: track.videoId)
+        store.deleteCacheEntry(ArtworkQuery(track).key)
+        changes?.publish(.artwork(videoId: track.videoId))
+    }
+
+    public func referencesOverrideURL(_ url: String) -> Bool {
+        store.referencesOverrideURL(url)
+    }
+
+    /// Searches enabled providers in parallel for selectable cover candidates (deduplicated by URL, sorted by
+    /// relevance and provider order).
+    public func searchCandidates(query: String, track: Track? = nil, perProviderLimit: Int = 8) async -> [ArtworkCandidate] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return [] }
+        let enabled = sources.filter { $0.id != .youtube && $0.on }.map(\.id)
+        let order = enabled.isEmpty ? ArtworkSources.defaultOrder.filter { $0 != .youtube } : enabled
+        var rank: [ArtworkSourceID: Int] = [:]
+        for (i, id) in order.enumerated() { rank[id] = i }
+
+        let all: [ArtworkCandidate] = await withTaskGroup(of: [ArtworkCandidate].self) { group in
+            for id in order {
+                guard let provider = providers[id] else { continue }
+                group.addTask {
+                    (try? await provider.search(q, limit: perProviderLimit)) ?? []
+                }
+            }
+            var combined: [ArtworkCandidate] = []
+            for await batch in group { combined += batch }
+            return combined
+        }
+
+        let trackQ = track.map(ArtworkQuery.init)
+        var byURL: [String: ArtworkCandidate] = [:]
+        for var cand in all where !cand.url.isEmpty {
+            if let tq = trackQ {
+                let albumHit = tq.cleanAlbum != nil ? ArtworkText.confidence(query: tq, candidateArtist: cand.subtitle, candidateName: cand.title, albumLookup: true) : 0
+                let titleHit = ArtworkText.confidence(query: tq, candidateArtist: cand.subtitle, candidateName: cand.title, albumLookup: false)
+                let bonus = 0.04 * max(albumHit, titleHit)
+                cand.confidence = min(1.0, cand.confidence + bonus)
+            }
+            if let cur = byURL[cand.url] {
+                let curBand = Int((cur.confidence * 20).rounded())
+                let newBand = Int((cand.confidence * 20).rounded())
+                if newBand > curBand || (newBand == curBand && (rank[cand.source] ?? 99) < (rank[cur.source] ?? 99)) {
+                    byURL[cand.url] = cand
+                }
+            } else {
+                byURL[cand.url] = cand
+            }
+        }
+        return byURL.values.sorted { a, b in
+            let ba = Int((a.confidence * 20).rounded())
+            let bb = Int((b.confidence * 20).rounded())
+            if ba != bb { return ba > bb }
+            let ra = rank[a.source] ?? 99
+            let rb = rank[b.source] ?? 99
+            if ra != rb { return ra < rb }
+            if a.confidence != b.confidence { return a.confidence > b.confidence }
+            return a.url < b.url
+        }
+    }
 
     /// The provider walk (internal for tests).
     func walk(_ q: ArtworkQuery, key: String, list: [ArtworkSourcePref], signature: String) async -> String? {
@@ -202,10 +310,10 @@ extension ArtworkService {
     /// Uses a dedicated `artworkHTTP` transport when given so artwork lookups never contend with playback HTTP.
     static func standard(settings: any KeyValueStore, db: SQLiteDatabase, http: any HTTPTransport,
                          artworkHTTP: (any HTTPTransport)? = nil, clock: any Clock,
-                         plex: PlexClient, lastfm: LastFmClient) -> ArtworkService {
+                         plex: PlexClient, lastfm: LastFmClient, changes: ChangeBroadcaster? = nil) -> ArtworkService {
         let artHTTP = artworkHTTP ?? http
         let plexBackoff = PlexArtworkBackoff()
-        let plexProvider = PlexArtworkProvider { q in
+        let plexProvider = PlexArtworkProvider(lookup: { q in
             guard plex.isConfigured() else { return nil }
             if plexBackoff.isCoolingDown(now: clock.now()) { throw YTPError.network("Plex artwork temporarily skipped") }
             let want = Track(videoId: "", title: q.title, artist: q.artist, album: q.album, duration: q.duration)
@@ -217,7 +325,27 @@ extension ArtworkService {
                 if YTPError.wrap(error) != .cancelled { plexBackoff.markFailed(now: clock.now()) }
                 throw error
             }
-        }
+        }, search: { query, limit in
+            guard plex.isConfigured() else { return [] }
+            if plexBackoff.isCoolingDown(now: clock.now()) { return [] }
+            do {
+                let items = try await plex.rawSearch(query, limit: max(limit, 12), via: artHTTP, timeout: 3.0)
+                plexBackoff.markSucceeded()
+                var byURL: [String: ArtworkCandidate] = [:]
+                for item in items {
+                    guard let thumb = item.thumbnail, !thumb.isEmpty else { continue }
+                    let title = item.album ?? item.title
+                    let c = ArtworkText.searchRelevance(query: query, title: title, subtitle: item.artist, extraTitle: item.title)
+                    let cand = ArtworkCandidate(url: thumb, source: .plex, title: title, subtitle: item.artist, confidence: c)
+                    if let cur = byURL[thumb], cur.confidence >= c { continue }
+                    byURL[thumb] = cand
+                }
+                return byURL.values.sorted { $0.confidence > $1.confidence }.prefix(limit).map { $0 }
+            } catch {
+                if YTPError.wrap(error) != .cancelled { plexBackoff.markFailed(now: clock.now()) }
+                throw error
+            }
+        })
         let lastProvider = LastFmArtworkProvider(call: { method, params in
             do { return try await lastfm.call(method, params, signed: false, withSession: false) } catch {
                 if "\(error)".contains(" error 6 ") { return nil }   // "not found"
@@ -226,6 +354,7 @@ extension ArtworkService {
         }, configured: { lastfm.hasKeys })
         return ArtworkService(settings: settings, store: ArtworkStore(db: db, clock: clock),
                               providers: [plexProvider, ITunesArtworkProvider(http: artHTTP), DeezerArtworkProvider(http: artHTTP),
-                                          CoverArtArchiveProvider(http: artHTTP), lastProvider])
+                                          CoverArtArchiveProvider(http: artHTTP), lastProvider],
+                              changes: changes)
     }
 }

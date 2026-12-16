@@ -42,7 +42,7 @@ struct CoverView: View {
         }
         .frame(width: size, height: size)
         .clipShape(round ? AnyShape(Circle()) : AnyShape(RoundedRectangle(cornerRadius: corner)))
-        .task(id: (src ?? "") + "|" + (track?.videoId ?? "")) { await load() }
+        .task(id: "\(src ?? "")|\(track?.videoId ?? "")|\(track == nil ? 0 : model.artworkVersion)") { await load() }
     }
 
     private func load() async {
