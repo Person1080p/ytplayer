@@ -171,10 +171,10 @@ final class ItemFactory {
         let resolver = self.resolver
         let level = AudioLevel.forBudget(budget)
         let videoId = r.videoId
-        let stream = StreamSession(resolved: r, part: part, reresolve: { client in
-            // Same client first (an expired link); the ladder moves on by itself if that client fails.
-            _ = client
-            return try await resolver.reresolveYouTube(videoId: videoId, level: level)
+        let stream = StreamSession(resolved: r, part: part, reresolve: { client, switchClient in
+            // Mid-song expiry refreshes from the same client; an immediate 403 before any bytes flowed advances past
+            // the blocked client right away so we don't burn per-video resolve budget retrying a 403'd client.
+            return try await resolver.reresolveYouTube(videoId: videoId, level: level, startAfter: switchClient ? client : nil)
         }, onSpeed: onSpeed)
         if downloadFirst {
             do {

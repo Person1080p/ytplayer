@@ -133,19 +133,19 @@ private func status(_ s: String, _ reason: String) -> HTTPResponse {
         let t = playerTransport { _, _, _ in okPlayer() }
         let r = try await resolver(t, env).resolve(videoId: "abcdefghijk", level: .high, options: .default)
         #expect(r.itag == 140)
-        #expect(r.client == .visionOS)
+        #expect(r.client == .iosProducer)
         #expect(r.artist == "Band" && r.title == "Song")
         #expect(r.contentLength == 3_200_000)
         #expect(r.durationSeconds == 200.1)
         #expect(r.expiresAt == Date(timeIntervalSince1970: 1_700_020_000 - 300))
-        #expect(r.headers["User-Agent"] == PlayerClient.visionOS.userAgent)
+        #expect(r.headers["User-Agent"] == PlayerClient.iosProducer.userAgent)
         #expect(r.headers["Cookie"] == nil && r.headers["cookie"] == nil)
         let req = try #require(t.requests.first)
         #expect(req.url.absoluteString == "https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-        #expect(req.headers["X-YouTube-Client-Name"] == "101")
+        #expect(req.headers["X-YouTube-Client-Name"] == "92")
         #expect(req.headers["X-Goog-Visitor-Id"] == "KNOWN")
         #expect(bodyJSON(req).at("context", "client", "visitorData") == "KNOWN")
-        #expect(env.settings.string(SettingsKey.ytResolverLastClient) == "VISIONOS")
+        #expect(env.settings.string(SettingsKey.ytResolverLastClient) == "IOS_PRODUCER")
     }
 
     @Test func ladderOrderAndStartAfter() async throws {
@@ -153,13 +153,13 @@ private func status(_ s: String, _ reason: String) -> HTTPResponse {
         let t = playerTransport { name, _, _ in name == "ANDROID_VR" ? okPlayer() : status("UNPLAYABLE", "Something odd") }
         let r = try await resolver(t, env).resolve(videoId: "abcdefghijk", level: .high, options: .default)
         #expect(r.client == .androidVR)
-        #expect(t.requests.filter { $0.method == .post }.map { bodyJSON($0).at("context", "client", "clientName")?.stringValue ?? "" } == ["VISIONOS", "IOS_PRODUCER", "ANDROID_VR"])
+        #expect(t.requests.filter { $0.method == .post }.map { bodyJSON($0).at("context", "client", "clientName")?.stringValue ?? "" } == ["IOS_PRODUCER", "VISIONOS", "ANDROID_VR"])
         #expect(t.requests.last?.headers["Range"] == "bytes=1200000-1200000") // ANDROID_VR byte probe
         // The last working client goes first next time; startAfter skips past it.
         let res = resolver(t, env)
-        #expect(res.clientOrder(startAfter: nil).map(\.kind) == [.androidVR, .visionOS, .iosProducer])
-        #expect(res.clientOrder(startAfter: .androidVR).map(\.kind) == [.visionOS, .iosProducer])
-        #expect(res.clientOrder(startAfter: .visionOS).map(\.kind) == [.iosProducer, .androidVR])
+        #expect(res.clientOrder(startAfter: nil).map(\.kind) == [.androidVR, .iosProducer, .visionOS])
+        #expect(res.clientOrder(startAfter: .androidVR).map(\.kind) == [.iosProducer, .visionOS])
+        #expect(res.clientOrder(startAfter: .iosProducer).map(\.kind) == [.visionOS, .androidVR])
     }
 
     @Test func androidVRNeedsByteProbe() async throws {
@@ -186,7 +186,7 @@ private func status(_ s: String, _ reason: String) -> HTTPResponse {
             body.at("context", "client", "visitorData") == nil ? status("LOGIN_REQUIRED", "Sign in to confirm you’re not a bot") : okPlayer()
         }
         let r = try await resolver(t, env).resolve(videoId: "abcdefghijk", level: .high, options: .default)
-        #expect(r.client == .visionOS)
+        #expect(r.client == .iosProducer)
         #expect(t.count == 2)
         #expect(env.settings.string(InnerTubeStreamResolver.visitorKey) == "VIS")
     }
@@ -234,13 +234,34 @@ private func status(_ s: String, _ reason: String) -> HTTPResponse {
     @Test func noUsableFormatTriesNextClient() async throws {
         let env = Env()
         env.settings.set(InnerTubeStreamResolver.visitorKey, "V")
-        let t = playerTransport { name, _, _ in name == "VISIONOS" ? okPlayer([251]) : okPlayer([140, 139]) }
+        let t = RecordingTransport { r, _ in
+            if r.url.host?.hasSuffix("googlevideo.com") == true { return HTTPResponse(status: 206) }
+            let name = bodyJSON(r).at("context", "client", "clientName")?.stringValue ?? ""
+            return name == "IOS_PRODUCER" ? okPlayer([251]) : okPlayer([140, 139])
+        }
         let r = try await resolver(t, env).resolve(videoId: "abcdefghijk", level: .medium, options: .default)
-        #expect(r.client == .iosProducer)
+        #expect(r.client == .visionOS)
         #expect(r.itag == 140)
         env.settings.set(SettingsKey.deviceAllowHEAAC, bool: true)
         let r2 = try await resolver(t, env).resolve(videoId: "abcdefghijk", level: .low, options: .default)
         #expect(r2.itag == 139)
+    }
+
+    @Test func visionOSNeedsByteProbe() async throws {
+        let env = Env()
+        env.settings.set(InnerTubeStreamResolver.visitorKey, "V")
+        let t = RecordingTransport { r, _ in
+            if r.url.host?.hasSuffix("googlevideo.com") == true {
+                #expect(r.headers["Range"] == "bytes=1200000-1200000")
+                return HTTPResponse(status: 403)
+            }
+            let name = bodyJSON(r).at("context", "client", "clientName")?.stringValue
+            return name == "VISIONOS" ? okPlayer() : status("UNPLAYABLE", "odd")
+        }
+        await #expect(throws: YTPError.self) {
+            try await resolver(t, env).resolve(videoId: "abcdefghijk", level: .high, options: .default)
+        }
+        #expect(env.settings.string(SettingsKey.ytResolverLastClient) == nil)
     }
 
     @Test func cacheHitExpiryAndInvalidate() async throws {

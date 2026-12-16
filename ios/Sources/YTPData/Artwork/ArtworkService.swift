@@ -137,6 +137,7 @@ actor ArtworkSlots {
     private var nextId: UInt64 = 0
     private var waiting: [Waiter] = []
     init(limit: Int) { self.limit = limit }
+    var waitingCount: Int { waiting.count }
 
     func run<T: Sendable>(priority: ArtworkPriority = .low, _ body: @Sendable () async -> T?) async -> T? {
         if Task.isCancelled { return nil }

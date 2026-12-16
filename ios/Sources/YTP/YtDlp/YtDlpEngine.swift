@@ -100,7 +100,7 @@ actor YtDlpEngine {
             "cache_dir": .string(cacheDirectory.path),
             "cookie_file": .string(cookieFile.path),
             "ca_file": .string(ca),
-            "clients": ["visionos", "ios_producer"],
+            "clients": ["ios_producer", "visionos"],
         ]
         if let updateDir { config["update_dir"] = .string(updateDir) }
         let out = try await PythonRuntime.shared.call("setup", [String(decoding: JSONValue.object(config).encoded(), as: UTF8.self)])

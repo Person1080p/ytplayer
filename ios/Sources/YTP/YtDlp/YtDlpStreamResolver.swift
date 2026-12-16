@@ -69,11 +69,12 @@ final class YtDlpStreamResolver: YouTubeStreamResolver, Sendable {
     static func clientKind(_ name: String?) -> InnerTubeClientKind {
         switch name?.lowercased() {
         case "ios_producer": return .iosProducer
+        case "visionos": return .visionOS
         case "android_vr": return .androidVR
         case "ios": return .ios
         case "tv_embedded", "tv_simply", "web_embedded": return .tvEmbedded
         case "web_music": return .webRemix
-        default: return .visionOS
+        default: return .iosProducer
         }
     }
 

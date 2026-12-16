@@ -28,7 +28,7 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
     let part: CachePartFile
     let videoId: String
     private var resolved: ResolvedAudio
-    private let reresolve: @Sendable (InnerTubeClientKind) async throws -> ResolvedAudio
+    private let reresolve: @Sendable (InnerTubeClientKind, Bool) async throws -> ResolvedAudio
     private let onSpeed: @Sendable (Double) -> Void
     private var session: URLSession?
     private var pending: [AVAssetResourceLoadingRequest] = []
@@ -64,7 +64,7 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
     }
 
     init(resolved: ResolvedAudio, part: CachePartFile,
-         reresolve: @escaping @Sendable (InnerTubeClientKind) async throws -> ResolvedAudio,
+         reresolve: @escaping @Sendable (InnerTubeClientKind, Bool) async throws -> ResolvedAudio,
          onSpeed: @escaping @Sendable (Double) -> Void) {
         self.resolved = resolved
         self.part = part
@@ -254,7 +254,7 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
             return
         }
         if trustExpiry, Date() >= resolved.expiresAt, rejections == 0 {
-            if Date() >= reresolveNotBefore { rejectAndReresolve() }
+            if Date() >= reresolveNotBefore { rejectAndReresolve(fromRejection: false) }
             return
         }
         while let r = ChunkScheduler.next(total: part.total, have: part.ranges, inFlight: tasks.values.map(\.remaining),
@@ -289,6 +289,7 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
         case 206:
             if let cr = http.value(forHTTPHeaderField: "Content-Range").flatMap(ByteRanges.contentRange) {
                 guard cr.start == chunk.range.lowerBound, cr.total == part.total else {
+                    PlaybackDiagnostics.shared.record("stream", "\(videoId) \(resolved.client.rawValue) range mismatch \(cr.start)/\(cr.total) (want \(chunk.range.lowerBound)/\(part.total))")
                     chunk.badResponse = true
                     completionHandler(.cancel)
                     return
@@ -298,9 +299,11 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
         case 200 where chunk.range.lowerBound == 0:
             completionHandler(.allow)
         case 403, 410:
+            PlaybackDiagnostics.shared.record("stream", "\(videoId) \(resolved.client.rawValue) HTTP \(http.statusCode) on range \(chunk.range.lowerBound)-\(chunk.range.upperBound)")
             chunk.rejected = true
             completionHandler(.cancel)
         default:
+            PlaybackDiagnostics.shared.record("stream", "\(videoId) \(resolved.client.rawValue) HTTP \(http.statusCode) on range \(chunk.range.lowerBound)-\(chunk.range.upperBound)")
             chunk.badResponse = true
             completionHandler(.cancel)
         }
@@ -321,7 +324,7 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let chunk = tasks.removeValue(forKey: task.taskIdentifier) else { return }
         if chunk.rejected {
-            rejectAndReresolve()
+            rejectAndReresolve(fromRejection: true)
             return
         }
         if let error {
@@ -360,12 +363,15 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
 
     // MARK: failures
 
-    private func rejectAndReresolve() {
+    private func rejectAndReresolve(fromRejection: Bool) {
         rejections += 1
         guard rejections <= 1 else {
             failAll(.urlRejected("YouTube refused the audio link"))
             return
         }
+        // A 403/410 on the very first bytes means this client's URLs are blocked (e.g. PO-token wall), not an expired
+        // link: advance immediately to the next client instead of burning budget re-asking the same client.
+        let switchClient = fromRejection && part.available(from: 0) == 0
         reresolving = true
         for c in tasks.values { c.task?.cancel() }
         tasks = [:]
@@ -374,7 +380,7 @@ final class StreamSession: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
         let queue = self.queue
         Task { [weak self] in
             let result: Result<ResolvedAudio, Error>
-            do { result = .success(try await reresolve(client)) } catch { result = .failure(error) }
+            do { result = .success(try await reresolve(client, switchClient)) } catch { result = .failure(error) }
             queue.async { [weak self] in self?.reresolved(result) }
         }
     }

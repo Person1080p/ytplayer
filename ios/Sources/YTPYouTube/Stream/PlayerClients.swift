@@ -37,7 +37,8 @@ public struct PlayerClient: Hashable, Sendable {
     public static let visionOS = PlayerClient(
         kind: .visionOS, clientName: "VISIONOS", clientVersion: "1.02", clientId: 101,
         userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
-        deviceMake: "Apple", deviceModel: "RealityDevice17,1", osName: "visionOS", osVersion: "26.5.23O471")
+        deviceMake: "Apple", deviceModel: "RealityDevice17,1", osName: "visionOS", osVersion: "26.5.23O471",
+        probeOffset: 1_200_000)
 
     public static let iosProducer = PlayerClient(
         kind: .iosProducer, clientName: "IOS_PRODUCER", clientVersion: "0.147.945", clientId: 92,
@@ -55,8 +56,8 @@ public struct PlayerClient: Hashable, Sendable {
         userAgent: "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
         deviceMake: "Apple", deviceModel: "iPhone16,2", osName: "iPhone", osVersion: "18.3.2.22D82")
 
-    /// Default ladder, in order.
-    public static let ladder: [PlayerClient] = [.visionOS, .iosProducer, .androidVR]
+    /// Default ladder, in order (`IOS_PRODUCER` serves full files; `VISIONOS` and `ANDROID_VR` require byte probes).
+    public static let ladder: [PlayerClient] = [.iosProducer, .visionOS, .androidVR]
 
     public static func forKind(_ kind: InnerTubeClientKind) -> PlayerClient? {
         ([ios] + ladder).first { $0.kind == kind }

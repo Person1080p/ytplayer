@@ -18,7 +18,9 @@ _ydl = None
 _config = {}
 _log = []
 
-DEFAULT_CLIENTS = ['visionos', 'ios_producer']
+# ios_producer serves full progressive itag 139/140 byte ranges without PO-token 403s;
+# visionos started returning HTTP 403 on full-file ranges (Dec 2026) and is kept as fallback.
+DEFAULT_CLIENTS = ['ios_producer', 'visionos']
 DEFAULT_FORMAT = 'bestaudio[ext=m4a]/140/141'
 
 

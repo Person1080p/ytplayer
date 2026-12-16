@@ -211,29 +211,47 @@ private final class Counter: @unchecked Sendable {
             func record(_ name: String) { lock.withLock { items.append(name) } }
             var all: [String] { lock.withLock { items } }
         }
+        actor Gate {
+            private var cont: CheckedContinuation<Void, Never>?
+            private var opened = false
+            func wait() async {
+                if opened { return }
+                await withCheckedContinuation { cont = $0 }
+            }
+            func open() {
+                opened = true
+                cont?.resume()
+                cont = nil
+            }
+        }
         let slots = ArtworkSlots(limit: 1)
         let log = OrderLog()
+        let entered = Gate()
+        let release = Gate()
         let hold = Task {
             await slots.run(priority: .low) {
                 log.record("first")
-                try? await Task.sleep(nanoseconds: 120_000_000)
+                await entered.open()
+                await release.wait()
                 return "first"
             }
         }
-        try await Task.sleep(nanoseconds: 20_000_000)
+        await entered.wait()
         let low = Task {
             await slots.run(priority: .low) {
                 log.record("low")
                 return "low"
             }
         }
-        try await Task.sleep(nanoseconds: 15_000_000)
+        while await slots.waitingCount < 1 { try await Task.sleep(nanoseconds: 2_000_000) }
         let high = Task {
             await slots.run(priority: .high) {
                 log.record("high")
                 return "high"
             }
         }
+        while await slots.waitingCount < 2 { try await Task.sleep(nanoseconds: 2_000_000) }
+        await release.open()
         _ = await (hold.value, low.value, high.value)
         #expect(log.all == ["first", "high", "low"])
     }

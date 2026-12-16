@@ -610,7 +610,7 @@ final class PlayerEngine: PlayerControlling {
         // at the same spot (only a cache copy that failed itself is skipped, `skipCache`).
         var walk = SourceWalkOptions(skipLocal: req.skipLocal, skipCache: req.skipCache, skipSources: req.skipSources)
         switch req.recovery {
-        case 1: walk.resolve = ResolveOptions(bypassCache: true)
+        case 1: walk.resolve = ResolveOptions(startAfter: lastClient, bypassCache: true)
         case 2: walk.resolve = ResolveOptions(startAfter: lastClient, bypassCache: true)
         default: break
         }
