@@ -231,6 +231,7 @@ extension View {
                 case .playlists: PlaylistsView()
                 case .playlist(let id): PlaylistDetailView(id: id)
                 case .spotify(let id): SpotifyPlaylistView(id: id)
+                case .scrobblePlaylist(let id): ScrobblePlaylistView(id: id)
                 case .settings(let page): SettingsPageView(page: page)
                 }
             }

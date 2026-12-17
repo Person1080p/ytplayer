@@ -57,8 +57,10 @@ struct LibraryView: View {
     @State private var matchEntry: LikedEntry?
     @State private var retrying = false
 
-    private let providers = [ImportProvider.local, ImportProvider.ytmusic, ImportProvider.lastfm, ImportProvider.spotify,
-                             ImportProvider.deezer, ImportProvider.demus, ImportProvider.file, ImportProvider.lastfmSync]
+    private let providers = [ImportProvider.local, ImportProvider.ytmusic, ImportProvider.lastfm, ImportProvider.listenbrainz,
+                             ImportProvider.librefm, ImportProvider.customScrobble, ImportProvider.spotify,
+                             ImportProvider.deezer, ImportProvider.demus, ImportProvider.file, ImportProvider.lastfmSync,
+                             ImportProvider.listenbrainzSync, ImportProvider.librefmSync, ImportProvider.customScrobbleSync]
     private var narrowed: Bool { provider != nil || unmatchedOnly }
     private var filtering: Bool { !query.isEmpty || narrowed }
     private var playable: [Track] {
@@ -80,7 +82,7 @@ struct LibraryView: View {
                     ContentUnavailableView {
                         Label("Your library is empty", systemImage: "heart.slash")
                     } description: {
-                        Text("Import your liked songs from YouTube Music, Deezer, Last.fm or a file.")
+                        Text("Import your liked songs from YouTube Music, Last.fm, ListenBrainz, Libre.fm, Deezer or a file.")
                     } actions: {
                         Button("Import songs") { importOpen = true }.buttonStyle(.pill(.primary))
                     }

@@ -19,15 +19,16 @@ public final class MusicCatalog: MusicService, Sendable {
     let audioCache: any AudioCacheService
     let db: SQLiteDatabase
     let lastfm: LastFmClient
+    let scrobble: ScrobbleHub?
     let cache: any ResponseCacheStore
     let clock: any Clock
 
     init(youtube: any YouTubeMusicAPI, tracks: any TrackStore, settings: any KeyValueStore, recommender: Recommender,
          history: HistoryRepository, hub: LibraryHub, audioCache: any AudioCacheService, db: SQLiteDatabase,
-         lastfm: LastFmClient, cache: any ResponseCacheStore, clock: any Clock) {
+         lastfm: LastFmClient, scrobble: ScrobbleHub? = nil, cache: any ResponseCacheStore, clock: any Clock) {
         self.youtube = youtube; self.tracks = tracks; self.settings = settings; self.recommender = recommender
         self.history = history; self.hub = hub; self.audioCache = audioCache; self.db = db; self.lastfm = lastfm
-        self.cache = cache; self.clock = clock
+        self.scrobble = scrobble; self.cache = cache; self.clock = clock
     }
 
     var youtubeEnabled: Bool { SourceList.youtubeEnabled(settings) }

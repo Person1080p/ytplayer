@@ -54,12 +54,21 @@ extension MusicCatalog {
         return shelves.nonEmptyShelves
     }
 
-    /// Personal shelves from local history and Last.fm (spec-server 6.7); cached 1 h per last-played song.
+    /// Personal shelves from local history and every connected scrobbling service with recommendations enabled; cached 1 h.
     func buildDiscover() async throws -> [Shelf] {
         try requireYouTubeForDiscover()
         let recent = await history.recentVideoIDs(limit: 50)
         let profile = history.activeProfile
-        let base = "yt:\(profile.rawValue):\(lastfm.hasSession ? 1 : 0):discover"
+        let recTargets: [any ScrobbleTarget]
+        if let scrobble {
+            recTargets = scrobble.recommendationTargets
+        } else if lastfm.hasSession {
+            recTargets = [LastFmTarget(client: lastfm)]
+        } else {
+            recTargets = []
+        }
+        let recSig = recTargets.map(\.id).joined(separator: ",")
+        let base = "yt:\(profile.rawValue):\(recSig):discover"
         let key = "\(base):\(recent.first ?? "")"
         if let e = cache.entry(key), e.expiresAt > clock.unixNow(), let data = e.value.data(using: .utf8),
            let cached = try? JSONDecoder().decode([Shelf].self, from: data) { return cached }
@@ -73,18 +82,17 @@ extension MusicCatalog {
             let recs = try await recommender.forTrack(seed, limit: 20, exclude: exclude)
             if !recs.isEmpty { shelves.append(Shelf(title: "Because you played \(seed.title)", items: recs.map(HomeItem.song))) }
         }
-        if profile == .main && lastfm.hasSession {
-            let top = (try? await lastfm.topTracks(limit: 6)) ?? []
-            var pairs: [(artist: String, title: String)] = []
-            for t in top {
-                if let sim = try? await lastfm.similarTracks(artist: t.artist, title: t.title, limit: 8) {
-                    pairs += sim.prefix(4).map { ($0.artist, $0.title) }
+        if profile == .main {
+            for target in recTargets {
+                let refs = (try? await target.recommendedTracks(limit: 24)) ?? []
+                guard !refs.isEmpty else { continue }
+                var found = await recommender.resolveMany(refs.map { ($0.artist, $0.title) }).filter { !exclude.contains($0.videoId) }
+                var seen = Set<String>()
+                found = found.filter { seen.insert($0.videoId).inserted }
+                if !found.isEmpty {
+                    shelves.append(Shelf(title: "\(target.displayName) picks for you", items: found.map(HomeItem.song)))
                 }
             }
-            var found = await recommender.resolveMany(pairs).filter { !exclude.contains($0.videoId) }
-            var seen = Set<String>()
-            found = found.filter { seen.insert($0.videoId).inserted }
-            if !found.isEmpty { shelves.append(Shelf(title: "Last.fm picks for you", items: found.map(HomeItem.song))) }
         }
         shelves = shelves.nonEmptyShelves
         if let data = try? JSONEncoder().encode(shelves), let s = String(data: data, encoding: .utf8) {

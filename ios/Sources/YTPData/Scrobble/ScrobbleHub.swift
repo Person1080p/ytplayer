@@ -6,12 +6,17 @@ public struct ScrobbleTargetStatus: Hashable, Sendable, Identifiable {
     public var name: String
     public var connected: Bool
     public var enabled: Bool
+    public var loveEnabled: Bool
+    public var syncMode: Prefs.LastfmSync
+    public var playlistsEnabled: Bool
+    public var recommendationsEnabled: Bool
+    public var supportsCustomPlaylists: Bool
     public var username: String?
     public var queued: Int
 }
 
-/// All scrobble targets plus their on/off toggles. The global "Scrobble" pref, Fresh start and the active profile are
-/// applied by `PlaybackReporter`; this only knows which targets are set up and switched on.
+/// All scrobble targets plus their per-service feature toggles. The global "Scrobble" pref, Fresh start and the active
+/// profile are applied by `PlaybackReporter`; this manages every scrobbling service on equal footing.
 public final class ScrobbleHub: @unchecked Sendable {
     public let lastfm: LastFmTarget
     public let listenBrainz: ListenBrainzTarget
@@ -20,16 +25,20 @@ public final class ScrobbleHub: @unchecked Sendable {
     public let targets: [any ScrobbleTarget]
     let settings: any KeyValueStore
     let queue: ScrobbleQueue
+    let changes: ChangeBroadcaster?
 
-    public init(lastfm: LastFmClient, http: any HTTPTransport, settings: any KeyValueStore, secrets: any SecretStore, db: SQLiteDatabase, clock: any Clock) {
+    public init(lastfm: LastFmClient, http: any HTTPTransport, settings: any KeyValueStore, secrets: any SecretStore,
+                db: SQLiteDatabase, cache: (any ResponseCacheStore)? = nil, clock: any Clock,
+                changes: ChangeBroadcaster? = nil) {
         self.settings = settings
+        self.changes = changes
         self.lastfm = LastFmTarget(client: lastfm)
         listenBrainz = ListenBrainzTarget(id: ScrobbleTargetID.listenbrainz, displayName: "ListenBrainz", http: http, settings: settings, secrets: secrets,
-                                          clock: clock, tokenKey: SecretKey.listenbrainzToken, usernameKey: SettingsKey.listenbrainzUsername,
+                                          cache: cache, clock: clock, tokenKey: SecretKey.listenbrainzToken, usernameKey: SettingsKey.listenbrainzUsername,
                                           baseURL: { ListenBrainzTarget.officialBase })
-        libreFm = LibreFmTarget(http: http, settings: settings, secrets: secrets, clock: clock)
+        libreFm = LibreFmTarget(http: http, settings: settings, secrets: secrets, cache: cache, clock: clock)
         custom = ListenBrainzTarget(id: ScrobbleTargetID.custom, displayName: "Custom server", http: http, settings: settings, secrets: secrets,
-                                    clock: clock, tokenKey: SecretKey.customScrobbleToken, usernameKey: SettingsKey.customScrobbleUsername,
+                                    cache: cache, clock: clock, tokenKey: SecretKey.customScrobbleToken, usernameKey: SettingsKey.customScrobbleUsername,
                                     baseURL: { settings.string(SettingsKey.customScrobbleURL) })
         targets = [self.lastfm, listenBrainz, libreFm, custom]
         queue = ScrobbleQueue(db: db, clock: clock)
@@ -37,15 +46,68 @@ public final class ScrobbleHub: @unchecked Sendable {
 
     public func target(_ id: String) -> (any ScrobbleTarget)? { targets.first { $0.id == id } }
 
-    /// Connected and switched on.
+    /// Connected and switched on for scrobbling.
     public func isEnabled(_ t: any ScrobbleTarget) -> Bool { t.isConnected && t.toggleOn(settings) }
     public var enabledTargets: [any ScrobbleTarget] { targets.filter(isEnabled) }
+    public var connectedTargets: [any ScrobbleTarget] { targets.filter(\.isConnected) }
+    public var loveTargets: [any ScrobbleTarget] { targets.filter { $0.isConnected && $0.loveToggleOn(settings) } }
+    public var playlistTargets: [any ScrobbleTarget] { targets.filter { $0.isConnected && $0.playlistsToggleOn(settings) } }
+    public var recommendationTargets: [any ScrobbleTarget] { targets.filter { $0.isConnected && $0.recommendationsToggleOn(settings) } }
 
-    public func setEnabled(_ id: String, _ on: Bool) { settings.set(SettingsKey.scrobbleTargetEnabled(id), bool: on) }
+    public func isPlaylistsEnabled(_ id: String) -> Bool {
+        target(id)?.playlistsToggleOn(settings) ?? true
+    }
+
+    public func setEnabled(_ id: String, _ on: Bool) {
+        settings.set(SettingsKey.scrobbleTargetEnabled(id), bool: on)
+        changes?.publish(.lastfm)
+    }
+
+    public func setLoveEnabled(_ id: String, _ on: Bool) {
+        settings.set(SettingsKey.scrobbleLoveEnabled(id), bool: on)
+        notifyPrefChange(id)
+    }
+
+    public func setSyncMode(_ id: String, _ mode: Prefs.LastfmSync) {
+        settings.set(SettingsKey.scrobbleSyncMode(id), mode.rawValue)
+        notifyPrefChange(id)
+    }
+
+    public func setPlaylistsEnabled(_ id: String, _ on: Bool) {
+        settings.set(SettingsKey.scrobblePlaylistsEnabled(id), bool: on)
+        changes?.publish(.scrobblePlaylists)
+        changes?.publish(.lastfm)
+    }
+
+    public func setRecommendationsEnabled(_ id: String, _ on: Bool) {
+        settings.set(SettingsKey.scrobbleRecommendationsEnabled(id), bool: on)
+        changes?.publish(.lastfm)
+    }
+
+    private func notifyPrefChange(_ id: String) {
+        if id == ScrobbleTargetID.lastfm, let changes {
+            let prefs = SettingsManager(settings: settings, changes: changes).prefs()
+            changes.publish(.prefs(prefs))
+        }
+        changes?.publish(.lastfm)
+    }
 
     public func status() -> [ScrobbleTargetStatus] {
-        targets.map { ScrobbleTargetStatus(id: $0.id, name: $0.displayName, connected: $0.isConnected, enabled: isEnabled($0),
-                                           username: $0.username, queued: queue.count(target: $0.id)) }
+        targets.map {
+            ScrobbleTargetStatus(
+                id: $0.id,
+                name: $0.displayName,
+                connected: $0.isConnected,
+                enabled: isEnabled($0),
+                loveEnabled: $0.loveToggleOn(settings),
+                syncMode: $0.syncMode(settings),
+                playlistsEnabled: $0.playlistsToggleOn(settings),
+                recommendationsEnabled: $0.recommendationsToggleOn(settings),
+                supportsCustomPlaylists: $0.supportsCustomPlaylists,
+                username: $0.username,
+                queued: queue.count(target: $0.id)
+            )
+        }
     }
 
     /// "Last.fm, ListenBrainz" for the root Settings row; "Off" when nothing is on.

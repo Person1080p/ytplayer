@@ -260,4 +260,216 @@ import YTPCore
         for k in [SecretKey.listenbrainzToken, SecretKey.librefmSessionKey, SecretKey.customScrobbleToken] { #expect(SecretKey.all.contains(k)) }
         #expect(!SettingsKey.syncedSettingsKeys.contains { $0.hasPrefix("scrobble.") })
     }
+
+    @Test func perServiceTogglesControlLovesSyncPlaylistsAndRecommendations() throws {
+        let h = try Harness()
+        h.connectLastfm()
+        connectLB(h); h.kv.set(SettingsKey.listenbrainzUsername, "lbuser")
+        h.secrets.setSecret(SecretKey.librefmSessionKey, "lfsk"); h.kv.set(SettingsKey.librefmUsername, "libreuser")
+
+        let hub = h.services.scrobble
+        #expect(hub.loveTargets.map(\.id) == ["lastfm", "listenbrainz", "librefm"])
+        #expect(hub.playlistTargets.map(\.id) == ["lastfm", "listenbrainz", "librefm"])
+        #expect(hub.recommendationTargets.map(\.id) == ["lastfm", "listenbrainz", "librefm"])
+
+        hub.setLoveEnabled(ScrobbleTargetID.listenbrainz, false)
+        hub.setPlaylistsEnabled(ScrobbleTargetID.librefm, false)
+        hub.setRecommendationsEnabled(ScrobbleTargetID.lastfm, false)
+        hub.setSyncMode(ScrobbleTargetID.listenbrainz, .both)
+        hub.setSyncMode(ScrobbleTargetID.lastfm, .pull)
+
+        #expect(hub.loveTargets.map(\.id) == ["lastfm", "librefm"])
+        #expect(hub.playlistTargets.map(\.id) == ["lastfm", "listenbrainz"])
+        #expect(hub.recommendationTargets.map(\.id) == ["listenbrainz", "librefm"])
+        #expect(hub.listenBrainz.syncMode(h.kv) == .both)
+        // Last.fm toggles stay mapped to the existing synced prefs keys.
+        #expect(h.services.settings.prefs().lastfmSync == .pull)
+        hub.setLoveEnabled(ScrobbleTargetID.lastfm, false)
+        #expect(h.services.settings.prefs().loveOnLastfm == false)
+    }
+
+    @Test func heartLovesAcrossListenBrainzAndLibreFmRespectingToggles() async throws {
+        let h = try Harness()
+        connectLB(h); h.kv.set(SettingsKey.listenbrainzUsername, "lbuser")
+        h.secrets.setSecret(SecretKey.librefmSessionKey, "lfsk"); h.kv.set(SettingsKey.librefmUsername, "libreuser")
+
+        h.http.handler = { req in
+            if req.url.path.contains("/1/metadata/lookup") {
+                return FakeHTTP.json(#"{"recording_mbid":"11111111-2222-3333-4444-555555555555"}"#)
+            }
+            if req.url.path.contains("/1/feedback/recording-feedback") {
+                return FakeHTTP.json(#"{"status":"ok"}"#)
+            }
+            if req.url.host == "libre.fm" {
+                return FakeHTTP.json(#"{}"#)
+            }
+            return FakeHTTP.json("{}")
+        }
+
+        let track = T("dQw4w9WgXcQ", "Oblivion", "Grimes", duration: 251)
+        _ = try await h.services.library.setLiked(track, liked: true)
+
+        let lbFeedback = h.http.requests.filter { $0.url.path.contains("/1/feedback/recording-feedback") }
+        let libreLove = h.http.requests.filter { $0.url.host == "libre.fm" && String(decoding: $0.body ?? Data(), as: UTF8.self).contains("method=track.love") }
+        #expect(lbFeedback.count == 1)
+        #expect(try json(lbFeedback[0])["score"]?.intValue == 1)
+        #expect(try json(lbFeedback[0])["recording_mbid"]?.stringValue == "11111111-2222-3333-4444-555555555555")
+        #expect(libreLove.count == 1)
+
+        // Turning ListenBrainz love toggle off skips ListenBrainz on unlove while still unloving Libre.fm.
+        let beforeUnlove = h.http.requests.count
+        h.services.scrobble.setLoveEnabled(ScrobbleTargetID.listenbrainz, false)
+        _ = try await h.services.library.setLiked(track, liked: false)
+        let afterUnlove = Array(h.http.requests.dropFirst(beforeUnlove))
+        #expect(afterUnlove.filter { $0.url.path.contains("/1/feedback/recording-feedback") }.isEmpty)
+        #expect(afterUnlove.filter { $0.url.host == "libre.fm" && String(decoding: $0.body ?? Data(), as: UTF8.self).contains("method=track.unlove") }.count == 1)
+    }
+
+    @Test func listenBrainzLovesImportAndTwoWaySyncAndDailySync() async throws {
+        let h = try Harness()
+        connectLB(h); h.kv.set(SettingsKey.listenbrainzUsername, "alice")
+        h.youtube.songs["Grimes Oblivion"] = [T("vid11111111", "Oblivion", "Grimes", duration: 251)]
+
+        h.http.handler = { req in
+            if req.url.path.contains("/get-feedback") {
+                return FakeHTTP.json(#"""
+                {"count":1,"total_count":1,"offset":0,"feedback":[
+                  {"recording_mbid":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","score":1,
+                   "track_metadata":{"artist_name":"Grimes","track_name":"Oblivion","release_name":"Visions","additional_info":{"duration_ms":251000}}}
+                ]}
+                """#)
+            }
+            if req.url.path.contains("/1/metadata/lookup") {
+                return FakeHTTP.json(#"{"recording_mbid":"99999999-8888-7777-6666-555555555555"}"#)
+            }
+            if req.url.path.contains("/1/feedback/recording-feedback") {
+                return FakeHTTP.json(#"{"status":"ok"}"#)
+            }
+            return FakeHTTP.json("{}")
+        }
+
+        // One-way import of ListenBrainz loved tracks into Library.
+        _ = try await h.services.imports.importScrobbleLoves(targetId: ScrobbleTargetID.listenbrainz)
+        await h.services.imports.waitForJobs()
+        let imported = try await h.services.library.liked(LikedFilter(provider: ImportProvider.listenbrainz))
+        #expect(imported.count == 1)
+        #expect(imported[0].title == "Oblivion" && imported[0].artist == "Grimes")
+
+        // Add another local song, then run two-way sync: local song should be loved on ListenBrainz and recorded in scrobble_sync.
+        h.services.scrobble.setLoveEnabled(ScrobbleTargetID.listenbrainz, false)
+        _ = try await h.services.library.setLiked(T("vid22222222", "Genesis", "Grimes"), liked: true)
+        _ = try await h.services.imports.syncScrobbleLoves(targetId: ScrobbleTargetID.listenbrainz)
+        await h.services.imports.waitForJobs()
+        let lovedPosts = h.http.requests.filter { $0.url.path.contains("/1/feedback/recording-feedback") }
+        #expect(lovedPosts.count == 1)
+        let syncRows = try h.services.store.db.query("SELECT key, remote_seen FROM scrobble_sync WHERE target='listenbrainz'")
+        #expect(syncRows.count == 2)
+
+        // Daily sync runs for ListenBrainz once 24 h have elapsed.
+        h.services.scrobble.setSyncMode(ScrobbleTargetID.listenbrainz, .pull)
+        h.clock.advance(86401)
+        let started = await h.services.imports.runDailyScrobbleSyncsIfDue()
+        await h.services.imports.waitForJobs()
+        #expect(started.count == 1)
+    }
+
+    @Test func libreFmParsesXmlAndJsonAndImportsTopTracks() async throws {
+        let xml = Data("""
+        <?xml version="1.0" encoding="utf-8"?>
+        <lfm status="ok"><lovedtracks user="bob" totalPages="1">
+          <track><name>Dreams &amp; Echoes</name><artist><name>Daft Punk</name></artist></track>
+        </lovedtracks></lfm>
+        """.utf8)
+        let (refs, pages) = LibreFmTarget.parseTrackPage(xml, container: "lovedtracks")
+        #expect(pages == 1 && refs.count == 1)
+        #expect(refs[0].artist == "Daft Punk" && refs[0].title == "Dreams & Echoes")
+
+        let h = try Harness()
+        h.secrets.setSecret(SecretKey.librefmSessionKey, "lfsk"); h.kv.set(SettingsKey.librefmUsername, "bob")
+        h.youtube.songs["Daft Punk Around the World"] = [T("vid33333333", "Around the World", "Daft Punk", duration: 429)]
+        h.http.handler = { req in
+            if req.url.absoluteString.contains("user.getTopTracks") {
+                return FakeHTTP.json(#"{"toptracks":{"track":[{"name":"Around the World","artist":{"name":"Daft Punk"}}],"@attr":{"totalPages":"1"}}}"#)
+            }
+            return FakeHTTP.json("{}")
+        }
+        _ = try await h.services.imports.importScrobbleTracks(targetId: ScrobbleTargetID.librefm, recent: false)
+        await h.services.imports.waitForJobs()
+        let entries = try await h.services.library.liked(LikedFilter(provider: ImportProvider.librefm))
+        #expect(entries.count == 1 && entries[0].title == "Around the World")
+    }
+
+    @Test func listenBrainzPlaylistsBrowseImportSyncAndSaveLocally() async throws {
+        let mbid = "12345678-1234-1234-1234-123456789abc"
+        #expect(ListenBrainzTarget.playlistMBID(from: "https://listenbrainz.org/playlist/\(mbid)") == mbid)
+        #expect(ListenBrainzTarget.playlistMBID(from: mbid.uppercased()) == mbid)
+        #expect(ListenBrainzTarget.playlistMBID(from: "not-a-uuid") == nil)
+
+        let h = try Harness()
+        connectLB(h); h.kv.set(SettingsKey.listenbrainzUsername, "alice")
+        final class Counter: @unchecked Sendable { var value = 1 }
+        let trackCount = Counter()
+        h.http.handler = { req in
+            if req.url.path.contains("/playlists/createdfor") {
+                return FakeHTTP.json(#"""
+                {"playlists":[{"playlist":{"identifier":"https://listenbrainz.org/playlist/\#(mbid)","title":"Weekly Exploration","creator":"listenbrainz"}}]}
+                """#)
+            }
+            if req.url.path.hasSuffix("/playlists") {
+                return FakeHTTP.json(#"{"playlists":[]}"#)
+            }
+            if req.url.path.contains("/1/playlist/\(mbid)") {
+                let extra = trackCount.value > 1 ? #",{"title":"Genesis","creator":"Grimes","album":"Visions","duration":255000}"# : ""
+                return FakeHTTP.json(#"""
+                {"playlist":{"identifier":"https://listenbrainz.org/playlist/\#(mbid)","title":"Weekly Exploration","creator":"listenbrainz",
+                 "track":[{"title":"Oblivion","creator":"Grimes","album":"Visions","duration":251000,
+                  "extension":{"https://musicbrainz.org/doc/jspf#track":{"additional_metadata":{"caa_release_mbid":"rel-1","caa_id":42}}}} \#(extra)]}}
+                """#)
+            }
+            return FakeHTTP.json("{}")
+        }
+
+        let listed = try await h.services.playlists.browseScrobblePlaylists(serviceId: ScrobbleTargetID.listenbrainz)
+        #expect(listed.contains { $0.id == mbid && $0.isCreatedForYou })
+        #expect(listed.contains { $0.id == "virtual:loved" })
+
+        let imported = try await h.services.playlists.importListenBrainzPlaylistURL("https://listenbrainz.org/playlist/\(mbid)", serviceId: ScrobbleTargetID.listenbrainz)
+        #expect(imported.name == "Weekly Exploration" && imported.tracks.count == 1)
+        #expect(imported.thumbnail == "https://coverartarchive.org/release/rel-1/42-500.jpg")
+        #expect(try await h.services.playlists.scrobblePlaylists().count == 1)
+
+        // Sync now picks up newly added track.
+        trackCount.value = 2
+        let refreshed = try await h.services.playlists.scrobblePlaylist(id: imported.id, refresh: true)
+        #expect(refreshed.tracks.count == 2)
+
+        // Save as editable local playlist & remove remote copy.
+        let local = try await h.services.playlists.saveScrobblePlaylistLocally(id: imported.id)
+        #expect(local.name == "Weekly Exploration" && local.tracks.count == 2)
+        try await h.services.playlists.removeScrobblePlaylist(id: imported.id)
+        #expect(try await h.services.playlists.scrobblePlaylists().isEmpty)
+    }
+
+    @Test func discoverShowsListenBrainzPicksWhenEnabledAndHidesWhenToggledOff() async throws {
+        let h = try Harness()
+        connectLB(h); h.kv.set(SettingsKey.listenbrainzUsername, "alice")
+        h.youtube.songs["Grimes Oblivion"] = [T("vid99999999", "Oblivion", "Grimes", duration: 251)]
+        let mbid = "12345678-1234-1234-1234-123456789abc"
+        h.http.handler = { req in
+            if req.url.path.contains("/playlists/createdfor") {
+                return FakeHTTP.json(#"{"playlists":[{"playlist":{"identifier":"https://listenbrainz.org/playlist/\#(mbid)","title":"Weekly Exploration","creator":"listenbrainz"}}]}"#)
+            }
+            if req.url.path.contains("/1/playlist/\(mbid)") {
+                return FakeHTTP.json(#"{"playlist":{"title":"Weekly Exploration","creator":"listenbrainz","track":[{"title":"Oblivion","creator":"Grimes"}]}}"#)
+            }
+            return FakeHTTP.json("{}")
+        }
+
+        let shelvesOn = try await h.services.music.discover()
+        #expect(shelvesOn.contains { $0.title == "ListenBrainz picks for you" })
+
+        h.services.scrobble.setRecommendationsEnabled(ScrobbleTargetID.listenbrainz, false)
+        let shelvesOff = try await h.services.music.discover()
+        #expect(!shelvesOff.contains { $0.title == "ListenBrainz picks for you" })
+    }
 }

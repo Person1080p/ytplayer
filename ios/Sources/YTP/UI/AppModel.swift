@@ -71,6 +71,8 @@ final class AppModel {
     var awaitingSpotifyExport: String?
     /// Bumped when an opened CSV filled in a Spotify playlist, so its screen reloads.
     var spotifyExportTick = 0
+    /// Bumped when scrobble-service playlists or settings change, so Playlists & Settings refresh.
+    var scrobbleTick = 0
     /// Bumped when a manual artwork override is set or cleared, so every `CoverView` refreshes live.
     var artworkVersion = 0
 
@@ -115,7 +117,8 @@ final class AppModel {
         case .prefs(let p): status.prefs = p
         case .devicePrefs(let d): status.device = d
         case .youtubeAuth(let a): status.ytmusic = a; scheduleStatusRefresh()
-        case .plex, .jellyfin, .lastfm, .audioCache: scheduleStatusRefresh()
+        case .plex, .jellyfin, .audioCache: scheduleStatusRefresh()
+        case .lastfm, .scrobblePlaylists: scrobbleTick += 1; scheduleStatusRefresh()
         case .folder(let f): status.folder = f
         case .artwork: artworkVersion += 1
         default: break

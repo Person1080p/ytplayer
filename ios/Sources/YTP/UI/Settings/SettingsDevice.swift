@@ -114,17 +114,13 @@ struct PlaybackPage: View {
         let prefs = model.prefs
         let d = model.status.device
         List {
-            SettingsGroup("Listening") {
+            SettingsGroup("Listening", footer: "Per-service toggles for loves, daily sync, playlists, and recommendations are in Settings → Scrobbling.") {
                 Toggle("Scrobble", isOn: Binding(get: { prefs.scrobble }, set: { v in model.updatePrefs { $0.scrobble = v } }))
                 if model.youtubeOn {
                     Toggle("Add plays to YouTube history", isOn: Binding(get: { prefs.reportYoutube }, set: { v in model.updatePrefs { $0.reportYoutube = v } }))
                 }
-                Toggle("♥ also loves on Last.fm", isOn: Binding(get: { prefs.loveOnLastfm }, set: { v in model.updatePrefs { $0.loveOnLastfm = v } }))
-                Picker("Daily loves sync", selection: Binding(get: { prefs.lastfmSync }, set: { v in model.updatePrefs { $0.lastfmSync = v } })) {
-                    Text("Off").tag(Prefs.LastfmSync.off)
-                    Text("Loved tracks → library").tag(Prefs.LastfmSync.pull)
-                    Text("Two-way").tag(Prefs.LastfmSync.both)
-                }
+                SettingsNavRow(icon: "dot.radiowaves.left.and.right", tint: Color(hex: 0xd51007), title: "Scrobbling services",
+                               value: ScrobblingPage.summary(model), page: .scrobbling)
             }
             .tint(Theme.accent)
             SettingsGroup("Audio · this device", footer: qualityText(d),

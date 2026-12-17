@@ -12,6 +12,7 @@ enum Route: Hashable {
     case playlists
     case playlist(id: Int)
     case spotify(id: String)
+    case scrobblePlaylist(id: String)
     case settings(SettingsPage)
 }
 

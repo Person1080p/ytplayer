@@ -1,6 +1,7 @@
 #if os(iOS)
 import SwiftUI
 import YTPCore
+import YTPData
 import YTPYouTube
 
 // MARK: - YouTube Music (4.8.2)
@@ -313,10 +314,11 @@ struct LastFmPage: View {
                     Button(busy ? "Connecting…" : "Connect Last.fm") { connect() }.disabled(busy)
                 }
             } else {
-                SettingsGroup("Account", footer: "Scrobbling and loves are in Playback & quality.",
+                SettingsGroup("Account",
                               info: "Scrobbles what you listen to and adds Last.fm's similar tracks to recommendations and autoplay.") {
                     LabeledContent("Scrobbling as", value: info.username ?? "")
                 }
+                ScrobbleFeaturesSection(targetId: ScrobbleTargetID.lastfm, displayName: "Last.fm")
                 Section {
                     Button("Disconnect", role: .destructive) { confirmDisconnect = true }
                 }

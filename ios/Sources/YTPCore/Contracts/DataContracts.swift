@@ -106,6 +106,12 @@ public protocol ImportService: Sendable {
     func importYouTubeMusic() async throws -> Int
     func importLastfmLoves() async throws -> Int
     func syncLastfmLoves() async throws -> Int
+    /// One-way loved tracks pull for any scrobble target (`lastfm`, `listenbrainz`, `librefm`, `custom`).
+    func importScrobbleLoves(targetId: String) async throws -> Int
+    /// Two-way loves sync for any scrobble target.
+    func syncScrobbleLoves(targetId: String) async throws -> Int
+    /// Imports top or recent tracks from any scrobble target into the library (`recent: true` for recent listens).
+    func importScrobbleTracks(targetId: String, recent: Bool) async throws -> Int
     func importDeezer(userId: String, accessToken: String?) async throws -> Int
     func importText(_ content: String, provider: String, lazy: Bool) async throws -> Int
     func importFile(_ data: Data, name: String, provider: String, lazy: Bool) async throws -> Int
@@ -136,6 +142,15 @@ public protocol PlaylistService: Sendable {
     func removeSpotify(id: String) async throws
     /// Exportify/Chosic CSV picked with the document picker.
     func applySpotifyExport(id: String, csv: String) async throws -> SpotifyPlaylist
+
+    /// Imported playlists from scrobbling services (ListenBrainz, Libre.fm, Last.fm, custom servers).
+    func scrobblePlaylists() async throws -> [ScrobblePlaylistSummary]
+    func browseScrobblePlaylists(serviceId: String) async throws -> [ScrobbleRemotePlaylist]
+    func importScrobblePlaylist(serviceId: String, remoteId: String) async throws -> ScrobblePlaylist
+    func importListenBrainzPlaylistURL(_ urlOrId: String, serviceId: String) async throws -> ScrobblePlaylist
+    func scrobblePlaylist(id: String, refresh: Bool) async throws -> ScrobblePlaylist
+    func removeScrobblePlaylist(id: String) async throws
+    func saveScrobblePlaylistLocally(id: String) async throws -> Playlist
 }
 
 public protocol HistoryService: Sendable {

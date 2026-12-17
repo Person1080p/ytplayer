@@ -6,15 +6,16 @@ public final class LibraryManager: LibraryService, Sendable {
     let db: SQLiteDatabase
     let tracks: any TrackStore
     let lastfm: LastFmClient
+    let scrobble: ScrobbleHub?
     let settings: any KeyValueStore
     let deferred: DeferredResolver
     let clock: any Clock
     let changes: ChangeBroadcaster
 
-    init(db: SQLiteDatabase, tracks: any TrackStore, lastfm: LastFmClient, settings: any KeyValueStore, deferred: DeferredResolver,
-         clock: any Clock, changes: ChangeBroadcaster) {
-        self.db = db; self.tracks = tracks; self.lastfm = lastfm; self.settings = settings; self.deferred = deferred
-        self.clock = clock; self.changes = changes
+    init(db: SQLiteDatabase, tracks: any TrackStore, lastfm: LastFmClient, scrobble: ScrobbleHub? = nil,
+         settings: any KeyValueStore, deferred: DeferredResolver, clock: any Clock, changes: ChangeBroadcaster) {
+        self.db = db; self.tracks = tracks; self.lastfm = lastfm; self.scrobble = scrobble; self.settings = settings
+        self.deferred = deferred; self.clock = clock; self.changes = changes
     }
 
     public func likedIDs() async -> Set<String> {
@@ -44,7 +45,15 @@ public final class LibraryManager: LibraryService, Sendable {
     public func likedState(videoId: String) async -> LikedState {
         let inLib = inLibrary(videoId)
         var loved: Bool?
-        if lastfm.hasSession, let t = tracks.track(videoId) { loved = await lastfm.isLoved(t) }
+        if let t = tracks.track(videoId) {
+            if lastfm.hasSession && (settings.bool(SettingsKey.loveOnLastfm) ?? true) {
+                loved = await lastfm.isLoved(t)
+            } else if let targets = scrobble?.loveTargets, !targets.isEmpty {
+                for target in targets {
+                    if let l = await target.isLoved(t) { loved = l; break }
+                }
+            }
+        }
         return LikedState(inLibrary: inLib, lastfmLoved: loved)
     }
 
@@ -59,10 +68,32 @@ public final class LibraryManager: LibraryService, Sendable {
     public func setLiked(_ track: Track, liked: Bool) async throws -> LikedState {
         if liked { addToLibrary(track) } else { _ = try? db.execute("DELETE FROM liked WHERE video_id=?1", [track.videoId]) }
         let profile = settings.string(SettingsKey.profileActive).flatMap(ListenerProfile.init(rawValue:)) ?? .main
-        let wantLove = lastfm.hasSession && (settings.bool(SettingsKey.loveOnLastfm) ?? true) && profile == .main
         var loved: Bool?
-        if wantLove {
-            do { try await lastfm.setLoved(track, loved: liked); loved = liked } catch { Log.warn("Last.fm love/unlove failed: \(error)") }
+        if profile == .main {
+            let targets: [any ScrobbleTarget]
+            if let scrobble {
+                targets = scrobble.loveTargets
+            } else if lastfm.hasSession && (settings.bool(SettingsKey.loveOnLastfm) ?? true) {
+                targets = [LastFmTarget(client: lastfm)]
+            } else {
+                targets = []
+            }
+            if !targets.isEmpty {
+                await withTaskGroup(of: Bool.self) { group in
+                    for t in targets {
+                        group.addTask {
+                            do {
+                                try await t.setLoved(track, loved: liked)
+                                return true
+                            } catch {
+                                Log.warn("\(t.displayName) love/unlove failed: \(error)")
+                                return false
+                            }
+                        }
+                    }
+                    for await ok in group where ok { loved = liked }
+                }
+            }
         }
         changes.publish(.liked)
         return LikedState(inLibrary: inLibrary(track.videoId), lastfmLoved: loved)

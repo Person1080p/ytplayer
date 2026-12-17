@@ -43,6 +43,7 @@ public struct DataServices: Sendable {
         profiles = ProfileManager(db: store.db, settings: kv, clock: clock, changes: changes)
         missing = MissingAudioRepository(db: store.db, clock: clock, changes: changes)
         lastfm = LastFmClient(http: http, settings: kv, secrets: secrets, cache: store.responseCache, clock: clock, changes: changes)
+        scrobble = ScrobbleHub(lastfm: lastfm, http: http, settings: kv, secrets: secrets, db: store.db, cache: store.responseCache, clock: clock, changes: changes)
         plex = PlexClient(db: store.db, http: http, settings: kv, secrets: secrets, clock: clock, changes: changes)
         jellyfin = JellyfinClient(db: store.db, http: http, settings: kv, secrets: secrets, clock: clock, changes: changes)
         folder = FolderLibrary(db: store.db, settings: kv)
@@ -50,19 +51,19 @@ public struct DataServices: Sendable {
         planner = SourcePlanner(settings: kv, plex: plex, jellyfin: jellyfin, folder: folder)
         hub = LibraryHub(planner: planner, plex: plex, jellyfin: jellyfin, folder: folder, tracks: store.tracks, db: store.db)
         deferred = DeferredResolver(db: store.db, youtube: youtube, tracks: store.tracks, settings: kv, clock: clock, libraries: hub)
-        recommender = Recommender(youtube: youtube, lastfm: lastfm, deferred: deferred, tracks: store.tracks,
+        recommender = Recommender(youtube: youtube, lastfm: lastfm, scrobble: scrobble, deferred: deferred, tracks: store.tracks,
                                   settings: kv, random: random, libraries: hub)
         music = MusicCatalog(youtube: youtube, tracks: store.tracks, settings: kv, recommender: recommender, history: history,
-                             hub: hub, audioCache: audioCache, db: store.db, lastfm: lastfm, cache: store.responseCache, clock: clock)
+                             hub: hub, audioCache: audioCache, db: store.db, lastfm: lastfm, scrobble: scrobble,
+                             cache: store.responseCache, clock: clock)
         queue = QueueManager(settings: kv, tracks: store.tracks, recommender: recommender, history: history,
                              random: random, changes: changes, clock: clock)
         profiles.attach(queue)
-        library = LibraryManager(db: store.db, tracks: store.tracks, lastfm: lastfm, settings: kv, deferred: deferred, clock: clock, changes: changes)
-        imports = ImportManager(db: store.db, youtube: youtube, youtubeAuth: youtubeAuth, lastfm: lastfm, deferred: deferred,
+        library = LibraryManager(db: store.db, tracks: store.tracks, lastfm: lastfm, scrobble: scrobble, settings: kv, deferred: deferred, clock: clock, changes: changes)
+        imports = ImportManager(db: store.db, youtube: youtube, youtubeAuth: youtubeAuth, lastfm: lastfm, scrobble: scrobble, deferred: deferred,
                                 tracks: store.tracks, settings: kv, http: http, clock: clock, changes: changes, notifier: notifier)
-        playlists = PlaylistManager(db: store.db, tracks: store.tracks, http: http, clock: clock, changes: changes, queue: queue)
+        playlists = PlaylistManager(db: store.db, tracks: store.tracks, http: http, clock: clock, changes: changes, queue: queue, scrobble: scrobble)
         youtubeMatches = YouTubeMatchManager(db: store.db, deferred: deferred, missing: missing, tracks: store.tracks, clock: clock)
-        scrobble = ScrobbleHub(lastfm: lastfm, http: http, settings: kv, secrets: secrets, db: store.db, clock: clock)
         reporter = PlaybackReporter(db: store.db, tracks: store.tracks, scrobbler: scrobble, youtube: youtube,
                                     youtubeAuth: youtubeAuth, settings: kv, clock: clock, changes: changes)
         let pl = playlists

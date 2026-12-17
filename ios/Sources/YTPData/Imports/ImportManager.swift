@@ -8,6 +8,7 @@ public final class ImportManager: ImportService, @unchecked Sendable {
     let youtube: any YouTubeMusicAPI
     let youtubeAuth: any YouTubeAuthService
     let lastfm: LastFmClient
+    let scrobble: ScrobbleHub?
     let deferred: DeferredResolver
     let tracks: any TrackStore
     let settings: any KeyValueStore
@@ -19,11 +20,11 @@ public final class ImportManager: ImportService, @unchecked Sendable {
     private var running: [Task<Void, Never>] = []
 
     public init(db: SQLiteDatabase, youtube: any YouTubeMusicAPI, youtubeAuth: any YouTubeAuthService, lastfm: LastFmClient,
-                deferred: DeferredResolver, tracks: any TrackStore, settings: any KeyValueStore, http: any HTTPTransport,
-                clock: any Clock, changes: ChangeBroadcaster, notifier: any UserNotifying) {
-        self.db = db; self.youtube = youtube; self.youtubeAuth = youtubeAuth; self.lastfm = lastfm; self.deferred = deferred
-        self.tracks = tracks; self.settings = settings; self.http = http; self.clock = clock; self.changes = changes
-        self.notifier = notifier
+                scrobble: ScrobbleHub? = nil, deferred: DeferredResolver, tracks: any TrackStore, settings: any KeyValueStore,
+                http: any HTTPTransport, clock: any Clock, changes: ChangeBroadcaster, notifier: any UserNotifying) {
+        self.db = db; self.youtube = youtube; self.youtubeAuth = youtubeAuth; self.lastfm = lastfm; self.scrobble = scrobble
+        self.deferred = deferred; self.tracks = tracks; self.settings = settings; self.http = http; self.clock = clock
+        self.changes = changes; self.notifier = notifier
     }
 
     // MARK: Jobs
@@ -198,18 +199,49 @@ public final class ImportManager: ImportService, @unchecked Sendable {
     }
 
     public func importLastfmLoves() async throws -> Int {
-        guard lastfm.hasSession else { throw YTPError.notConfigured("Connect Last.fm in Settings first") }
-        return try start(ImportProvider.lastfm, lazy: false) { [self] in try await lastfmLovedItems() }
+        try await importScrobbleLoves(targetId: ScrobbleTargetID.lastfm)
+    }
+
+    private func requireScrobbleTarget(_ targetId: String) throws -> any ScrobbleTarget {
+        if let t = scrobble?.target(targetId) {
+            guard t.isConnected else { throw YTPError.notConfigured("Connect \(t.displayName) in Settings first") }
+            return t
+        }
+        if targetId == ScrobbleTargetID.lastfm {
+            guard lastfm.hasSession else { throw YTPError.notConfigured("Connect Last.fm in Settings first") }
+            return LastFmTarget(client: lastfm)
+        }
+        throw YTPError.notConfigured("Connect \(ScrobbleTargetID.displayName(targetId)) in Settings first")
+    }
+
+    public func importScrobbleLoves(targetId: String) async throws -> Int {
+        let target = try requireScrobbleTarget(targetId)
+        let provider = ImportProvider.forScrobbleTarget(targetId)
+        return try start(provider, lazy: false) { [self] in try await scrobbleLovedItems(target: target, provider: provider) }
+    }
+
+    public func importScrobbleTracks(targetId: String, recent: Bool) async throws -> Int {
+        let target = try requireScrobbleTarget(targetId)
+        let provider = ImportProvider.forScrobbleTarget(targetId)
+        return try start(provider, lazy: false) { [self] in
+            let refs = recent ? try await target.recentTracks(limit: 100) : try await target.topTracks(period: "overall", limit: 100)
+            guard !refs.isEmpty else {
+                throw YTPError.notFound("No \(recent ? "recent listens" : "top tracks") found on \(target.displayName)")
+            }
+            let lib = libraryRows()
+            let existing = Set(lib.map { LastFmSync.loveKey($0.artist, $0.title) })
+            return refs.filter { !existing.contains(LastFmSync.loveKey($0.artist, $0.title)) }.map(Self.lastfmItem)
+        }
     }
 
     /// One-way pull (loves -> library): songs already in the library from another source are skipped, un-loved entries removed.
-    func lastfmLovedItems() async throws -> [ImportItem] {
-        let loved = try await lastfm.lovedTracks()
+    func scrobbleLovedItems(target: any ScrobbleTarget, provider: String) async throws -> [ImportItem] {
+        let loved = try await target.lovedTracks()
         let lib = libraryRows()
-        let elsewhere = Set(lib.filter { $0.provider != ImportProvider.lastfm }.map { LastFmSync.loveKey($0.artist, $0.title) })
+        let elsewhere = Set(lib.filter { $0.provider != provider }.map { LastFmSync.loveKey($0.artist, $0.title) })
         let items = loved.filter { !elsewhere.contains(LastFmSync.loveKey($0.artist, $0.title)) }.map(Self.lastfmItem)
         let keep = Set(items.map(\.providerId))
-        let existing = ((try? db.query("SELECT id, provider_id FROM liked WHERE provider='lastfm'")) ?? []).compactMap { r -> (Int, String)? in
+        let existing = ((try? db.query("SELECT id, provider_id FROM liked WHERE provider=?1", [provider])) ?? []).compactMap { r -> (Int, String)? in
             guard let id = r[0].int, let pid = r[1].text else { return nil }
             return (Int(id), pid)
         }
@@ -217,8 +249,13 @@ public final class ImportManager: ImportService, @unchecked Sendable {
         return items
     }
 
+    func lastfmLovedItems() async throws -> [ImportItem] {
+        try await scrobbleLovedItems(target: LastFmTarget(client: lastfm), provider: ImportProvider.lastfm)
+    }
+
     static func lastfmItem(_ ref: LastFmTrackRef) -> ImportItem {
-        ImportItem(providerId: ImportParsers.lowerKey(ref.artist, ref.title), title: ref.title, artist: ref.artist)
+        ImportItem(providerId: ImportParsers.lowerKey(ref.artist, ref.title), title: ref.title, artist: ref.artist,
+                   album: ref.album, duration: ref.duration)
     }
 
     func libraryRows() -> [LastFmSync.LibraryRow] {
@@ -234,77 +271,149 @@ public final class ImportManager: ImportService, @unchecked Sendable {
     }
 
     public func syncLastfmLoves() async throws -> Int {
-        guard lastfm.hasSession else { throw YTPError.notConfigured("Connect Last.fm in Settings first") }
-        return try spawn(ImportProvider.lastfmSync) { [self] job in try await twoWay(job) }
+        try await syncScrobbleLoves(targetId: ScrobbleTargetID.lastfm)
     }
 
-    /// Library <-> Last.fm loves (spec-server 9.6).
-    func twoWay(_ job: Int) async throws {
-        guard lastfm.hasSession else { throw YTPError.notConfigured("Connect Last.fm in Settings first") }
-        let loved = try await lastfm.lovedTracks().map { ($0.artist, $0.title) }
+    public func syncScrobbleLoves(targetId: String) async throws -> Int {
+        let target = try requireScrobbleTarget(targetId)
+        let jobProvider = ImportProvider.forScrobbleTarget(targetId, twoWay: true)
+        return try spawn(jobProvider) { [self] job in try await twoWay(job, target: target) }
+    }
+
+    /// Library <-> scrobble service loves (spec-server 9.6, generalized to all scrobble targets).
+    func twoWay(_ job: Int, target: any ScrobbleTarget) async throws {
+        guard target.isConnected else { throw YTPError.notConfigured("Connect \(target.displayName) in Settings first") }
+        let lovedRefs = try await target.lovedTracks()
+        var refByKey: [String: LastFmTrackRef] = [:]
+        for r in lovedRefs {
+            let k = LastFmSync.loveKey(r.artist, r.title)
+            if refByKey[k] == nil { refByKey[k] = r }
+        }
         let lib = libraryRows()
-        var prev: [String: Bool] = [:]
-        for r in (try? db.query("SELECT key, lf_seen FROM lastfm_sync")) ?? [] { if let k = r[0].text { prev[k] = r[1].int == 1 } }
-        let plan = LastFmSync.plan(library: lib, loved: loved.map { (artist: $0.0, title: $0.1) }, prev: prev)
-        if let msg = LastFmSync.safetyMessage(plan, prevCount: prev.count) { throw YTPError.unavailable(msg) }
+        let prev = loadSynced(targetId: target.id)
+        let plan = LastFmSync.plan(library: lib, loved: lovedRefs.map { (artist: $0.artist, title: $0.title) }, prev: prev)
+        if let msg = LastFmSync.safetyMessage(plan, prevCount: prev.count, serviceName: target.displayName) {
+            throw YTPError.unavailable(msg)
+        }
 
         try setTotal(job, plan.love.count + plan.unlove.count + plan.remove.count + plan.add.count)
         var synced: [(String, Bool)] = plan.both.map { ($0, true) } + plan.pending.map { ($0, false) }
         var done = 0, lovedN = 0, unlovedN = 0, failed = 0, streak = 0
         let pace = 0.25
         for s in plan.love {
-            do { try await lastfm.setLoved(artist: s.artist, title: s.title, loved: true); lovedN += 1; streak = 0; synced.append((s.key, false)) }
-            catch { failed += 1; streak += 1; Log.warn("Last.fm love \(s.artist) - \(s.title): \(error)") }
+            do {
+                try await target.setLoved(artist: s.artist, title: s.title, loved: true, recordingMBID: nil, recordingMSID: nil)
+                lovedN += 1; streak = 0; synced.append((s.key, false))
+            } catch {
+                failed += 1; streak += 1
+                Log.warn("\(target.displayName) love \(s.artist) - \(s.title): \(error)")
+            }
             done += 1
             if streak >= 10 {
-                saveSynced(synced)
-                throw YTPError.unavailable("Last.fm keeps refusing loves; stopped after \(lovedN)")
+                saveSynced(synced, targetId: target.id)
+                throw YTPError.unavailable("\(target.displayName) keeps refusing loves; stopped after \(lovedN)")
             }
-            if done % 10 == 0 { setJob(job, done: done, matched: 0, note: LastFmSync.summary(loved: lovedN, unloved: unlovedN, removed: 0, added: 0, failed: failed)) }
+            if done % 10 == 0 {
+                setJob(job, done: done, matched: 0, note: LastFmSync.summary(loved: lovedN, unloved: unlovedN, removed: 0, added: 0, failed: failed, serviceName: target.displayName))
+            }
             try? await clock.sleep(seconds: pace)
         }
         for s in plan.unlove {
-            do { try await lastfm.setLoved(artist: s.artist, title: s.title, loved: false); unlovedN += 1 }
-            catch { failed += 1; synced.append((s.key, true)); Log.warn("Last.fm unlove \(s.artist) - \(s.title): \(error)") }
+            let ref = refByKey[s.key]
+            do {
+                try await target.setLoved(artist: s.artist, title: s.title, loved: false,
+                                          recordingMBID: ref?.recordingMBID, recordingMSID: ref?.recordingMSID)
+                unlovedN += 1
+            } catch {
+                failed += 1; synced.append((s.key, true))
+                Log.warn("\(target.displayName) unlove \(s.artist) - \(s.title): \(error)")
+            }
             done += 1
             try? await clock.sleep(seconds: pace)
         }
         let removedN = plan.remove.count
         deleteRows(plan.remove.flatMap(\.ids))
         done += removedN
-        setJob(job, done: done, matched: 0, note: LastFmSync.summary(loved: lovedN, unloved: unlovedN, removed: removedN, added: 0, failed: failed))
-        saveSynced(synced)
+        setJob(job, done: done, matched: 0, note: LastFmSync.summary(loved: lovedN, unloved: unlovedN, removed: removedN, added: 0, failed: failed, serviceName: target.displayName))
+        saveSynced(synced, targetId: target.id)
 
-        let items = plan.add.map { ImportItem(providerId: ImportParsers.lowerKey($0.artist, $0.title), title: $0.title, artist: $0.artist) }
-        let (matched, _) = try await process(job: job, provider: ImportProvider.lastfm, items: items, done0: done, matched0: 0, lazy: false)
+        let itemProvider = ImportProvider.forScrobbleTarget(target.id)
+        let items = plan.add.map { s in
+            let ref = refByKey[s.key]
+            return ImportItem(providerId: ImportParsers.lowerKey(s.artist, s.title), title: s.title, artist: s.artist,
+                              album: ref?.album, duration: ref?.duration)
+        }
+        let (matched, _) = try await process(job: job, provider: itemProvider, items: items, done0: done, matched0: 0, lazy: false)
         synced += plan.add.map { ($0.key, true) }
-        saveSynced(synced)
-        setJob(job, done: done + items.count, matched: matched, note: LastFmSync.summary(loved: lovedN, unloved: unlovedN, removed: removedN, added: items.count, failed: failed))
-        settings.set(SettingsKey.lastfmSyncLastRun, String(clock.unixNow()))
+        saveSynced(synced, targetId: target.id)
+        setJob(job, done: done + items.count, matched: matched,
+               note: LastFmSync.summary(loved: lovedN, unloved: unlovedN, removed: removedN, added: items.count, failed: failed, serviceName: target.displayName))
+        settings.set(SettingsKey.scrobbleSyncLastRun(target.id), String(clock.unixNow()))
     }
 
-    func saveSynced(_ synced: [(String, Bool)]) {
+    private func loadSynced(targetId: String) -> [String: Bool] {
+        var prev: [String: Bool] = [:]
+        if targetId == ScrobbleTargetID.lastfm {
+            for r in (try? db.query("SELECT key, lf_seen FROM lastfm_sync")) ?? [] {
+                if let k = r[0].text { prev[k] = r[1].int == 1 }
+            }
+        } else {
+            for r in (try? db.query("SELECT key, remote_seen FROM scrobble_sync WHERE target=?1", [targetId])) ?? [] {
+                if let k = r[0].text { prev[k] = r[1].int == 1 }
+            }
+        }
+        return prev
+    }
+
+    func saveSynced(_ synced: [(String, Bool)], targetId: String = ScrobbleTargetID.lastfm) {
         _ = try? db.transaction {
-            try db.execute("DELETE FROM lastfm_sync")
-            for (k, seen) in synced {
-                try db.execute("INSERT INTO lastfm_sync(key, lf_seen) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET lf_seen = MAX(lf_seen, excluded.lf_seen)", [k, seen])
+            if targetId == ScrobbleTargetID.lastfm {
+                try db.execute("DELETE FROM lastfm_sync")
+                for (k, seen) in synced {
+                    try db.execute("INSERT INTO lastfm_sync(key, lf_seen) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET lf_seen = MAX(lf_seen, excluded.lf_seen)", [k, seen])
+                }
+            } else {
+                try db.execute("DELETE FROM scrobble_sync WHERE target=?1", [targetId])
+                for (k, seen) in synced {
+                    try db.execute("INSERT INTO scrobble_sync(target, key, remote_seen) VALUES(?1, ?2, ?3) ON CONFLICT(target, key) DO UPDATE SET remote_seen = MAX(remote_seen, excluded.remote_seen)", [targetId, k, seen])
+                }
             }
         }
     }
 
-    /// Daily trigger (spec-server 10): runs the sync selected in prefs when connected and the last run is older than 24 h.
-    /// Returns the started job id.
+    /// Daily trigger (spec-server 10): runs the sync selected in prefs for Last.fm (backward-compat wrapper).
     @discardableResult
     public func runDailyLastfmSyncIfDue() async -> Int? {
-        guard lastfm.hasSession else { return nil }
-        let last = settings.int(SettingsKey.lastfmSyncLastRun) ?? 0
+        await runDailySyncIfDue(targetId: ScrobbleTargetID.lastfm)
+    }
+
+    /// Daily trigger for every connected scrobbling service whose daily sync mode is enabled.
+    @discardableResult
+    public func runDailyScrobbleSyncsIfDue() async -> [Int] {
+        var started: [Int] = []
+        for id in ScrobbleTargetID.all {
+            if let job = await runDailySyncIfDue(targetId: id) { started.append(job) }
+        }
+        return started
+    }
+
+    @discardableResult
+    func runDailySyncIfDue(targetId: String) async -> Int? {
+        guard let target = try? requireScrobbleTarget(targetId) else { return nil }
+        let last = settings.int(SettingsKey.scrobbleSyncLastRun(targetId)) ?? 0
         guard clock.unixNow() - last > 86400 else { return nil }
-        let mode = SettingsManager(settings: settings, changes: changes).prefs().lastfmSync
-        settings.set(SettingsKey.lastfmSyncLastRun, String(clock.unixNow()))
+        let mode: Prefs.LastfmSync
+        if targetId == ScrobbleTargetID.lastfm {
+            mode = SettingsManager(settings: settings, changes: changes).prefs().lastfmSync
+        } else {
+            mode = target.syncMode(settings)
+        }
+        guard mode != .off else { return nil }
+        settings.set(SettingsKey.scrobbleSyncLastRun(targetId), String(clock.unixNow()))
         switch mode {
         case .off: return nil
-        case .pull: return try? await importLastfmLoves()
-        case .both: return try? await syncLastfmLoves()
+        case .pull: return try? await importScrobbleLoves(targetId: targetId)
+        case .both: return try? await syncScrobbleLoves(targetId: targetId)
         }
     }
 

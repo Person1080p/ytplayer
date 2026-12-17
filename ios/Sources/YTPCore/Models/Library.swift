@@ -93,23 +93,46 @@ public enum ImportProvider {
     public static let ytmusic = "ytmusic"
     public static let lastfm = "lastfm"
     public static let lastfmSync = "lastfm-sync"
+    public static let listenbrainz = "listenbrainz"
+    public static let listenbrainzSync = "listenbrainz-sync"
+    public static let librefm = "librefm"
+    public static let librefmSync = "librefm-sync"
+    public static let customScrobble = "custom-scrobble"
+    public static let customScrobbleSync = "custom-scrobble-sync"
     public static let spotify = "spotify"
     public static let deezer = "deezer"
     public static let demus = "demus"
     public static let file = "file"
     public static let rematch = "rematch"
 
+    /// Maps a `ScrobbleTargetID` (`lastfm`, `listenbrainz`, `librefm`, `custom`) to its library provider tag.
+    public static func forScrobbleTarget(_ targetId: String, twoWay: Bool = false) -> String {
+        switch targetId {
+        case "lastfm": return twoWay ? lastfmSync : lastfm
+        case "listenbrainz": return twoWay ? listenbrainzSync : listenbrainz
+        case "librefm": return twoWay ? librefmSync : librefm
+        case "custom": return twoWay ? customScrobbleSync : customScrobble
+        default: return twoWay ? "\(targetId)-sync" : targetId
+        }
+    }
+
     public static func displayName(_ provider: String) -> String {
         switch provider {
         case local: return "Added here"
         case ytmusic: return "YouTube Music"
         case lastfm: return "Last.fm"
+        case listenbrainz: return "ListenBrainz"
+        case librefm: return "Libre.fm"
+        case customScrobble: return "Custom server"
         case spotify: return "Spotify"
         case deezer: return "Deezer"
         case demus: return "Demus"
         case file: return "File"
         case rematch: return "Retry unmatched"
         case lastfmSync: return "Last.fm two-way sync"
+        case listenbrainzSync: return "ListenBrainz two-way sync"
+        case librefmSync: return "Libre.fm two-way sync"
+        case customScrobbleSync: return "Custom server two-way sync"
         default: return provider
         }
     }
@@ -178,10 +201,71 @@ public struct ProfileInfo: Codable, Hashable, Sendable {
     }
 }
 
-/// A Last.fm similar/top/loved track reference.
+/// A scrobble-service similar/top/loved/recent track reference (Last.fm, ListenBrainz, Libre.fm, custom servers).
 public struct LastFmTrackRef: Codable, Hashable, Sendable {
     public var artist: String
     public var title: String
     public var match: Double
-    public init(artist: String, title: String, match: Double = 1) { self.artist = artist; self.title = title; self.match = match }
+    public var album: String?
+    public var duration: Int?
+    public var recordingMBID: String?
+    public var recordingMSID: String?
+    public init(artist: String, title: String, match: Double = 1, album: String? = nil, duration: Int? = nil,
+                recordingMBID: String? = nil, recordingMSID: String? = nil) {
+        self.artist = artist; self.title = title; self.match = match
+        self.album = album; self.duration = duration
+        self.recordingMBID = recordingMBID; self.recordingMSID = recordingMSID
+    }
+}
+
+/// A remote playlist listed from a scrobbling service (ListenBrainz JSPF playlists & Created-for-you mixes,
+/// or smart account playlists like Loved / Top / Recent on Libre.fm, Last.fm, and custom servers).
+public struct ScrobbleRemotePlaylist: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var serviceId: String
+    public var title: String
+    public var creator: String?
+    public var subtitle: String?
+    public var trackCount: Int?
+    public var isCreatedForYou: Bool
+    public init(id: String, serviceId: String, title: String, creator: String? = nil, subtitle: String? = nil,
+                trackCount: Int? = nil, isCreatedForYou: Bool = false) {
+        self.id = id; self.serviceId = serviceId; self.title = title; self.creator = creator
+        self.subtitle = subtitle; self.trackCount = trackCount; self.isCreatedForYou = isCreatedForYou
+    }
+}
+
+/// An imported scrobble-service playlist stored locally (mirrors `SpotifyPlaylist`: tracks resolve on play and
+/// can be refreshed with "Sync now").
+public struct ScrobblePlaylist: Codable, Hashable, Sendable, Identifiable {
+    /// Stable local key (`<serviceId>:<remoteId>`).
+    public var id: String
+    public var serviceId: String
+    public var remoteId: String
+    public var name: String
+    public var creator: String?
+    public var thumbnail: String?
+    public var tracks: [Track]
+    public var syncedAt: Int
+    public init(id: String, serviceId: String, remoteId: String, name: String, creator: String? = nil,
+                thumbnail: String? = nil, tracks: [Track] = [], syncedAt: Int = 0) {
+        self.id = id; self.serviceId = serviceId; self.remoteId = remoteId; self.name = name
+        self.creator = creator; self.thumbnail = thumbnail; self.tracks = tracks; self.syncedAt = syncedAt
+    }
+}
+
+public struct ScrobblePlaylistSummary: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var serviceId: String
+    public var remoteId: String
+    public var name: String
+    public var creator: String?
+    public var thumbnail: String?
+    public var count: Int
+    public var syncedAt: Int
+    public init(id: String, serviceId: String, remoteId: String, name: String, creator: String? = nil,
+                thumbnail: String? = nil, count: Int = 0, syncedAt: Int = 0) {
+        self.id = id; self.serviceId = serviceId; self.remoteId = remoteId; self.name = name
+        self.creator = creator; self.thumbnail = thumbnail; self.count = count; self.syncedAt = syncedAt
+    }
 }

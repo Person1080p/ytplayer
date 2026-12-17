@@ -1,6 +1,7 @@
 #if os(iOS)
 import SwiftUI
 import YTPCore
+import YTPData
 
 /// "Import liked tracks" (spec-ui 4.3) as an inset-grouped Form: one row per source, then paste, then running jobs.
 struct ImportPanel: View {
@@ -13,10 +14,12 @@ struct ImportPanel: View {
     @State private var picking = false
     @State private var deezerId = ""
     @State private var deezerToken = ""
-    @State private var confirmSync = false
+    @State private var confirmSyncTarget: ScrobbleTargetStatus?
+    @State private var scrobbleTargets: [ScrobbleTargetStatus] = []
     @State private var busy = false
     @State private var showInfo = false
 
+    private var hub: ScrobbleHub { AppEnvironment.shared.data.scrobble }
     private var yt: Bool { model.youtubeOn }
     private var hasInput: Bool { file != nil || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
@@ -24,7 +27,7 @@ struct ImportPanel: View {
         Form {
             Section {
                 if yt { ytRow }
-                lastfmRows
+                scrobbleServiceRows
                 deezerRows
             } header: {
                 Text("Services")
@@ -84,13 +87,27 @@ struct ImportPanel: View {
                 do { file = try DocumentPicker.read(url) } catch { model.showError(error) }
             }
         }
-        .confirmationDialog("Two-way sync", isPresented: $confirmSync, titleVisibility: .visible) {
-            Button("Sync both ways") { start("Last.fm sync") { try await $0.syncLastfmLoves() } }
-            Button("Cancel", role: .cancel) {}
+        .confirmationDialog(
+            confirmSyncTarget.map { "Two-way sync with \($0.name)" } ?? "Two-way sync",
+            isPresented: Binding(get: { confirmSyncTarget != nil }, set: { if !$0 { confirmSyncTarget = nil } }),
+            titleVisibility: .visible
+        ) {
+            if let t = confirmSyncTarget {
+                Button("Sync both ways") {
+                    confirmSyncTarget = nil
+                    start("\(t.name) sync") { try await $0.syncScrobbleLoves(targetId: t.id) }
+                }
+            }
+            Button("Cancel", role: .cancel) { confirmSyncTarget = nil }
         } message: {
-            Text("Two-way sync: every library song not yet loved on Last.fm gets loved, and loved tracks not in the library are added.\n\nAfter this first sync, removing a song on one side removes it on the other.")
+            let name = confirmSyncTarget?.name ?? "this service"
+            Text("Two-way sync: every library song not yet loved on \(name) gets loved, and loved tracks not in the library are added.\n\nAfter this first sync, removing a song on one side removes it on the other.")
         }
-        .onAppear { if deezerId.isEmpty { deezerId = model.status.deezerUserId ?? "" } }
+        .onAppear {
+            if deezerId.isEmpty { deezerId = model.status.deezerUserId ?? "" }
+            scrobbleTargets = hub.status()
+        }
+        .onChange(of: model.scrobbleTick) { _, _ in scrobbleTargets = hub.status() }
     }
 
     private var paceDetail: String {
@@ -130,20 +147,39 @@ struct ImportPanel: View {
         }
     }
 
-    @ViewBuilder private var lastfmRows: some View {
-        let info = model.status.lastfm
-        sourceRow("heart.fill", "Last.fm loved tracks", info.connected ? "Connected as \(info.username ?? "")" : "Connect Last.fm in Settings first") {
-            Menu("Import") {
-                Button("Import loved tracks") { start("Last.fm import") { try await $0.importLastfmLoves() } }
-                Button("Sync both ways…") { confirmSync = true }
-            }.buttonStyle(.pill(.primary, small: true)).disabled(!info.connected || busy)
+    @ViewBuilder private var scrobbleServiceRows: some View {
+        ForEach(scrobbleTargets) { t in
+            let sub = t.connected
+                ? (t.username.flatMap { $0.isEmpty ? nil : "Connected as \($0)" } ?? "Connected")
+                : "Connect \(t.name) in Settings → Scrobbling"
+            sourceRow(scrobbleIcon(t.id), t.name, sub) {
+                Menu("Import") {
+                    Button("Import loved tracks") { start("\(t.name) loved tracks") { try await $0.importScrobbleLoves(targetId: t.id) } }
+                    Button("Import top tracks") { start("\(t.name) top tracks") { try await $0.importScrobbleTracks(targetId: t.id, recent: false) } }
+                    Button("Import recent listens") { start("\(t.name) recent listens") { try await $0.importScrobbleTracks(targetId: t.id, recent: true) } }
+                    Divider()
+                    Button("Sync loves both ways…") { confirmSyncTarget = t }
+                }.buttonStyle(.pill(.primary, small: true)).disabled(!t.connected || busy)
+            }
+            if t.connected {
+                Picker("\(t.name) daily sync", selection: Binding(
+                    get: { t.syncMode },
+                    set: { v in hub.setSyncMode(t.id, v); scrobbleTargets = hub.status() }
+                )) {
+                    Text("Don't sync").tag(Prefs.LastfmSync.off)
+                    Text("Add new loves").tag(Prefs.LastfmSync.pull)
+                    Text("Two-way").tag(Prefs.LastfmSync.both)
+                }.pickerStyle(.menu)
+            }
         }
-        if info.connected {
-            Picker("Every day", selection: Binding(get: { model.prefs.lastfmSync }, set: { v in model.updatePrefs { $0.lastfmSync = v } })) {
-                Text("Don't sync").tag(Prefs.LastfmSync.off)
-                Text("Add new loves").tag(Prefs.LastfmSync.pull)
-                Text("Two-way").tag(Prefs.LastfmSync.both)
-            }.pickerStyle(.menu)
+    }
+
+    private func scrobbleIcon(_ id: String) -> String {
+        switch id {
+        case ScrobbleTargetID.listenbrainz: return "waveform"
+        case ScrobbleTargetID.librefm: return "dot.radiowaves.right"
+        case ScrobbleTargetID.custom: return "server.rack"
+        default: return "heart.fill"
         }
     }
 

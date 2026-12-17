@@ -9,11 +9,14 @@ public final class PlaylistManager: PlaylistService, @unchecked Sendable {
     let clock: any Clock
     let changes: ChangeBroadcaster
     let queue: any QueueService
+    let scrobble: ScrobbleHub?
     private let lock = NSLock()
     private var artAsked = Set<String>()
 
-    public init(db: SQLiteDatabase, tracks: any TrackStore, http: any HTTPTransport, clock: any Clock, changes: ChangeBroadcaster, queue: any QueueService) {
-        self.db = db; self.tracks = tracks; self.http = http; self.clock = clock; self.changes = changes; self.queue = queue
+    public init(db: SQLiteDatabase, tracks: any TrackStore, http: any HTTPTransport, clock: any Clock,
+                changes: ChangeBroadcaster, queue: any QueueService, scrobble: ScrobbleHub? = nil) {
+        self.db = db; self.tracks = tracks; self.http = http; self.clock = clock
+        self.changes = changes; self.queue = queue; self.scrobble = scrobble
     }
 
     // MARK: Local playlists
@@ -253,5 +256,107 @@ public final class PlaylistManager: PlaylistService, @unchecked Sendable {
             if changed { saveJSON(p) }
         }
         await queue.updateTrackArt(videoId: videoId, thumbnail: art)
+    }
+
+    // MARK: Scrobble-service playlists (ListenBrainz, Libre.fm, Last.fm, Custom server)
+
+    public func scrobblePlaylists() async throws -> [ScrobblePlaylistSummary] {
+        try db.query("SELECT id, service, remote_id, name, creator, thumbnail, count, synced_at FROM scrobble_playlists ORDER BY added_at DESC").map {
+            ScrobblePlaylistSummary(id: $0[0].text ?? "", serviceId: $0[1].text ?? "", remoteId: $0[2].text ?? "",
+                                    name: $0[3].text ?? "", creator: $0[4].text, thumbnail: $0[5].text,
+                                    count: Int($0[6].int ?? 0), syncedAt: Int($0[7].int ?? 0))
+        }
+    }
+
+    public func browseScrobblePlaylists(serviceId: String) async throws -> [ScrobbleRemotePlaylist] {
+        guard let target = scrobble?.target(serviceId) else {
+            throw YTPError.notConfigured("\(ScrobbleTargetID.displayName(serviceId)) is not available")
+        }
+        return try await target.listPlaylists()
+    }
+
+    public func importScrobblePlaylist(serviceId: String, remoteId: String) async throws -> ScrobblePlaylist {
+        guard let target = scrobble?.target(serviceId) else {
+            throw YTPError.notConfigured("\(ScrobbleTargetID.displayName(serviceId)) is not available")
+        }
+        let fetched = try await target.fetchPlaylist(remoteId: remoteId)
+        guard !fetched.tracks.isEmpty else {
+            throw YTPError.notFound("No tracks found in “\(fetched.title)”")
+        }
+        let p = makeScrobblePlaylist(serviceId: serviceId, remoteId: remoteId, fetched: fetched)
+        try storeScrobblePlaylist(p)
+        return p
+    }
+
+    public func importListenBrainzPlaylistURL(_ urlOrId: String, serviceId: String) async throws -> ScrobblePlaylist {
+        guard let mbid = ListenBrainzTarget.playlistMBID(from: urlOrId) else {
+            throw YTPError.badRequest("That doesn't look like a ListenBrainz playlist link or UUID")
+        }
+        let target: ListenBrainzTarget? = serviceId == ScrobbleTargetID.custom ? scrobble?.custom : scrobble?.listenBrainz
+        guard let target else { throw YTPError.notConfigured("ListenBrainz is not available") }
+        let fetched = try await target.fetchJSPFPlaylist(mbid: mbid)
+        guard !fetched.tracks.isEmpty else {
+            throw YTPError.notFound("That playlist has no tracks")
+        }
+        let p = makeScrobblePlaylist(serviceId: target.id, remoteId: mbid, fetched: fetched)
+        try storeScrobblePlaylist(p)
+        return p
+    }
+
+    public func scrobblePlaylist(id: String, refresh: Bool) async throws -> ScrobblePlaylist {
+        guard let old = storedScrobblePlaylist(id) else { throw YTPError.notFound("not found") }
+        let stale = clock.unixNow() - old.syncedAt > 3600
+        if !refresh && !stale { return old }
+        guard let target = scrobble?.target(old.serviceId) else { return old }
+        do {
+            let fetched = try await target.fetchPlaylist(remoteId: old.remoteId)
+            guard !fetched.tracks.isEmpty else { return old }
+            let updated = makeScrobblePlaylist(serviceId: old.serviceId, remoteId: old.remoteId, fetched: fetched)
+            try storeScrobblePlaylist(updated)
+            return updated
+        } catch {
+            if refresh { throw error }
+            return old
+        }
+    }
+
+    public func removeScrobblePlaylist(id: String) async throws {
+        try db.execute("DELETE FROM scrobble_playlists WHERE id=?1", [id])
+        changes.publish(.scrobblePlaylists)
+    }
+
+    public func saveScrobblePlaylistLocally(id: String) async throws -> Playlist {
+        guard let p = storedScrobblePlaylist(id) else { throw YTPError.notFound("not found") }
+        return try await create(name: p.name, tracks: p.tracks)
+    }
+
+    private func makeScrobblePlaylist(serviceId: String, remoteId: String, fetched: ScrobbleFetchedPlaylist) -> ScrobblePlaylist {
+        let trackList: [Track] = fetched.tracks.map { ref in
+            let sid = Matching.songId(artist: ref.artist, title: ref.title)
+            let existing = tracks.track(sid)
+            return Track(videoId: sid, title: ref.title, artist: ref.artist, album: ref.album ?? existing?.album,
+                         duration: ref.duration ?? existing?.duration, thumbnail: existing?.thumbnail)
+        }
+        let thumb = fetched.thumbnail ?? trackList.compactMap(\.thumbnail).first
+        return ScrobblePlaylist(id: "\(serviceId):\(remoteId)", serviceId: serviceId, remoteId: remoteId,
+                                name: fetched.title, creator: fetched.creator, thumbnail: thumb,
+                                tracks: trackList, syncedAt: clock.unixNow())
+    }
+
+    private func storedScrobblePlaylist(_ id: String) -> ScrobblePlaylist? {
+        guard let r = try? db.queryOne("SELECT data FROM scrobble_playlists WHERE id=?1", [id]), let j = r[0].text else { return nil }
+        return try? JSONDecoder().decode(ScrobblePlaylist.self, from: Data(j.utf8))
+    }
+
+    private func storeScrobblePlaylist(_ p: ScrobblePlaylist) throws {
+        tracks.upsert(p.tracks)
+        let json = String(decoding: try JSONEncoder().encode(p), as: UTF8.self)
+        try db.execute("""
+            INSERT INTO scrobble_playlists(id, service, remote_id, name, creator, thumbnail, count, data, synced_at, added_at)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)
+            ON CONFLICT(id) DO UPDATE SET name=excluded.name, creator=excluded.creator, thumbnail=excluded.thumbnail,
+              count=excluded.count, data=excluded.data, synced_at=excluded.synced_at
+            """, [p.id, p.serviceId, p.remoteId, p.name, p.creator, p.thumbnail, p.tracks.count, json, p.syncedAt])
+        changes.publish(.scrobblePlaylists)
     }
 }

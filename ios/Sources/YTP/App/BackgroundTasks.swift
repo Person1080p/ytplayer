@@ -122,9 +122,9 @@ enum BackgroundJobs {
         env.store.responseCache.purge(before: now - 7 * 86_400)
     }
 
-    /// Daily Last.fm sync: `ImportManager` checks the session, the 24 h interval and the saved mode.
+    /// Daily scrobbling-service loves syncs: checks every connected target's 24 h interval and saved mode.
     @MainActor static func runLastfmDaily(_ env: AppEnvironment) async {
-        await env.data.imports.runDailyLastfmSyncIfDue()
+        await env.data.imports.runDailyScrobbleSyncsIfDue()
     }
 }
 

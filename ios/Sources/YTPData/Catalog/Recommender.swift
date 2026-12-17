@@ -21,21 +21,22 @@ func bufferedMap<T: Sendable, R: Sendable>(_ items: [T], width: Int, _ transform
     return results.compactMap { $0 }
 }
 
-/// `recommend::for_track` / `library_for_track` (spec-server 6.5): YouTube radio blended 2:1 with Last.fm similar
-/// tracks; with YouTube off the same from the library sources.
+/// `recommend::for_track` / `library_for_track` (spec-server 6.5): YouTube radio blended 2:1 with similar tracks
+/// from enabled scrobbling services (Last.fm, ListenBrainz, Libre.fm); with YouTube off the same from library sources.
 public final class Recommender: Sendable {
     let youtube: any YouTubeMusicAPI
     let lastfm: LastFmClient
+    let scrobble: ScrobbleHub?
     let deferred: DeferredResolver
     let tracks: any TrackStore
     let settings: any KeyValueStore
     let random: any RandomSource
     let libraries: LibraryHub
 
-    init(youtube: any YouTubeMusicAPI, lastfm: LastFmClient, deferred: DeferredResolver, tracks: any TrackStore,
-         settings: any KeyValueStore, random: any RandomSource, libraries: LibraryHub) {
-        self.youtube = youtube; self.lastfm = lastfm; self.deferred = deferred; self.tracks = tracks
-        self.settings = settings; self.random = random; self.libraries = libraries
+    init(youtube: any YouTubeMusicAPI, lastfm: LastFmClient, scrobble: ScrobbleHub? = nil, deferred: DeferredResolver,
+         tracks: any TrackStore, settings: any KeyValueStore, random: any RandomSource, libraries: LibraryHub) {
+        self.youtube = youtube; self.lastfm = lastfm; self.scrobble = scrobble; self.deferred = deferred
+        self.tracks = tracks; self.settings = settings; self.random = random; self.libraries = libraries
     }
 
     var youtubeEnabled: Bool { SourceList.youtubeEnabled(settings) }
@@ -80,9 +81,34 @@ public final class Recommender: Sendable {
         return out
     }
 
+    func scrobbleSimilarRefs(_ seed: Track, limit: Int) async -> [LastFmTrackRef] {
+        guard !seed.artist.isEmpty else { return [] }
+        var sources: [any ScrobbleTarget] = []
+        if let scrobble {
+            sources = scrobble.recommendationTargets
+            // Preserve Last.fm API-key-only similar tracks when keys exist and recommendations toggle isn't explicitly off.
+            if !sources.contains(where: { $0.id == ScrobbleTargetID.lastfm }), lastfm.hasKeys,
+               (settings.bool(SettingsKey.scrobbleRecommendationsEnabled(ScrobbleTargetID.lastfm)) ?? true) {
+                sources.insert(scrobble.lastfm, at: 0)
+            }
+        } else if lastfm.hasKeys {
+            sources = [LastFmTarget(client: lastfm)]
+        }
+        guard !sources.isEmpty else { return [] }
+        var seen = Set<String>()
+        var out: [LastFmTrackRef] = []
+        for t in sources {
+            guard let sim = try? await t.similarTracks(artist: seed.artist, title: seed.title, limit: limit) else { continue }
+            for ref in sim where seen.insert(Matching.nameKey(artist: ref.artist, title: ref.title)).inserted {
+                out.append(ref)
+            }
+        }
+        return out
+    }
+
     func lastfmSimilar(_ seed: Track, n: Int) async -> [Track] {
-        guard lastfm.hasKeys, !seed.artist.isEmpty else { return [] }
-        guard let sim = try? await lastfm.similarTracks(artist: seed.artist, title: seed.title, limit: n * 2) else { return [] }
+        let sim = await scrobbleSimilarRefs(seed, limit: n * 2)
+        guard !sim.isEmpty else { return [] }
         return await resolveMany(sim.prefix(n).map { ($0.artist, $0.title) })
     }
 
@@ -150,8 +176,8 @@ public final class Recommender: Sendable {
     }
 
     func libraryAndSimilar(_ seed: Track, _ n: Int) async -> [Track] {
-        guard lastfm.hasKeys, !seed.artist.isEmpty,
-              let sim = try? await lastfm.similarTracks(artist: seed.artist, title: seed.title, limit: n * 2) else { return [] }
+        let sim = await scrobbleSimilarRefs(seed, limit: n * 2)
+        guard !sim.isEmpty else { return [] }
         let hub = libraries
         return await bufferedMap(Array(sim.prefix(n)), width: 4) { s in
             await hub.bestMatch(Track(videoId: "", title: s.title, artist: s.artist))

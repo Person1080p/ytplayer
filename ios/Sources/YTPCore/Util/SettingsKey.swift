@@ -50,6 +50,12 @@ public enum SettingsKey {
 
     // Extra scrobble targets (non-secret; the tokens are in SecretKey). None of these is synced.
     public static func scrobbleTargetEnabled(_ id: String) -> String { "scrobble.target.\(id).enabled" }
+    /// Per-service feature toggles & sync state. Last.fm maps to the existing synced `prefs.*` / `lastfm.*` keys.
+    public static func scrobbleLoveEnabled(_ id: String) -> String { id == "lastfm" ? loveOnLastfm : "scrobble.target.\(id).love" }
+    public static func scrobbleSyncMode(_ id: String) -> String { id == "lastfm" ? lastfmSyncMode : "scrobble.target.\(id).sync_mode" }
+    public static func scrobbleSyncLastRun(_ id: String) -> String { id == "lastfm" ? lastfmSyncLastRun : "scrobble.target.\(id).sync_last_run" }
+    public static func scrobblePlaylistsEnabled(_ id: String) -> String { "scrobble.target.\(id).playlists" }
+    public static func scrobbleRecommendationsEnabled(_ id: String) -> String { "scrobble.target.\(id).recommendations" }
     public static let listenbrainzUsername = "scrobble.listenbrainz.username"
     public static let librefmUsername = "scrobble.librefm.username"
     public static let customScrobbleURL = "scrobble.custom.url"

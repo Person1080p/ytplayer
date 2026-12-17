@@ -83,6 +83,15 @@ public enum Schema {
     -- Per-track manual artwork overrides (never expire, survive artwork cache clears and provider reordering).
     CREATE TABLE IF NOT EXISTS artwork_overrides (
       video_id TEXT PRIMARY KEY, url TEXT, source TEXT NOT NULL, at INTEGER NOT NULL);
+    -- Two-way loves sync state for non-Last.fm scrobbling services (Last.fm keeps lastfm_sync for server sync parity).
+    CREATE TABLE IF NOT EXISTS scrobble_sync (
+      target TEXT NOT NULL, key TEXT NOT NULL, remote_seen INTEGER NOT NULL,
+      PRIMARY KEY (target, key));
+    -- Imported playlists from scrobbling services (ListenBrainz, Libre.fm, Last.fm, custom servers).
+    CREATE TABLE IF NOT EXISTS scrobble_playlists (
+      id TEXT PRIMARY KEY, service TEXT NOT NULL, remote_id TEXT NOT NULL, name TEXT NOT NULL,
+      creator TEXT, thumbnail TEXT, count INTEGER NOT NULL, data TEXT NOT NULL,
+      synced_at INTEGER NOT NULL, added_at INTEGER NOT NULL);
     """
 
     /// Creates/updates the schema. v1 is the script above; v2 (server sync, `SyncSchema`) is additive and runs in one

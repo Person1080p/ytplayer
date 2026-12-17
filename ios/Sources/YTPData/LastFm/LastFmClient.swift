@@ -232,16 +232,38 @@ public final class LastFmClient: LastFmService, Sendable {
     }
 
     public func topTracks(limit: Int) async throws -> [LastFmTrackRef] {
+        try await topTracks(period: "1month", limit: limit)
+    }
+
+    public func topTracks(period: String, limit: Int) async throws -> [LastFmTrackRef] {
         guard let s = session() else { return [] }
-        let key = "lastfm:top:\(s.user):\(limit)"
+        let key = "lastfm:top:\(s.user):\(period):\(limit)"
         if let cached = cachedRefs(key) { return cached }
-        let v = try await call("user.getTopTracks", [("user", s.user), ("period", "1month"), ("limit", String(limit))], signed: false, withSession: false)
+        let v = try await call("user.getTopTracks", [("user", s.user), ("period", period), ("limit", String(limit))], signed: false, withSession: false)
         let refs: [LastFmTrackRef] = LastFmClient.trackList(v["toptracks"]?["track"]).compactMap { t in
             guard let a = t.at("artist", "name")?.stringValue, let n = t["name"]?.stringValue else { return nil }
             return LastFmTrackRef(artist: a, title: n, match: 1)
         }
         storeRefs(key, refs, ttl: Self.topTTL)
         return refs
+    }
+
+    public func recentTracks(limit: Int) async throws -> [LastFmTrackRef] {
+        guard let s = session() else { return [] }
+        let v = try await call("user.getRecentTracks", [("user", s.user), ("limit", String(min(limit, 200)))], signed: false, withSession: false)
+        var seen = Set<String>()
+        var out: [LastFmTrackRef] = []
+        for t in LastFmClient.trackList(v["recenttracks"]?["track"]) {
+            let a = t.at("artist", "#text")?.stringValue ?? t.at("artist", "name")?.stringValue ?? ""
+            let n = t["name"]?.stringValue ?? ""
+            guard !a.isEmpty, !n.isEmpty else { continue }
+            let k = Matching.nameKey(artist: a, title: n)
+            if seen.insert(k).inserted {
+                let alb = t.at("album", "#text")?.stringValue
+                out.append(LastFmTrackRef(artist: a, title: n, match: 1, album: alb?.isEmpty == true ? nil : alb))
+            }
+        }
+        return out
     }
 
     private func cachedRefs(_ key: String) -> [LastFmTrackRef]? {

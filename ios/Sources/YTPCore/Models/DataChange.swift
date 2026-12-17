@@ -8,6 +8,7 @@ public enum DataChange: Hashable, Sendable {
     case playlists
     case linkedPlaylists
     case spotifyPlaylists
+    case scrobblePlaylists
     case history
     case scrobbled(videoId: String)
     case missing(Set<String>)

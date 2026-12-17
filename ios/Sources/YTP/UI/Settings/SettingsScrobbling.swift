@@ -17,7 +17,12 @@ struct ScrobblingPage: View {
                 SettingsGroup(r.name, footer: footer(r)) {
                     Toggle("Send scrobbles", isOn: Binding(get: { r.enabled }, set: { v in hub.setEnabled(r.id, v); reload() }))
                         .disabled(!r.connected)
-                    SettingsNavRow(icon: icon(r.id), tint: tint(r.id), title: r.connected ? "Account" : "Set up",
+                    if r.connected {
+                        Toggle("♥ Sync loves", isOn: Binding(get: { r.loveEnabled }, set: { v in hub.setLoveEnabled(r.id, v); reload() }))
+                        Toggle("Playlists", isOn: Binding(get: { r.playlistsEnabled }, set: { v in hub.setPlaylistsEnabled(r.id, v); reload() }))
+                        Toggle("Recommendations & Home", isOn: Binding(get: { r.recommendationsEnabled }, set: { v in hub.setRecommendationsEnabled(r.id, v); reload() }))
+                    }
+                    SettingsNavRow(icon: icon(r.id), tint: tint(r.id), title: r.connected ? "Account & sync" : "Set up",
                                    value: r.connected ? (r.username ?? "Connected") : "Not connected", page: page(r.id))
                 }
             }
@@ -27,6 +32,7 @@ struct ScrobblingPage: View {
         }
         .settingsPage("Scrobbling")
         .onAppear(perform: reload)
+        .onChange(of: model.scrobbleTick) { _, _ in reload() }
         .tint(Theme.accent)
     }
 
@@ -98,6 +104,7 @@ struct ListenBrainzPage: View {
                     if kind == .custom { LabeledContent("Server", value: AppEnvironment.shared.data.store.settings.string(SettingsKey.customScrobbleURL) ?? "") }
                     Button(busy ? "Checking…" : "Validate") { validate() }.disabled(busy)
                 }
+                ScrobbleFeaturesSection(targetId: target.id, displayName: target.displayName)
                 Section {
                     Button("Disconnect", role: .destructive) { confirmDisconnect = true }
                 }
@@ -181,6 +188,7 @@ struct LibreFmPage: View {
         List {
             if connected {
                 SettingsGroup("Account") { LabeledContent("Scrobbling as", value: username) }
+                ScrobbleFeaturesSection(targetId: ScrobbleTargetID.librefm, displayName: "Libre.fm")
                 Section {
                     Button("Disconnect", role: .destructive) { confirmDisconnect = true }
                 }
@@ -224,6 +232,91 @@ struct LibreFmPage: View {
             busy = false
             reload()
             await model.refreshStatus()
+        }
+    }
+}
+
+/// Shared first-class feature toggles and library-import actions embedded on every connected scrobble service page
+/// (Last.fm, ListenBrainz, Libre.fm, and Custom server).
+struct ScrobbleFeaturesSection: View {
+    let targetId: String
+    let displayName: String
+    @Environment(AppModel.self) private var model
+    @State private var scrobbleOn = true
+    @State private var loveOn = true
+    @State private var syncMode: Prefs.LastfmSync = .off
+    @State private var playlistsOn = true
+    @State private var recsOn = true
+    @State private var busy = false
+    @State private var confirmSync = false
+    @State private var browsePlaylists = false
+
+    private var hub: ScrobbleHub { AppEnvironment.shared.data.scrobble }
+
+    var body: some View {
+        SettingsGroup("Features", footer: "Controls what \(displayName) is used for across scrobbling, library sync, playlists, and Home picks.") {
+            Toggle("Send scrobbles", isOn: Binding(get: { scrobbleOn }, set: { v in scrobbleOn = v; hub.setEnabled(targetId, v) }))
+            Toggle("♥ also loves on \(displayName)", isOn: Binding(get: { loveOn }, set: { v in loveOn = v; hub.setLoveEnabled(targetId, v) }))
+            Picker("Daily loves sync", selection: Binding(get: { syncMode }, set: { v in syncMode = v; hub.setSyncMode(targetId, v) })) {
+                Text("Off").tag(Prefs.LastfmSync.off)
+                Text("Loved tracks → library").tag(Prefs.LastfmSync.pull)
+                Text("Two-way").tag(Prefs.LastfmSync.both)
+            }
+            Toggle("Playlists", isOn: Binding(get: { playlistsOn }, set: { v in playlistsOn = v; hub.setPlaylistsEnabled(targetId, v) }))
+            Toggle("Recommendations & Home", isOn: Binding(get: { recsOn }, set: { v in recsOn = v; hub.setRecommendationsEnabled(targetId, v) }))
+        }
+        .tint(Theme.accent)
+        SettingsGroup("Library & playlists") {
+            Button("Import loved tracks") {
+                runImport("\(displayName) loved tracks") { try await $0.importScrobbleLoves(targetId: targetId) }
+            }.disabled(busy)
+            Button("Sync loves both ways…") { confirmSync = true }.disabled(busy)
+            Button("Import top tracks") {
+                runImport("\(displayName) top tracks") { try await $0.importScrobbleTracks(targetId: targetId, recent: false) }
+            }.disabled(busy)
+            Button("Import recent listens") {
+                runImport("\(displayName) recent listens") { try await $0.importScrobbleTracks(targetId: targetId, recent: true) }
+            }.disabled(busy)
+            if playlistsOn {
+                Button("Browse & import playlists…") { browsePlaylists = true }
+            }
+        }
+        .onAppear(perform: reload)
+        .onChange(of: model.scrobbleTick) { _, _ in reload() }
+        .confirmationDialog("Two-way sync with \(displayName)", isPresented: $confirmSync, titleVisibility: .visible) {
+            Button("Sync both ways") {
+                runImport("\(displayName) sync") { try await $0.syncScrobbleLoves(targetId: targetId) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Every library song not yet loved on \(displayName) gets loved, and loved tracks not in the library are added.\n\nAfter this first sync, removing a song on one side removes it on the other.")
+        }
+        .sheet(isPresented: $browsePlaylists) {
+            ScrobblePlaylistBrowserSheet(serviceId: targetId) { imported in
+                model.push(.scrobblePlaylist(id: imported.id))
+            }
+            .presentationDetents([.large]).presentationDragIndicator(.visible)
+            .ytpSheetBackground(Theme.bg).preferredColorScheme(.dark)
+        }
+    }
+
+    private func reload() {
+        guard let st = hub.status().first(where: { $0.id == targetId }) else { return }
+        scrobbleOn = st.enabled
+        loveOn = st.loveEnabled
+        syncMode = st.syncMode
+        playlistsOn = st.playlistsEnabled
+        recsOn = st.recommendationsEnabled
+    }
+
+    private func runImport(_ label: String, _ job: @escaping @Sendable (any ImportService) async throws -> Int) {
+        busy = true
+        Task {
+            do {
+                _ = try await job(AppEnvironment.shared.data.imports)
+                model.showToast("\(label) import started")
+            } catch { model.showError(error) }
+            busy = false
         }
     }
 }

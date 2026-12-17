@@ -82,14 +82,14 @@ public enum LastFmSync {
     }
 
     /// Safety abort: too many removals relative to the saved state.
-    public static func safetyMessage(_ plan: Plan, prevCount: Int) -> String? {
+    public static func safetyMessage(_ plan: Plan, prevCount: Int, serviceName: String = "Last.fm") -> String? {
         let removals = plan.remove.count + plan.unlove.count
         guard removals > 25 && removals * 4 > prevCount else { return nil }
-        return "stopped: this sync would remove \(plan.remove.count) songs from your library and un-love \(plan.unlove.count) on Last.fm, which looks wrong. Nothing was changed."
+        return "stopped: this sync would remove \(plan.remove.count) songs from your library and un-love \(plan.unlove.count) on \(serviceName), which looks wrong. Nothing was changed."
     }
 
-    public static func summary(loved: Int, unloved: Int, removed: Int, added: Int, failed: Int) -> String {
-        var s = "♥ \(loved) on Last.fm · +\(added) to library"
+    public static func summary(loved: Int, unloved: Int, removed: Int, added: Int, failed: Int, serviceName: String = "Last.fm") -> String {
+        var s = "♥ \(loved) on \(serviceName) · +\(added) to library"
         if unloved > 0 { s += " · un-loved \(unloved)" }
         if removed > 0 { s += " · removed \(removed)" }
         if failed > 0 { s += " · \(failed) failed" }
