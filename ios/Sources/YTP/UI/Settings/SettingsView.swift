@@ -158,7 +158,7 @@ struct SettingsNavRow: View {
 }
 
 enum SettingsPage: Hashable {
-    case sources, artwork, youtube, plex, jellyfin, lastfm, scrobbling, listenbrainz, librefm, customScrobble, folder, playback, offline, server, backup, ytdlp, requestLog, playbackDiagnostics
+    case sources, artwork, youtube, plex, jellyfin, lastfm, scrobbling, listenbrainz, librefm, customScrobble, folder, playback, offline, contentFilters, server, backup, ytdlp, requestLog, playbackDiagnostics
 }
 
 struct SettingsPageView: View {
@@ -178,6 +178,7 @@ struct SettingsPageView: View {
         case .folder: FolderPage()
         case .playback: PlaybackPage()
         case .offline: OfflineSongsPage()
+        case .contentFilters: ContentFiltersSheet(filterStore: AppEnvironment.shared.data.contentFilters)
         case .server: ServerSyncSection()
         case .backup: BackupSection()
         case .ytdlp: SettingsYtDlpSection()
@@ -211,8 +212,11 @@ struct SettingsView: View {
             }
             SettingsGroup("Playback") {
                 SettingsNavRow(icon: "slider.horizontal.3", tint: Theme.accent2, title: "Playback & quality", value: qualityValue, page: .playback)
-                SettingsNavRow(icon: "arrow.down.circle.fill", tint: .green, title: "Offline songs",
-                               value: st.audioCache.files == 0 ? "None" : "\(st.audioCache.files) · \(Format.bytes(st.audioCache.bytes))", page: .offline)
+                SettingsNavRow(icon: "arrow.down.circle.fill", tint: .green, title: "Offline & downloads",
+                               value: model.status.device.offlineMode ? "Offline" : (st.audioCache.files == 0 ? "None" : "\(st.audioCache.files) · \(Format.bytes(st.audioCache.bytes))"), page: .offline)
+                SettingsNavRow(icon: "hand.raised.slash.fill", tint: .orange, title: "Hidden & blocked",
+                               value: { let n = AppEnvironment.shared.data.contentFilters.allRules().count; return n == 0 ? "None" : "\(n)" }(),
+                               page: .contentFilters)
             }
             SettingsGroup("Sync & backup") {
                 SettingsNavRow(icon: "arrow.triangle.2.circlepath", tint: .blue, title: "Server & sync", value: syncValue.text, valueTone: syncValue.tone, page: .server)

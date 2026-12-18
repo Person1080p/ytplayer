@@ -78,6 +78,11 @@ public struct QualityController: Hashable, Sendable {
         self.interface = interface
     }
 
+    /// Selects the quality preference for the active network interface: cellular quality on cellular, Wi-Fi quality otherwise.
+    public static func effectivePref(for prefs: DevicePrefs, interface: NetworkInterface) -> QualityPref {
+        interface == .cellular ? prefs.cellularQuality : prefs.wifiQuality
+    }
+
     /// Before recording a measurement: forget one taken over another interface.
     private mutating func sameConnection() {
         if estimateInterface != interface {

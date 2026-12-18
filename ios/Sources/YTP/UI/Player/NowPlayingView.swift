@@ -27,7 +27,7 @@ struct NowPlayingView: View {
         if vsc == .compact { landscape(track) } else { portrait(track) }
     }
 
-    /// The artwork area; the lyrics (a scroll view, so no panel drag) replace it, the transport stays.
+    /// The artwork area; the lyrics (a scroll view, so no panel drag) or video replace it, the transport stays.
     private func artworkArea(_ track: Track) -> some View {
         ZStack {
             GeometryReader { g in
@@ -36,21 +36,69 @@ struct NowPlayingView: View {
                 NowPlayingArtwork(track: track, side: side)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .opacity(showLyrics ? 0 : 1)
+            .opacity(showLyrics || player.videoSwitch.isVideoMode ? 0 : 1)
             .contentShape(Rectangle())
             .modifier(NowPlayingDragGesture(startOpen: true))
+            if player.videoSwitch.isVideoMode && !showLyrics {
+                ZStack {
+                    VideoPlayerSurface(controller: player.videoSwitch)
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    if case .loading = player.videoSwitch.state {
+                        ProgressView().tint(.white)
+                    } else if case .unavailable(let msg) = player.videoSwitch.state {
+                        Text(msg).font(.ytp(13)).foregroundStyle(Theme.muted).padding()
+                    }
+                }
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .transition(.opacity)
+            }
             if showLyrics {
                 LyricsView(track: track).transition(.opacity)
             }
         }
         .motion(Motion.fade, value: showLyrics)
+        .motion(Motion.fade, value: player.videoSwitch.isVideoMode)
     }
 
     private func radioButton(_ track: Track) -> some View {
-        Button { Task { await player.playRadio(from: track) } } label: {
-            Label("Start radio from this song", systemImage: "dot.radiowaves.left.and.right")
+        let dev = model.status.device
+        let speedActive = abs(dev.playbackSpeed - 1.0) > 0.01
+        let fxActive = dev.eqEnabled || speedActive || dev.monoAudio || abs(dev.stereoBalance) > 0.01
+        let timerActive = player.sleepTimer.isActive
+        return HStack(spacing: 8) {
+            Button { model.openAudioEffects() } label: {
+                Label(speedActive ? String(format: "%.2g×", dev.playbackSpeed) : "EQ", systemImage: "slider.vertical.3")
+            }
+            .buttonStyle(.glassCapsule(small: true, style: .clear))
+            .foregroundStyle(fxActive ? Theme.accent : Theme.text)
+            .accessibilityLabel("Audio effects and equalizer")
+
+            Button { model.openSleepTimer() } label: {
+                Label(player.sleepTimer.remainingText ?? "Sleep", systemImage: timerActive ? "moon.zzz.fill" : "moon.zzz")
+            }
+            .buttonStyle(.glassCapsule(small: true, style: .clear))
+            .foregroundStyle(timerActive ? Theme.accent : Theme.text)
+            .accessibilityLabel("Sleep timer")
+
+            Button { model.openConnectDevices() } label: {
+                Image(systemName: "hifispeaker.2")
+            }
+            .buttonStyle(.glassCircle(34, style: .clear))
+            .accessibilityLabel("Connected devices")
+
+            Button { model.openLyricsShare(track) } label: {
+                Image(systemName: "square.and.arrow.up")
+            }
+            .buttonStyle(.glassCircle(34, style: .clear))
+            .accessibilityLabel("Share lyrics card")
+
+            Button { Task { await player.playRadio(from: track) } } label: {
+                Image(systemName: "dot.radiowaves.left.and.right")
+            }
+            .buttonStyle(.glassCircle(34, style: .clear))
+            .accessibilityLabel("Start radio from this song")
         }
-        .buttonStyle(.glassCapsule(small: true, style: .clear))
     }
 
     private func portrait(_ track: Track) -> some View {
@@ -116,7 +164,26 @@ struct NowPlayingView: View {
             .accessibilityLabel("Close")
             OutputRouteButton(diameter: 40)
             Spacer()
-            NowPlayingRouteCaption()
+            if player.videoSwitch.canShowVideo(for: track) {
+                Button {
+                    if lyricsOpen { lyricsOpen = false }
+                    player.videoSwitch.toggle(
+                        videoId: track.videoId,
+                        position: player.snapshot.position,
+                        isPlaying: player.snapshot.playing,
+                        playbackRate: model.status.device.playbackSpeed
+                    )
+                } label: {
+                    Label(player.videoSwitch.isVideoMode ? "Video" : "Audio",
+                          systemImage: player.videoSwitch.isVideoMode ? "play.rectangle.fill" : "music.note")
+                        .font(.ytp(12, .semibold))
+                }
+                .buttonStyle(.glassCapsule(small: true, style: .clear))
+                .foregroundStyle(player.videoSwitch.isVideoMode ? Theme.accent : Theme.text)
+                .accessibilityLabel(player.videoSwitch.isVideoMode ? "Switch to audio" : "Switch to video")
+            } else {
+                NowPlayingRouteCaption()
+            }
             Spacer()
             if lyricsButton {
                 Button { lyricsOpen.toggle() } label: {

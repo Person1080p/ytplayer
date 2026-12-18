@@ -21,6 +21,7 @@ public actor AudioCacheStore: AudioCacheService {
     private var scanned = false
     private var parts: [String: CachePartFile] = [:]
     private var onChange: (@Sendable () -> Void)?
+    private var pinnedProvider: (@Sendable () -> Set<String>)?
 
     /// Temporary buffers (cache off, lower quality, download-then-play) live here.
     var tempDirectory: URL { directory.appendingPathComponent(CacheNaming.tempDirectoryName, isDirectory: true) }
@@ -36,6 +37,11 @@ public actor AudioCacheStore: AudioCacheService {
 
     /// Called after a copy is finished, purged or cleared (the engine publishes `.audioCache`).
     public func setOnChange(_ handler: (@Sendable () -> Void)?) { onChange = handler }
+
+    /// Supplies videoIds explicitly downloaded/pinned by the user so `purge()` and `clear()` never evict them.
+    public func setPinnedProvider(_ provider: (@Sendable () -> Set<String>)?) { pinnedProvider = provider }
+
+    private func userPinnedIDs() -> Set<String> { pinnedProvider?() ?? [] }
 
     public var retention: CacheRetention {
         CacheRetention(hours: settings.int(SettingsKey.audioCacheHours) ?? CacheRetention.defaultHours)
@@ -54,7 +60,84 @@ public actor AudioCacheStore: AudioCacheService {
         pruneMissing()
         let r = retention
         let now = clock.now()
-        return Set(entries.filter { r.isFresh(age: now.timeIntervalSince($0.value.modified)) }.keys).union(pinnedEntries.keys)
+        let userPinned = userPinnedIDs()
+        return Set(entries.filter { userPinned.contains($0.key) || r.isFresh(age: now.timeIntervalSince($0.value.modified)) }.keys).union(pinnedEntries.keys)
+    }
+
+    /// All videoIds currently present on disk in the cache (root entries and server-synced `Synced/` entries).
+    public func cachedVideoIDs() async -> Set<String> {
+        scanIfNeeded()
+        pruneMissing()
+        return Set(entries.keys).union(pinnedEntries.keys)
+    }
+
+    /// Total bytes across all cached audio files (root cache + server-synced entries).
+    public func totalSizeBytes() async -> Int64 {
+        scanIfNeeded()
+        pruneMissing()
+        let rootBytes = entries.values.reduce(Int64(0)) { $0 + $1.bytes }
+        let syncedBytes = pinnedEntries.values.reduce(Int64(0)) { $0 + $1.bytes }
+        return rootBytes + syncedBytes
+    }
+
+    /// Bytes occupied by a specific subset of cached videoIds (e.g. explicitly downloaded tracks).
+    public func sizeBytes(for videoIds: Set<String>) async -> Int64 {
+        scanIfNeeded()
+        pruneMissing()
+        var total: Int64 = 0
+        for id in videoIds {
+            if let e = entries[id] { total += e.bytes }
+            else if let p = pinnedEntries[id] { total += p.bytes }
+        }
+        return total
+    }
+
+    /// Removes the cached file (and any in-progress part) for a single videoId.
+    public func remove(videoId: String) async {
+        scanIfNeeded()
+        let fm = FileManager.default
+        var changed = false
+        if let e = entries.removeValue(forKey: videoId) {
+            try? fm.removeItem(at: e.url)
+            changed = true
+        }
+        if let part = parts.removeValue(forKey: videoId) {
+            part.discard()
+            changed = true
+        }
+        if changed { onChange?() }
+    }
+
+    /// Moves a completed explicit download into the cache root and indexes it, regardless of auto-cache retention.
+    @discardableResult
+    public func storeDownloaded(videoId: String, from sourceURL: URL, artist: String?, title: String?,
+                                fileExtension: String = CacheNaming.fileExtension) async throws -> URL {
+        guard MediaID.isValidAnyId(videoId) else {
+            throw YTPError.badRequest("invalid video id for download")
+        }
+        scanIfNeeded()
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        Self.excludeFromBackup(directory)
+        let ext = fileExtension.lowercased() == CacheNaming.serverExtension
+            ? CacheNaming.serverExtension
+            : CacheNaming.fileExtension
+        let stem = CacheNaming.fileStem(videoId: videoId, artist: artist, title: title)
+        let dest = directory.appendingPathComponent("\(stem).\(ext)")
+        if let old = entries[videoId], old.url != dest { try? fm.removeItem(at: old.url) }
+        if fm.fileExists(atPath: dest.path) { try? fm.removeItem(at: dest) }
+        try fm.moveItem(at: sourceURL, to: dest)
+        if ext == CacheNaming.fileExtension {
+            Mp4FileRepair.repair(dest)
+        }
+        let now = clock.now()
+        try? fm.setAttributes([.modificationDate: now], ofItemAtPath: dest.path)
+        Self.excludeFromBackup(dest)
+        let bytes = ((try? fm.attributesOfItem(atPath: dest.path))?[.size] as? NSNumber)?.int64Value ?? 0
+        entries[videoId] = Entry(url: dest, modified: now, bytes: bytes)
+        Log.info("audio cache: stored explicit download \(dest.lastPathComponent)")
+        onChange?()
+        return dest
     }
 
     public func purge() async {
@@ -62,9 +145,10 @@ public actor AudioCacheStore: AudioCacheService {
         let r = retention
         let now = clock.now()
         let fm = FileManager.default
+        let keepIds = protected.union(userPinnedIDs())
         var changed = false
-        // In-memory part records untouched for an hour are dropped (not the protected ones).
-        for (id, part) in parts where !protected.contains(id) && CacheRetention.shouldDeletePart(idle: now.timeIntervalSince(part.lastTouched)) {
+        // In-memory part records untouched for an hour are dropped (not the protected/pinned ones).
+        for (id, part) in parts where !keepIds.contains(id) && CacheRetention.shouldDeletePart(idle: now.timeIntervalSince(part.lastTouched)) {
             if part.persistent && !part.isComplete { part.close() } else if !part.persistent { part.discard() } else { part.close() }
             parts[id] = nil
         }
@@ -77,13 +161,13 @@ public actor AudioCacheStore: AudioCacheService {
                 guard let modified = Self.modificationDate(url) else { continue }
                 let age = now.timeIntervalSince(modified)
                 if dir == directory, let id = CacheNaming.cachedId(fileName: name) {
-                    if protected.contains(id) { continue }
+                    if keepIds.contains(id) { continue }
                     if r.shouldDelete(age: age), (try? fm.removeItem(at: url)) != nil {
                         if entries[id]?.url.lastPathComponent == name { entries[id] = nil }
                         changed = true
                     }
                 } else if name.hasSuffix(".part") || name.hasSuffix(".tmp") || dir != directory {
-                    if let id = Self.partVideoId(name), protected.contains(id) { continue }
+                    if let id = Self.partVideoId(name), keepIds.contains(id) { continue }
                     if CacheRetention.shouldDeletePart(idle: age) { try? fm.removeItem(at: url) }
                 }
             }
@@ -94,18 +178,19 @@ public actor AudioCacheStore: AudioCacheService {
     public func clear() async {
         scanIfNeeded()
         let fm = FileManager.default
-        for (id, e) in entries where !protected.contains(id) {
+        let keepIds = protected.union(userPinnedIDs())
+        for (id, e) in entries where !keepIds.contains(id) {
             try? fm.removeItem(at: e.url)
             entries[id] = nil
         }
-        for (id, part) in parts where !protected.contains(id) {
+        for (id, part) in parts where !keepIds.contains(id) {
             part.discard()
             parts[id] = nil
         }
         for dir in [directory, partsDirectory] {
             guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { continue }
             for name in names where name.hasSuffix(".part") || name.hasSuffix(".tmp") {
-                if let id = Self.partVideoId(name), protected.contains(id) { continue }
+                if let id = Self.partVideoId(name), keepIds.contains(id) { continue }
                 try? fm.removeItem(at: dir.appendingPathComponent(name))
             }
         }
@@ -117,8 +202,9 @@ public actor AudioCacheStore: AudioCacheService {
     /// File URL of a fresh cached copy for `videoId` allowed at `budgetKbps` (`cache_ok`), nil otherwise.
     public func freshFile(for videoId: String, budgetKbps: Int?) -> URL? {
         scanIfNeeded()
-        if CacheRetention.cacheOK(budgetKbps: budgetKbps), let e = entries[videoId],
-           retention.isFresh(age: clock.now().timeIntervalSince(e.modified)) {
+        let userPinned = userPinnedIDs().contains(videoId)
+        if let e = entries[videoId],
+           userPinned || (CacheRetention.cacheOK(budgetKbps: budgetKbps) && retention.isFresh(age: clock.now().timeIntervalSince(e.modified))) {
             if FileManager.default.fileExists(atPath: e.url.path) { return e.url }
             entries[videoId] = nil
         }

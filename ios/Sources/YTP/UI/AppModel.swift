@@ -12,6 +12,11 @@ enum AppSheet: Identifiable, Equatable {
     case playlistPicker([Track])
     case audioSource(Track)
     case artwork(Track)
+    case trackInfo(Track)
+    case lyricsShare(Track)
+    case audioEffects
+    case sleepTimer
+    case connectDevices
     /// Up next / history (Now Playing button, mini player long-press, `ytp://queue`).
     case queue
 
@@ -21,6 +26,11 @@ enum AppSheet: Identifiable, Equatable {
         case .playlistPicker: return "picker"
         case .audioSource(let t): return "source-\(t.videoId)"
         case .artwork(let t): return "artwork-\(t.videoId)"
+        case .trackInfo(let t): return "info-\(t.videoId)"
+        case .lyricsShare(let t): return "lyrics-share-\(t.videoId)"
+        case .audioEffects: return "audio-effects"
+        case .sleepTimer: return "sleep-timer"
+        case .connectDevices: return "connect-devices"
         case .queue: return "queue"
         }
     }
@@ -218,6 +228,19 @@ final class AppModel {
         sheet = nil
         push(.artistByName(Format.firstArtist(name)))
     }
+
+    func goToAlbum(named album: String, artist: String) {
+        nowPlayingOpen = false
+        sheet = nil
+        let q = artist.isEmpty ? album : "\(album) \(Format.firstArtist(artist))"
+        openSearch(q: q, tab: "albums")
+    }
+
+    func openTrackInfo(_ track: Track) { sheet = .trackInfo(track) }
+    func openLyricsShare(_ track: Track) { sheet = .lyricsShare(track) }
+    func openAudioEffects() { sheet = .audioEffects }
+    func openSleepTimer() { sheet = .sleepTimer }
+    func openConnectDevices() { sheet = .connectDevices }
 
     func openSearch(q: String, tab: String? = nil) {
         searchRequest = SearchRequest(q: q, tab: tab)

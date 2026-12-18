@@ -12,6 +12,7 @@ struct ArtistView: View {
     @State private var failure: LoadFailure?
     @State private var expanded = false
     @State private var reveals = RevealTracker()
+    @State private var following = false
 
     @Environment(\.verticalSizeClass) private var vsc
 
@@ -79,11 +80,35 @@ struct ArtistView: View {
                     if page.radioPlaylistId != nil {
                         Button { Task { await radio(page) } } label: { Label("Radio", systemImage: "dot.radiowaves.left.and.right") }.buttonStyle(.glassCapsule())
                     }
+                    Button { toggleFollow(page) } label: {
+                        Label(following ? "Following" : "Follow", systemImage: following ? "checkmark.circle.fill" : "bell")
+                    }
+                    .buttonStyle(.glassCapsule(prominent: following))
+                    Button {
+                        ShareService.shareArtist(id: page.id, name: page.name)
+                    } label: {
+                        Label("Share", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.glassCapsule())
                 }
             }
         }
         .frame(maxWidth: .infinity).padding(.top, 8)
         .revealOnce(id: "\(id)-hero", tracker: reveals)
+        .onAppear { following = AppEnvironment.shared.data.followedArtists.isFollowing(name: page.name) }
+    }
+
+    private func toggleFollow(_ page: ArtistPage) {
+        let store = AppEnvironment.shared.data.followedArtists
+        if following {
+            store.unfollow(name: page.name)
+            following = false
+            model.showToast("Unfollowed \(page.name)")
+        } else {
+            store.follow(name: page.name, artistId: page.id, thumbnail: page.thumbnail)
+            following = true
+            model.showToast("Following \(page.name) for new releases")
+        }
     }
 
     @ViewBuilder private func rest(_ page: ArtistPage) -> some View {

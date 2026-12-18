@@ -109,14 +109,62 @@ public final class SettingsManager: SettingsService, Sendable {
 
     public func devicePrefs() -> DevicePrefs {
         let quality = settings.string(SettingsKey.deviceQuality).flatMap(QualityPref.init(rawValue:)) ?? .auto
+        let wifiQuality = settings.string(SettingsKey.deviceWifiQuality).flatMap(QualityPref.init(rawValue:)) ?? quality
+        let cellularQuality = settings.string(SettingsKey.deviceCellularQuality).flatMap(QualityPref.init(rawValue:)) ?? .normal
+        let offlineMode = settings.bool(SettingsKey.deviceOfflineMode) ?? false
+        let downloadWifiOnly = settings.bool(SettingsKey.deviceDownloadOverWifiOnly) ?? true
         let crossfade = min(12, max(0, settings.int(SettingsKey.deviceCrossfade) ?? 0))
-        return DevicePrefs(quality: quality, crossfadeSeconds: crossfade, allowHEAAC: settings.bool(SettingsKey.deviceAllowHEAAC) ?? false)
+        let allowHEAAC = settings.bool(SettingsKey.deviceAllowHEAAC) ?? false
+        let speed = settings.string(SettingsKey.devicePlaybackSpeed).flatMap(Double.init) ?? 1.0
+        let loudness = settings.bool(SettingsKey.deviceLoudnessNormalization) ?? true
+        let mono = settings.bool(SettingsKey.deviceMonoAudio) ?? false
+        let balance = settings.string(SettingsKey.deviceStereoBalance).flatMap(Double.init) ?? 0.0
+        let eqEnabled = settings.bool(SettingsKey.deviceEQEnabled) ?? false
+        let eqPreset = settings.string(SettingsKey.deviceEQPreset).flatMap(EQPreset.init(rawValue:)) ?? .flat
+        let eqBands: [Double] = {
+            guard let raw = settings.string(SettingsKey.deviceEQBands),
+                  let data = raw.data(using: .utf8),
+                  let parsed = try? JSONDecoder().decode([Double].self, from: data) else {
+                return eqPreset.defaultBands
+            }
+            return EQPreset.clampedBands(parsed)
+        }()
+        return DevicePrefs(
+            quality: quality,
+            wifiQuality: wifiQuality,
+            cellularQuality: cellularQuality,
+            offlineMode: offlineMode,
+            downloadOverWifiOnly: downloadWifiOnly,
+            crossfadeSeconds: crossfade,
+            allowHEAAC: allowHEAAC,
+            playbackSpeed: speed,
+            loudnessNormalization: loudness,
+            monoAudio: mono,
+            stereoBalance: balance,
+            eqEnabled: eqEnabled,
+            eqPreset: eqPreset,
+            eqBands: eqBands
+        )
     }
 
     public func update(_ prefs: DevicePrefs) -> DevicePrefs {
-        settings.set(SettingsKey.deviceQuality, prefs.quality.rawValue)
+        settings.set(SettingsKey.deviceQuality, prefs.wifiQuality.rawValue)
+        settings.set(SettingsKey.deviceWifiQuality, prefs.wifiQuality.rawValue)
+        settings.set(SettingsKey.deviceCellularQuality, prefs.cellularQuality.rawValue)
+        settings.set(SettingsKey.deviceOfflineMode, bool: prefs.offlineMode)
+        settings.set(SettingsKey.deviceDownloadOverWifiOnly, bool: prefs.downloadOverWifiOnly)
         settings.set(SettingsKey.deviceCrossfade, int: min(12, max(0, prefs.crossfadeSeconds)))
         settings.set(SettingsKey.deviceAllowHEAAC, bool: prefs.allowHEAAC)
+        settings.set(SettingsKey.devicePlaybackSpeed, String(format: "%.2f", min(2.0, max(0.5, prefs.playbackSpeed))))
+        settings.set(SettingsKey.deviceLoudnessNormalization, bool: prefs.loudnessNormalization)
+        settings.set(SettingsKey.deviceMonoAudio, bool: prefs.monoAudio)
+        settings.set(SettingsKey.deviceStereoBalance, String(format: "%.2f", min(1.0, max(-1.0, prefs.stereoBalance))))
+        settings.set(SettingsKey.deviceEQEnabled, bool: prefs.eqEnabled)
+        settings.set(SettingsKey.deviceEQPreset, prefs.eqPreset.rawValue)
+        if let data = try? JSONEncoder().encode(EQPreset.clampedBands(prefs.eqBands)),
+           let json = String(data: data, encoding: .utf8) {
+            settings.set(SettingsKey.deviceEQBands, json)
+        }
         let saved = devicePrefs()
         changes.publish(.devicePrefs(saved))
         return saved

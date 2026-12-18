@@ -108,10 +108,19 @@ struct CollectionView: View {
     private var actions: some View {
         GlassGroup(spacing: 8) { FlowRow {
             PlayActions(tracks: tracks)
+            CollectionDownloadButton(tracks: tracks, collectionId: "collection:\(id)")
             Button("Save a copy") { model.openPicker(tracks) }.buttonStyle(.glassCapsule())
             Button { toggleLink() } label: { Label(linked == true ? "Linked in Playlists" : "Link in Playlists", systemImage: linked == true ? "link.circle.fill" : "link") }
                 .buttonStyle(.glassCapsule()).disabled(linkBusy)
                 .accessibilityHint("Show this on your Playlists page. It opens from YouTube Music each time, so it stays up to date.")
+            Button {
+                if isAlbum {
+                    ShareService.shareAlbum(id: id, title: heading, artist: info?.artist ?? tracks.first?.artist)
+                } else {
+                    ShareService.sharePlaylist(name: heading, remoteId: id, trackCount: tracks.count)
+                }
+            } label: { Label("Share", systemImage: "square.and.arrow.up") }
+                .buttonStyle(.glassCapsule())
         } }
     }
 

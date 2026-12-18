@@ -58,6 +58,7 @@ struct TrackMenuSheet: View {
                     row("list.bullet", "Add to queue") { Task { await player.enqueue([track], at: .end) }; model.closeSheet() }
                     row("dot.radiowaves.left.and.right", "Start radio") { Task { await player.playRadio(from: track) }; model.closeSheet() }
                     row("music.note.list", "Add to playlist…") { model.openPicker([track]) }
+                    TrackDownloadActionRow(track: track) { model.closeSheet() }
                     row(liked ? "heart.fill" : "heart", liked ? "Remove from library" : "Add to library", tint: liked ? Theme.accent : Theme.text) {
                         Task { await model.setLiked(track, liked: !liked) }
                         model.closeSheet()
@@ -65,9 +66,37 @@ struct TrackMenuSheet: View {
                     if model.youtubeOn && !track.artist.isEmpty {
                         row("magnifyingglass", "Go to \(Format.firstArtist(track.artist))") { model.goToArtist(named: track.artist) }
                     }
+                    if let album = track.album, !album.isEmpty {
+                        row("square.stack", "Go to album “\(album)”") { model.goToAlbum(named: album, artist: track.artist) }
+                    }
+                    row("info.circle", "Song credits & info") { model.openTrackInfo(track) }
+                    row("square.and.arrow.up", "Share song") {
+                        model.closeSheet()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { ShareService.share(track: track) }
+                    }
+                    row("quote.bubble", "Share lyrics card…") { model.openLyricsShare(track) }
                     row("photo", "Change artwork…") { model.openArtwork(track) }
                     if !AudioSourceTabs.available(for: track, status: model.status).isEmpty {
                         row("arrow.triangle.2.circlepath", "Change audio source…") { model.openAudioSource(track) }
+                    }
+                    Divider().overlay(Theme.line).padding(.vertical, 6)
+                    row("hand.thumbsdown", "Dislike song", tint: Theme.muted) {
+                        AppEnvironment.shared.data.contentFilters.dislikeTrack(track)
+                        model.showToast("Disliked “\(track.title)”")
+                        model.closeSheet()
+                    }
+                    row("eye.slash", "Hide this song", tint: Theme.muted) {
+                        AppEnvironment.shared.data.contentFilters.hideTrack(track)
+                        model.showToast("Hidden from recommendations")
+                        model.closeSheet()
+                    }
+                    if !track.artist.isEmpty {
+                        let artist = Format.firstArtist(track.artist)
+                        row("person.slash", "Don't play \(artist)", tint: Theme.muted) {
+                            AppEnvironment.shared.data.contentFilters.blockArtist(artist)
+                            model.showToast("Won't recommend \(artist)")
+                            model.closeSheet()
+                        }
                     }
                 }
                 .padding(.horizontal, 12).padding(.bottom, 14)
@@ -97,6 +126,7 @@ struct PlaylistPickerSheet: View {
     @State private var name = ""
     @State private var lists: [PlaylistSummary] = []
     @State private var busy = false
+    @State private var pendingDuplicate: (playlist: PlaylistSummary, duplicateIDs: Set<String>)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -125,6 +155,34 @@ struct PlaylistPickerSheet: View {
         }
         .padding(.horizontal, 16).padding(.bottom, 14)
         .task { lists = (try? await AppEnvironment.shared.data.playlists.list()) ?? [] }
+        .confirmationDialog(
+            duplicateDialogTitle,
+            isPresented: Binding(get: { pendingDuplicate != nil }, set: { if !$0 { pendingDuplicate = nil } }),
+            titleVisibility: .visible
+        ) {
+            if let pending = pendingDuplicate {
+                let fresh = tracks.filter { !pending.duplicateIDs.contains($0.videoId) }
+                if !fresh.isEmpty {
+                    Button("Skip duplicates (\(fresh.count) new)") {
+                        pendingDuplicate = nil
+                        commitAdd(fresh, to: pending.playlist)
+                    }
+                }
+                Button("Add anyway") {
+                    pendingDuplicate = nil
+                    commitAdd(tracks, to: pending.playlist)
+                }
+                Button("Cancel", role: .cancel) { pendingDuplicate = nil }
+            }
+        }
+    }
+
+    private var duplicateDialogTitle: String {
+        guard let pending = pendingDuplicate else { return "" }
+        let n = pending.duplicateIDs.count
+        return n == 1
+            ? "This song is already in “\(pending.playlist.name)”."
+            : "\(n) songs are already in “\(pending.playlist.name)”."
     }
 
     private func create() {
@@ -142,10 +200,24 @@ struct PlaylistPickerSheet: View {
     }
 
     private func add(to p: PlaylistSummary) {
+        let dupes = AppEnvironment.shared.data.playlistOrg.duplicateVideoIDs(adding: tracks, toPlaylistId: p.id)
+        if !dupes.isEmpty {
+            pendingDuplicate = (p, dupes)
+            return
+        }
+        commitAdd(tracks, to: p)
+    }
+
+    private func commitAdd(_ toAdd: [Track], to p: PlaylistSummary) {
+        guard !toAdd.isEmpty else {
+            model.showToast("All selected songs are already in \(p.name)")
+            model.closeSheet()
+            return
+        }
         busy = true
         Task {
             do {
-                _ = try await AppEnvironment.shared.data.playlists.append(id: p.id, tracks)
+                _ = try await AppEnvironment.shared.data.playlists.append(id: p.id, toAdd)
                 model.showToast("Added to \(p.name)")
                 model.closeSheet()
             } catch { model.showError(error) }

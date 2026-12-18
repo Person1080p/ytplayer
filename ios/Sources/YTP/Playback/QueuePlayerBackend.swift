@@ -75,6 +75,14 @@ final class QueuePlayerBackend: PlaybackBackend {
         return t.isFinite ? t : nil
     }
 
+    func setPlaybackRate(_ rate: Double) {
+        AudioMixProcessor.applyPlaybackSpeed(rate, to: player, item: player.currentItem)
+    }
+
+    func setVolume(_ volume: Float) {
+        player.volume = min(1, max(0, volume))
+    }
+
     var preloadedUID: String? { preloaded?.uid }
 
     var isBroken: Bool { player.status == .failed }

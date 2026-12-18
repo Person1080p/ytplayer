@@ -35,6 +35,13 @@ final class PlayerEngine: PlayerControlling {
     @ObservationIgnored private var crossfadeBackend: CrossfadeBackend?
     /// Google Cast (the output picker starts a session; the player then plays on the receiver, see `castFlow`).
     @ObservationIgnored let cast = CastController()
+    /// Live real-time EQ, loudness normalization, mono & stereo balance DSP settings.
+    @ObservationIgnored let dspBox = LiveAudioDSPBox()
+    /// Sleep timer (countdown or end of current track) with smooth fade-out.
+    let sleepTimer = SleepTimerController()
+    /// Audio / Video toggle controller for YouTube tracks.
+    let videoSwitch = VideoSwitchController()
+    @ObservationIgnored private var currentInterface: NetworkInterface = .unknown
     /// The backend while casting (`CastBackend`), created at the first hand-off.
     @ObservationIgnored private var castBackend: CastBackend?
     @ObservationIgnored private var backend: any PlaybackBackend
@@ -127,10 +134,20 @@ final class PlayerEngine: PlayerControlling {
 
         let device = settings.devicePrefs()
         crossfadeSetting = device.crossfadeSeconds
-        quality = QualityController.restore(pref: device.quality, saved: kv?.string(SettingsKey.deviceSpeedEstimate),
-                                            now: Date(), interface: .unknown)
+        dspBox.update(device: device)
+        let effPref = QualityController.effectivePref(for: device, interface: currentInterface)
+        quality = QualityController.restore(pref: effPref, saved: kv?.string(SettingsKey.deviceSpeedEstimate),
+                                            now: Date(), interface: currentInterface)
         perform(machine.setQuality(budget: quality.budget(now: Date()), netKbps: quality.netKbps, now: Date()))
         machine.setCrossfade(Double(crossfadeSetting))
+        backend.setPlaybackRate(device.playbackSpeed)
+        sleepTimer.onFadeVolume = { [weak self] vol in self?.backend.setVolume(vol) }
+        sleepTimer.onExpire = { [weak self] in
+            guard let self else { return }
+            self.pause(from: "sleep-timer")
+            self.backend.setVolume(1.0)
+            self.notifier.toast("Sleep timer paused playback")
+        }
 
         factory.onSpeed = { [weak self] kbps in
             Task { @MainActor in self?.reportSpeed(kbps) }
@@ -739,6 +756,7 @@ final class PlayerEngine: PlayerControlling {
 
     private func syncNowPlaying(force: Bool = false) {
         nowPlaying.update(track: queue.current?.track, snapshot: snapshot, queue: queue, force: force)
+        Task { await WatchBridge.shared.pushNowPlayingIfNeeded(force: force) }
     }
 
     private func refreshRemote() {
@@ -792,7 +810,11 @@ final class PlayerEngine: PlayerControlling {
         let budget = self.budget
         // A recovery doesn't skip the cache: a stream that broke mid-song continues from its now complete cache copy
         // at the same spot (only a cache copy that failed itself is skipped, `skipCache`).
-        var walk = SourceWalkOptions(skipLocal: req.skipLocal, skipCache: req.skipCache, skipSources: req.skipSources)
+        var skipSources = req.skipSources
+        if settings.devicePrefs().offlineMode {
+            skipSources.formUnion([.youtube, .plex, .jellyfin])
+        }
+        var walk = SourceWalkOptions(skipLocal: req.skipLocal, skipCache: req.skipCache, skipSources: skipSources)
         switch req.recovery {
         case 1: walk.resolve = ResolveOptions(startAfter: lastClient, bypassCache: true)
         case 2: walk.resolve = ResolveOptions(startAfter: lastClient, bypassCache: true)
@@ -831,12 +853,21 @@ final class PlayerEngine: PlayerControlling {
                 }
                 let makeMs = Int(Date().timeIntervalSince(makeStarted) * 1000)
                 if makeMs >= 50 { self.trace("item", "built \(req.track.videoId) gen \(req.generation) in \(makeMs) ms") }
+                let loudnessDb: Double? = {
+                    if case .youtube(let resolvedYT) = source { return resolvedYT.loudnessDb }
+                    return nil
+                }()
+                self.dspBox.setLoudnessDb(loudnessDb)
+                if let mix = await AudioMixProcessor.makeAudioMix(for: item.item.asset, settings: self.dspBox) {
+                    item.item.audioMix = mix
+                }
                 self.currentItem = item
                 let seek = self.pendingSeek
                 self.pendingSeek = nil
                 self.resolvingGeneration = nil
                 self.backend.load(item, generation: req.generation, autoplay: self.machine.snapshot.playing,
                                   startAt: seek ?? req.startAt, fadeSeconds: useCrossfade ? req.fadeSeconds : 0)
+                self.backend.setPlaybackRate(self.settings.devicePrefs().playbackSpeed)
                 self.updateProtected()
                 // A start this close to 0 isn't sought by the backend: the pinned seek target is reached already.
                 if let s = seek, s <= 0.5 {
@@ -868,8 +899,12 @@ final class PlayerEngine: PlayerControlling {
         let budget = self.budget
         let resolver = self.resolver
         let factory = self.factory
+        var preloadSkip = machine.skippedSources(for: track.videoId)
+        if settings.devicePrefs().offlineMode {
+            preloadSkip.formUnion([.youtube, .plex, .jellyfin])
+        }
         let walk = SourceWalkOptions(skipLocal: machine.skipLocal.contains(track.videoId),
-                                     skipSources: machine.skippedSources(for: track.videoId))
+                                     skipSources: preloadSkip)
         preloadTask = Task { [weak self] in
             var resolved: PlayableSource?
             do {
@@ -937,6 +972,12 @@ final class PlayerEngine: PlayerControlling {
             let left = UIApplication.shared.backgroundTimeRemaining
             trace("ended", "\(machine.snapshot.currentUID ?? "-") → \(advancedTo.map { "gapless \($0)" } ?? "next load") · backend \(backend === queueBackend ? "queue" : "crossfade")"
                   + (foreground ? "" : left < 1e6 ? " · bg time left \(Int(left)) s" : " · bg time unlimited (audio)"))
+            if sleepTimer.handleTrackEnded() {
+                pause(from: "sleep-timer-eot")
+                backend.setVolume(1.0)
+                notifier.toast("Sleep timer stopped at end of track")
+                return
+            }
         case .preloadFailed(let uid, let source, let message):
             trace("preload failed", "\(uid) from \(source?.rawValue ?? "?"): \(message); preparing it from the next source", outcome: "error")
             preloadedVideoId = nil
@@ -952,6 +993,10 @@ final class PlayerEngine: PlayerControlling {
     private func tick() {
         perform(machine.tick(now: Date(), position: backend.currentTime))
         if snapshot.playing { savePosition(force: false) }
+        if videoSwitch.isVideoMode {
+            videoSwitch.sync(videoId: queue.current?.track.videoId, position: snapshot.position,
+                             isPlaying: snapshot.playing, playbackRate: settings.devicePrefs().playbackSpeed)
+        }
     }
 
     // MARK: resume position (queue and position persist across launches)
@@ -1031,6 +1076,11 @@ final class PlayerEngine: PlayerControlling {
     }
 
     private func networkChanged(_ status: NetworkMonitor.Status) {
+        currentInterface = status.interface
+        let effPref = QualityController.effectivePref(for: settings.devicePrefs(), interface: status.interface)
+        if effPref != quality.pref {
+            quality.pref = effPref
+        }
         if status.interface != quality.interface {
             quality.interfaceChanged(to: status.interface)
             resolver.clearUnreachable()
@@ -1051,8 +1101,11 @@ final class PlayerEngine: PlayerControlling {
     }
 
     private func devicePrefsChanged(_ p: DevicePrefs) {
-        if p.quality != quality.pref {
-            quality.pref = p.quality
+        dspBox.update(device: p)
+        backend.setPlaybackRate(p.playbackSpeed)
+        let effPref = QualityController.effectivePref(for: p, interface: currentInterface)
+        if effPref != quality.pref {
+            quality.pref = effPref
             perform(machine.setQuality(budget: quality.budget(now: Date()), netKbps: quality.netKbps, now: Date()))
         }
         crossfadeSetting = p.crossfadeSeconds
@@ -1061,6 +1114,7 @@ final class PlayerEngine: PlayerControlling {
 
     private func setForeground(_ fg: Bool) {
         foreground = fg
+        videoSwitch.setForeground(fg)
         machine.setCrossfade(fg ? Double(crossfadeSetting) : 0)
         if fg {
             let cache = self.cache

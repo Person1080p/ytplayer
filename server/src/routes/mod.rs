@@ -1,4 +1,5 @@
 pub mod art;
+pub mod connect;
 pub mod jellyfin;
 pub mod library;
 pub mod music;
@@ -6,6 +7,7 @@ pub mod playlists;
 pub mod profile;
 pub mod queue;
 pub mod settings;
+pub mod social;
 pub mod stream;
 pub mod sync;
 
@@ -142,6 +144,23 @@ pub fn router(state: SharedState) -> Router {
         .route("/profile", get(profile::get).put(profile::set))
         .route("/profile/fresh/reset", post(profile::reset_fresh))
         .route("/events", get(events))
+        // live remote handoff (Spotify Connect-style)
+        .route("/connect/state", post(connect::update_state))
+        .route("/connect/devices", get(connect::devices))
+        .route("/connect/command", post(connect::command))
+        .route("/connect/commands", get(connect::poll_commands))
+        .route("/connect/events", get(connect::events))
+        // listening rooms (jam) & collaborative playlists / shared blends
+        .route("/social/rooms", get(social::list_rooms).post(social::create_room))
+        .route("/social/rooms/{code}", get(social::get_room))
+        .route("/social/rooms/{code}/join", post(social::join_room))
+        .route("/social/rooms/{code}/sync", post(social::sync_room))
+        .route("/social/rooms/{code}/events", get(social::room_events))
+        .route("/social/playlists", get(social::list_playlists).post(social::create_playlist))
+        .route("/social/playlists/{code}", get(social::get_playlist))
+        .route("/social/playlists/{code}/tracks", post(social::add_track))
+        .route("/social/playlists/{code}/tracks/{track_id}", delete(social::remove_track))
+        .route("/social/blend", post(social::create_blend))
         .merge(sync::routes())
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .route("/auth/login", post(login))

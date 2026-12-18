@@ -16,9 +16,21 @@ public enum SettingsKey {
 
     // device-only prefs (web localStorage)
     public static let deviceQuality = "device.quality"
+    public static let deviceWifiQuality = "device.wifi_quality"
+    public static let deviceCellularQuality = "device.cellular_quality"
+    public static let deviceOfflineMode = "device.offline_mode"
+    public static let deviceDownloadOverWifiOnly = "device.download_over_wifi_only"
     public static let deviceCrossfade = "device.crossfade"
     public static let deviceAllowHEAAC = "device.allow_heaac"
+    public static let devicePlaybackSpeed = "device.playback_speed"
+    public static let deviceLoudnessNormalization = "device.loudness_normalization"
+    public static let deviceMonoAudio = "device.mono_audio"
+    public static let deviceStereoBalance = "device.stereo_balance"
+    public static let deviceEQEnabled = "device.eq_enabled"
+    public static let deviceEQPreset = "device.eq_preset"
+    public static let deviceEQBands = "device.eq_bands"
     public static let deviceSpeedEstimate = "device.speed_estimate"   // JSON {kbps, at, interface}
+    public static let connectDeviceName = "connect.device_name"
 
     // YouTube sign-in (the cookie itself is SecretKey.ytmusicCookie)
     public static let ytCookiePrefix = "ytmusic.cookie"

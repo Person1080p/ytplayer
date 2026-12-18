@@ -32,11 +32,18 @@ public final class Recommender: Sendable {
     let settings: any KeyValueStore
     let random: any RandomSource
     let libraries: LibraryHub
+    public let contentFilters: ContentFilterStore?
 
     init(youtube: any YouTubeMusicAPI, lastfm: LastFmClient, scrobble: ScrobbleHub? = nil, deferred: DeferredResolver,
-         tracks: any TrackStore, settings: any KeyValueStore, random: any RandomSource, libraries: LibraryHub) {
+         tracks: any TrackStore, settings: any KeyValueStore, random: any RandomSource, libraries: LibraryHub,
+         contentFilters: ContentFilterStore? = nil) {
         self.youtube = youtube; self.lastfm = lastfm; self.scrobble = scrobble; self.deferred = deferred
         self.tracks = tracks; self.settings = settings; self.random = random; self.libraries = libraries
+        self.contentFilters = contentFilters
+    }
+
+    func isExcluded(_ track: Track) -> Bool {
+        contentFilters?.shouldExclude(track) ?? false
     }
 
     var youtubeEnabled: Bool { SourceList.youtubeEnabled(settings) }
@@ -67,15 +74,16 @@ public final class Recommender: Sendable {
         var out: [Track] = []
         var budget = newLookups
         for p in pairs {
+            if let cf = contentFilters, cf.isArtistBlocked(p.artist) { continue }
             switch deferred.remembered(artist: p.artist, title: p.title) {
             case .some(.some):
-                if let t = try? await deferred.resolve(artist: p.artist, title: p.title, duration: nil, force: false) { out.append(t) }
+                if let t = try? await deferred.resolve(artist: p.artist, title: p.title, duration: nil, force: false), !isExcluded(t) { out.append(t) }
             case .some(.none):
                 continue
             case .none:
                 guard budget > 0, youtubeEnabled else { continue }
                 budget -= 1
-                if let t = (try? await deferred.resolve(artist: p.artist, title: p.title, duration: nil, force: false)) ?? nil { out.append(t) }
+                if let t = (try? await deferred.resolve(artist: p.artist, title: p.title, duration: nil, force: false)) ?? nil, !isExcluded(t) { out.append(t) }
             }
         }
         return out
@@ -136,6 +144,7 @@ public final class Recommender: Sendable {
             let next: Track?
             if turn % 3 == 2 { next = li.next() ?? yi.next() } else { next = yi.next() ?? li.next() }
             guard let t = next else { break }
+            if isExcluded(t) { continue }
             turn += 1
             if seenIds.insert(t.videoId).inserted && seenNames.insert(Matching.nameKey(artist: t.artist, title: t.title)).inserted {
                 out.append(t)
@@ -158,7 +167,7 @@ public final class Recommender: Sendable {
         var seenNames: Set<String> = [Matching.nameKey(artist: seed.artist, title: seed.title)]
         var out: [Track] = []
         func add(_ t: Track) {
-            if out.count < limit && seenIds.insert(t.videoId).inserted && seenNames.insert(Matching.nameKey(artist: t.artist, title: t.title)).inserted {
+            if out.count < limit && !isExcluded(t) && seenIds.insert(t.videoId).inserted && seenNames.insert(Matching.nameKey(artist: t.artist, title: t.title)).inserted {
                 out.append(t)
             }
         }
@@ -187,12 +196,13 @@ public final class Recommender: Sendable {
     func libraryByArtist(_ seed: Track) async -> [Track] {
         let artist = Matching.primaryArtist(seed.artist)
         guard !artist.isEmpty else { return [] }
-        return await libraries.searchLibrary(artist, limit: 100).filter { Matching.primaryArtist($0.artist) == artist }
+        return await libraries.searchLibrary(artist, limit: 100).filter { Matching.primaryArtist($0.artist) == artist && !isExcluded($0) }
     }
 
     func randomLibrary(_ n: Int) async -> [Track] {
         var out: [Track] = []
         for s in await libraries.planner.libraries() { out += libraries.randomTracks(s, n) }
-        return random.shuffled(out)
+        let filtered = contentFilters?.filter(out) ?? out
+        return random.shuffled(filtered)
     }
 }

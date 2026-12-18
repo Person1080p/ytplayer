@@ -28,6 +28,12 @@ public struct DataServices: Sendable {
     public let recommender: Recommender
     public let hub: LibraryHub
     public let lyrics: LyricsService
+    public let pinnedDownloads: PinnedDownloadStore
+    public let playlistOrg: PlaylistOrganizationStore
+    public let searchHistory: SearchHistoryStore
+    public let stats: ListeningStatsService
+    public let contentFilters: ContentFilterStore
+    public let followedArtists: FollowedArtistsStore
 
     /// The libraries in a stable order (plex, jellyfin, local); filter/order by `Prefs.sources` at use.
     public var librarySources: [any LibrarySource] { [plex, jellyfin, folder] }
@@ -50,9 +56,15 @@ public struct DataServices: Sendable {
         history = HistoryRepository(db: store.db, settings: kv)
         planner = SourcePlanner(settings: kv, plex: plex, jellyfin: jellyfin, folder: folder)
         hub = LibraryHub(planner: planner, plex: plex, jellyfin: jellyfin, folder: folder, tracks: store.tracks, db: store.db)
+        pinnedDownloads = PinnedDownloadStore(db: store.db, clock: clock, changes: changes)
+        playlistOrg = PlaylistOrganizationStore(db: store.db, clock: clock, changes: changes)
+        searchHistory = SearchHistoryStore(db: store.db, clock: clock, changes: changes)
+        stats = ListeningStatsService(db: store.db, settings: kv, clock: clock)
+        contentFilters = ContentFilterStore(db: store.db, clock: clock, changes: changes)
+        followedArtists = FollowedArtistsStore(db: store.db, clock: clock, changes: changes)
         deferred = DeferredResolver(db: store.db, youtube: youtube, tracks: store.tracks, settings: kv, clock: clock, libraries: hub)
         recommender = Recommender(youtube: youtube, lastfm: lastfm, scrobble: scrobble, deferred: deferred, tracks: store.tracks,
-                                  settings: kv, random: random, libraries: hub)
+                                  settings: kv, random: random, libraries: hub, contentFilters: contentFilters)
         music = MusicCatalog(youtube: youtube, tracks: store.tracks, settings: kv, recommender: recommender, history: history,
                              hub: hub, audioCache: audioCache, db: store.db, lastfm: lastfm, scrobble: scrobble,
                              cache: store.responseCache, clock: clock)

@@ -22,7 +22,12 @@ public enum DataChange: Hashable, Sendable {
     case lastfm
     case folder(FolderState)
     case audioCache
+    case downloads
     case artwork(videoId: String)
+    case playlistMeta
+    case contentFilters
+    case followedArtists
+    case searchHistory
     case sync(SyncStatus)
 }
 

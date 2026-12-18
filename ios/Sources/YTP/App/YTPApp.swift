@@ -11,6 +11,7 @@ struct YTPApp: App {
             RootView()
                 .environment(AppEnvironment.shared.model)
                 .environment(AppEnvironment.shared.player)
+                .environment(AppEnvironment.shared.downloads)
                 .preferredColorScheme(.dark)
                 .tint(Theme.accent)
                 .onOpenURL { AppEnvironment.shared.model.handle(url: $0) }

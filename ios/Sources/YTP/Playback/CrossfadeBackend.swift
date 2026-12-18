@@ -72,6 +72,18 @@ final class CrossfadeBackend: PlaybackBackend {
         return t.isFinite ? t : nil
     }
 
+    func setPlaybackRate(_ rate: Double) {
+        for p in players {
+            AudioMixProcessor.applyPlaybackSpeed(rate, to: p, item: p.currentItem)
+        }
+    }
+
+    func setVolume(_ volume: Float) {
+        if fade == nil {
+            player.volume = min(1, max(0, volume))
+        }
+    }
+
     var preloadedUID: String? { spareItem?.uid }
 
     var isBroken: Bool { players.contains { $0.status == .failed } }

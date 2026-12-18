@@ -12,13 +12,25 @@ struct RootView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Landscape on iPhone: the bottom tab bar gives way to a side rail (it would eat a third of the height).
     @Environment(\.verticalSizeClass) private var vsc
+    /// Regular horizontal size class (iPadOS): adaptive sidebar split view.
+    @Environment(\.horizontalSizeClass) private var hsc
 
     var body: some View {
         @Bindable var model = model
         let rail = vsc == .compact
-        HStack(spacing: 0) {
-            if rail { SideRail().ignoresSafeArea(.keyboard).transition(.opacity) }
-            tabs(rail: rail)
+        Group {
+            if hsc == .regular && vsc == .regular {
+                AdaptiveNavigationShell(
+                    whatsNewView: { AnyView(WhatsNewView(followedStore: AppEnvironment.shared.data.followedArtists)) },
+                    historyView: { AnyView(HistoryView(statsService: AppEnvironment.shared.data.stats)) },
+                    statsView: { AnyView(StatsRecapView(statsService: AppEnvironment.shared.data.stats)) }
+                )
+            } else {
+                HStack(spacing: 0) {
+                    if rail { SideRail().ignoresSafeArea(.keyboard).transition(.opacity) }
+                    tabs(rail: rail)
+                }
+            }
         }
         .background(Theme.bg.ignoresSafeArea())
         .overlay { NowPlayingHost() }
@@ -232,6 +244,11 @@ extension View {
                 case .playlist(let id): PlaylistDetailView(id: id)
                 case .spotify(let id): SpotifyPlaylistView(id: id)
                 case .scrobblePlaylist(let id): ScrobblePlaylistView(id: id)
+                case .stats: StatsRecapView(statsService: AppEnvironment.shared.data.stats)
+                case .history: HistoryView(statsService: AppEnvironment.shared.data.stats)
+                case .whatsNew: WhatsNewView(followedStore: AppEnvironment.shared.data.followedArtists)
+                case .contentFilters: ContentFiltersSheet(filterStore: AppEnvironment.shared.data.contentFilters)
+                case .socialHub: SocialHubView()
                 case .settings(let page): SettingsPageView(page: page)
                 }
             }
@@ -269,13 +286,42 @@ private struct AppSheets: ViewModifier {
                     .presentationDragIndicator(.visible)
                     .ytpSheetBackground(Theme.bg2)
                     .preferredColorScheme(.dark)
+            case .lyricsShare(let t):
+                LyricsShareSheet(track: t)
+                    .modifier(ReadableWidth())
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                    .ytpSheetBackground(Theme.bg)
+                    .preferredColorScheme(.dark)
+            case .audioEffects:
+                AudioEffectsSheet()
+                    .modifier(ReadableWidth())
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                    .ytpSheetBackground(Theme.bg2)
+                    .preferredColorScheme(.dark)
+            case .sleepTimer:
+                SleepTimerSheet(timer: AppEnvironment.shared.player.sleepTimer)
+                    .modifier(ReadableWidth())
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .ytpSheetBackground(Theme.bg2)
+                    .preferredColorScheme(.dark)
+            case .connectDevices:
+                ConnectDevicesSheet()
+                    .modifier(ReadableWidth())
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .ytpSheetBackground(Theme.bg2)
+                    .preferredColorScheme(.dark)
             default:
                 Group {
                     switch sheet {
                     case .trackMenu(let t): TrackMenuSheet(track: t)
                     case .playlistPicker(let tracks): PlaylistPickerSheet(tracks: tracks)
                     case .audioSource(let t): AudioSourceSheet(track: t)
-                    case .artwork, .queue: EmptyView()
+                    case .trackInfo(let t): TrackInfoSheet(track: t)
+                    case .artwork, .queue, .lyricsShare, .audioEffects, .sleepTimer, .connectDevices: EmptyView()
                     }
                 }
                 .presentationDetents([.medium, .large])

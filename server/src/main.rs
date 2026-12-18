@@ -46,6 +46,8 @@ async fn main() -> anyhow::Result<()> {
         sessions: Mutex::new(HashMap::new()),
         player: std::sync::Mutex::new(None),
         tailscale: Arc::new(Mutex::new(tailscale::TailscaleInfo::default())),
+        connect: Default::default(),
+        social: Default::default(),
         events,
         http,
         db,

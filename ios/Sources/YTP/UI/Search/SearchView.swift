@@ -1,6 +1,7 @@
 #if os(iOS)
 import SwiftUI
 import YTPCore
+import YTPData
 import YTPYouTube
 
 enum SearchTab: String, CaseIterable, Hashable {
@@ -20,9 +21,10 @@ private struct SearchKey: Hashable {
     var q: String
     var tab: SearchTab
     var youtube: Bool
+    var immediate: Int
 }
 
-/// Search (spec-ui 4.2).
+/// Search (spec-ui 4.2): SQLite search history, instant local autocomplete suggestions, and YouTube/library results.
 struct SearchView: View {
     @Environment(AppModel.self) private var model
     @Environment(PlayerEngine.self) private var player
@@ -36,17 +38,34 @@ struct SearchView: View {
     @State private var linkList: String?
     @State private var linkLoading = false
     @FocusState private var focused: Bool
-    @State private var recents: [String] = UserDefaults.standard.stringArray(forKey: "ytp.recentSearches") ?? []
+
+    @State private var recents: [SearchHistoryEntry] = []
+    @State private var localTracks: [Track] = []
+    @State private var suggestions: [String] = []
+    @State private var submittedQuery: String = ""
+    @State private var immediateRunToken = 0
 
     private var trimmed: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var link: YouTubeLink? { model.youtubeOn && !trimmed.isEmpty ? YouTubeLinks.parse(trimmed) : nil }
     private var tabs: [SearchTab] { model.youtubeOn ? SearchTab.allCases : [.all, .songs] }
+
+    private var historyStore: SearchHistoryStore {
+        let env = AppEnvironment.shared
+        return SearchHistoryStore(db: env.store.db, clock: env.store.clock, changes: env.changes)
+    }
+
+    private var showSuggestions: Bool {
+        focused && !trimmed.isEmpty && link == nil && !suggestions.isEmpty && submittedQuery.caseInsensitiveCompare(trimmed) != .orderedSame
+    }
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
                 PageTitle("Search")
                 searchBox
+                if showSuggestions {
+                    suggestionsCard
+                }
                 if !trimmed.isEmpty, link == nil {
                     SegmentedTabs(items: tabs.map { ($0, $0.label) }, selection: $tab)
                 }
@@ -61,13 +80,24 @@ struct SearchView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .toolbar(.hidden, for: .navigationBar)
-        .task(id: SearchKey(q: trimmed, tab: tab, youtube: model.youtubeOn)) { await run() }
-        .onAppear { if query.isEmpty && model.searchRequest == nil { focused = true } }
+        .task(id: SearchKey(q: trimmed, tab: tab, youtube: model.youtubeOn, immediate: immediateRunToken)) { await run() }
+        .task(id: trimmed) { await updateSuggestions() }
+        .task {
+            migrateLegacyRecentsIfNeeded()
+            reloadRecents()
+            await loadLocalTracks()
+        }
+        .onAppear {
+            reloadRecents()
+            if query.isEmpty && model.searchRequest == nil { focused = true }
+        }
         .onChange(of: model.searchRequest, initial: true) { _, req in
             guard let req else { return }
             query = req.q
+            submittedQuery = req.q.trimmingCharacters(in: .whitespacesAndNewlines)
             tab = SearchTab(rawValue: req.tab ?? "all") ?? .all
             model.searchRequest = nil
+            immediateRunToken += 1
         }
         .onChange(of: model.youtubeOn) { _, _ in if !tabs.contains(tab) { tab = .all } }
     }
@@ -82,7 +112,12 @@ struct SearchView: View {
                 .keyboardType(.webSearch)
                 .onSubmit { submit() }
             if !query.isEmpty {
-                Button { query = ""; focused = true } label: {
+                Button {
+                    query = ""
+                    submittedQuery = ""
+                    suggestions = []
+                    focused = true
+                } label: {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted)
                 }.buttonStyle(.plain).accessibilityLabel("Clear")
             }
@@ -93,45 +128,186 @@ struct SearchView: View {
         .motion(Motion.snappy, value: focused)
     }
 
-    /// Enter on a video link plays it with radio.
+    /// Enter on a video link plays it with radio; otherwise records search history and runs immediately.
     private func submit() {
         focused = false
-        remember()
-        if let t = linkTrack { Task { await player.playRadio(from: t) } }
+        let q = trimmed
+        guard !q.isEmpty else { return }
+        submittedQuery = q
+        suggestions = []
+        remember(q)
+        if let t = linkTrack {
+            Task { await player.playRadio(from: t) }
+        } else {
+            immediateRunToken += 1
+        }
     }
 
-    private func remember() {
-        guard !trimmed.isEmpty, link == nil else { return }
-        recents = Array(([trimmed] + recents.filter { $0.caseInsensitiveCompare(trimmed) != .orderedSame }).prefix(8))
-        UserDefaults.standard.set(recents, forKey: "ytp.recentSearches")
+    private func pickQuery(_ text: String) {
+        let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        query = q
+        submittedQuery = q
+        suggestions = []
+        focused = false
+        remember(q)
+        immediateRunToken += 1
+    }
+
+    private func remember(_ text: String? = nil) {
+        let q = (text ?? trimmed).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, link == nil else { return }
+        historyStore.record(query: q)
+        reloadRecents()
+    }
+
+    private func removeRecent(_ entry: SearchHistoryEntry) {
+        historyStore.remove(query: entry.query)
+        reloadRecents()
     }
 
     private func clearRecents() {
-        recents = []
+        historyStore.clear()
         UserDefaults.standard.removeObject(forKey: "ytp.recentSearches")
+        recents = []
+    }
+
+    private func reloadRecents() {
+        recents = historyStore.recent(limit: 20)
+    }
+
+    private func migrateLegacyRecentsIfNeeded() {
+        guard historyStore.recent(limit: 1).isEmpty,
+              let legacy = UserDefaults.standard.stringArray(forKey: "ytp.recentSearches"),
+              !legacy.isEmpty else { return }
+        for item in legacy.reversed() {
+            historyStore.record(query: item)
+        }
+        UserDefaults.standard.removeObject(forKey: "ytp.recentSearches")
+    }
+
+    private func loadLocalTracks() async {
+        let store = historyStore
+        let loaded = await Task.detached(priority: .utility) { store.localTracks(limit: 400) }.value
+        localTracks = loaded
+    }
+
+    private func updateSuggestions() async {
+        let q = trimmed
+        guard !q.isEmpty, link == nil else {
+            suggestions = []
+            return
+        }
+        // Short debounce so fast typing feels crisp without unnecessary work on every keystroke.
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        guard !Task.isCancelled else { return }
+        let store = historyStore
+        let pool = localTracks
+        let next = await Task.detached(priority: .userInitiated) {
+            store.suggestions(for: q, libraryTracks: pool, limit: 6)
+        }.value
+        guard !Task.isCancelled else { return }
+        suggestions = next.filter { $0.caseInsensitiveCompare(q) != .orderedSame }
+    }
+
+    // MARK: Suggestions & Recent Searches
+
+    private var suggestionsCard: some View {
+        let recentKeys = Set(recents.map { $0.query.lowercased() })
+        return VStack(spacing: 0) {
+            ForEach(Array(suggestions.enumerated()), id: \.element) { idx, item in
+                let isPast = recentKeys.contains(item.lowercased())
+                Button { pickQuery(item) } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: isPast ? "clock.arrow.circlepath" : "magnifyingglass")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(isPast ? Theme.accent : Theme.muted)
+                            .frame(width: 20)
+                        Text(item)
+                            .font(.ytp(15))
+                            .foregroundStyle(Theme.text)
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        Image(systemName: "arrow.up.left")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Theme.muted)
+                    }
+                    .padding(.vertical, 10)
+                    .padding(.horizontal, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.pressScaleRow)
+                if idx < suggestions.count - 1 {
+                    Divider().overlay(Theme.line).padding(.leading, 42)
+                }
+            }
+        }
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.bg2))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.line, lineWidth: 1))
+    }
+
+    @ViewBuilder private var recentSearchesSection: some View {
+        MutedText(model.youtubeOn ? "Songs, artists and albums" : "Songs in your libraries", size: 14)
+        if !recents.isEmpty {
+            HStack {
+                SectionTitle("Recent searches")
+                Spacer()
+                Button("Clear history") { clearRecents() }
+                    .buttonStyle(LinkButtonStyle())
+                    .font(.ytp(14, .medium))
+            }
+            .padding(.top, 4)
+            VStack(spacing: 0) {
+                ForEach(Array(recents.enumerated()), id: \.element.id) { idx, entry in
+                    HStack(spacing: 10) {
+                        Button { pickQuery(entry.query) } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "clock.arrow.circlepath")
+                                    .font(.system(size: 15))
+                                    .foregroundStyle(Theme.muted)
+                                    .frame(width: 22)
+                                Text(entry.query)
+                                    .font(.ytp(15))
+                                    .foregroundStyle(Theme.text)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                            }
+                            .padding(.vertical, 11)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button { removeRecent(entry) } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Theme.muted)
+                                .frame(width: 32, height: 32)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Remove \(entry.query)")
+                    }
+                    .padding(.leading, 12)
+                    .padding(.trailing, 4)
+                    .contextMenu {
+                        Button("Search") { pickQuery(entry.query) }
+                        Button("Remove from history", role: .destructive) { removeRecent(entry) }
+                    }
+                    if idx < recents.count - 1 {
+                        Divider().overlay(Theme.line).padding(.leading, 44)
+                    }
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.bg2))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.line, lineWidth: 1))
+        }
     }
 
     // MARK: Content
 
     @ViewBuilder private var content: some View {
         if trimmed.isEmpty {
-            MutedText(model.youtubeOn ? "Songs, artists and albums" : "Songs in your libraries", size: 14)
-            if !recents.isEmpty {
-                HStack {
-                    SectionTitle("Recent")
-                    Spacer()
-                    Button("Clear") { clearRecents() }.buttonStyle(LinkButtonStyle())
-                }
-                GlassGroup(spacing: 8) {
-                    FlowRow {
-                        ForEach(recents, id: \.self) { r in
-                            Button { query = r; focused = false } label: {
-                                GlassChip(r, systemImage: "clock.arrow.circlepath")
-                            }.buttonStyle(.pressScale)
-                        }
-                    }
-                }
-            }
+            recentSearchesSection
         } else if link != nil {
             linkContent
         } else {
@@ -220,7 +396,11 @@ struct SearchView: View {
             if let route = itemRoute(item) {
                 NavigationLink(value: route) { inner }.buttonStyle(.pressScale)
             } else {
-                inner.pressMenu(track: item.track) { focused = false; if let t = item.track { Task { await player.playRadio(from: t) } } }
+                inner.pressMenu(track: item.track) {
+                    focused = false
+                    remember()
+                    if let t = item.track { Task { await player.playRadio(from: t) } }
+                }
             }
         }
     }
@@ -239,7 +419,11 @@ struct SearchView: View {
         }
         let shown = limit.map { Array(songs.prefix($0)) } ?? songs
         ForEach(shown, id: \.videoId) { t in
-            TrackRow(track: t) { focused = false; Task { await player.playRadio(from: t) } }
+            TrackRow(track: t) {
+                focused = false
+                remember()
+                Task { await player.playRadio(from: t) }
+            }
         }
     }
 
@@ -270,9 +454,13 @@ struct SearchView: View {
             await handle(link)
             return
         }
-        // Debounce (docs/YOUTUBE-BUDGET.md): typing cancels this task, so only a query the user paused on for
-        // 500 ms reaches YouTube; the catalog searches only the libraries below 2 characters.
-        do { try await Task.sleep(nanoseconds: 500_000_000) } catch { return }
+        // Skip debounce when the user explicitly submitted or tapped a recent/suggestion.
+        let isImmediate = submittedQuery.caseInsensitiveCompare(q) == .orderedSame
+        if !isImmediate {
+            // Debounce (docs/YOUTUBE-BUDGET.md): typing cancels this task, so only a query the user paused on for
+            // 500 ms reaches YouTube; the catalog searches only the libraries below 2 characters.
+            do { try await Task.sleep(nanoseconds: 500_000_000) } catch { return }
+        }
         loading = true
         defer { if !Task.isCancelled { loading = false } }
         let data = AppEnvironment.shared.data

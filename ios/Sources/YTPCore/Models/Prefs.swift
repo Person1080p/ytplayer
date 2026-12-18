@@ -76,15 +76,60 @@ public enum AudioLevel: String, Codable, Sendable, CaseIterable {
 /// Preferences that the web kept per device ("this device only"). Stored under `device.*` settings keys.
 public struct DevicePrefs: Codable, Hashable, Sendable {
     public var quality: QualityPref
+    /// Separate quality budgets for Wi-Fi vs. Cellular connections.
+    public var wifiQuality: QualityPref
+    public var cellularQuality: QualityPref
+    /// When enabled, playback only uses cached / explicitly downloaded / local folder tracks without network streaming.
+    public var offlineMode: Bool
+    /// Prevent explicit downloads from using cellular data.
+    public var downloadOverWifiOnly: Bool
     /// 0...12 seconds, 0 = off (gapless AVQueuePlayer path).
     public var crossfadeSeconds: Int
     /// Experimental: allow HE-AAC itag 139 for Medium/Low (spec-playback quirk 6). Off until verified on device.
     public var allowHEAAC: Bool
+    /// Playback speed (0.5×–2.0×).
+    public var playbackSpeed: Double
+    /// Sound Check / ReplayGain loudness normalization.
+    public var loudnessNormalization: Bool
+    /// Downmix stereo to mono.
+    public var monoAudio: Bool
+    /// Stereo L–R balance (-1.0 full left ... 0.0 center ... +1.0 full right).
+    public var stereoBalance: Double
+    /// Multi-band equalizer state.
+    public var eqEnabled: Bool
+    public var eqPreset: EQPreset
+    public var eqBands: [Double]
 
-    public init(quality: QualityPref = .auto, crossfadeSeconds: Int = 0, allowHEAAC: Bool = false) {
+    public init(
+        quality: QualityPref = .auto,
+        wifiQuality: QualityPref? = nil,
+        cellularQuality: QualityPref = .normal,
+        offlineMode: Bool = false,
+        downloadOverWifiOnly: Bool = true,
+        crossfadeSeconds: Int = 0,
+        allowHEAAC: Bool = false,
+        playbackSpeed: Double = 1.0,
+        loudnessNormalization: Bool = true,
+        monoAudio: Bool = false,
+        stereoBalance: Double = 0.0,
+        eqEnabled: Bool = false,
+        eqPreset: EQPreset = .flat,
+        eqBands: [Double] = EQPreset.flat.defaultBands
+    ) {
         self.quality = quality
+        self.wifiQuality = wifiQuality ?? quality
+        self.cellularQuality = cellularQuality
+        self.offlineMode = offlineMode
+        self.downloadOverWifiOnly = downloadOverWifiOnly
         self.crossfadeSeconds = crossfadeSeconds
         self.allowHEAAC = allowHEAAC
+        self.playbackSpeed = min(2.0, max(0.5, playbackSpeed))
+        self.loudnessNormalization = loudnessNormalization
+        self.monoAudio = monoAudio
+        self.stereoBalance = min(1.0, max(-1.0, stereoBalance))
+        self.eqEnabled = eqEnabled
+        self.eqPreset = eqPreset
+        self.eqBands = EQPreset.clampedBands(eqBands)
     }
 
     public static let `default` = DevicePrefs()

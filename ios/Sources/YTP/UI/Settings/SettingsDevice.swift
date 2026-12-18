@@ -136,6 +136,28 @@ struct PlaybackPage: View {
                     Slider(value: Binding(get: { Double(d.crossfadeSeconds) }, set: { v in model.updateDevice { $0.crossfadeSeconds = Int(v.rounded()) } }),
                            in: 0...12, step: 1).tint(Theme.accent)
                 }
+                Button {
+                    model.openAudioEffects()
+                } label: {
+                    HStack {
+                        Label("Equalizer, speed & loudness", systemImage: "slider.vertical.3")
+                            .foregroundStyle(Theme.text)
+                        Spacer()
+                        Text(d.eqEnabled ? d.eqPreset.displayName : String(format: "%.2g×", d.playbackSpeed))
+                            .font(.subheadline).foregroundStyle(Theme.muted)
+                    }
+                }
+                Button {
+                    model.openSleepTimer()
+                } label: {
+                    HStack {
+                        Label("Sleep timer", systemImage: "moon.zzz")
+                            .foregroundStyle(Theme.text)
+                        Spacer()
+                        Text(player.sleepTimer.remainingText ?? "Off")
+                            .font(.subheadline).foregroundStyle(Theme.muted)
+                    }
+                }
             }
             LyricsSettingsSection()
         }
@@ -194,6 +216,7 @@ struct OfflineSongsPage: View {
         let prefs = model.prefs
         let stats = model.status.audioCache
         List {
+            SettingsDownloadsSection()
             SettingsGroup("YouTube copies",
                           footer: "\(stats.files) saved (\(Format.bytes(stats.bytes)))" + (prefs.audioCacheHours == -1 ? " · never deleted automatically" : ""),
                           info: "Once a song from YouTube has fully loaded at high quality, the app saves a tagged copy on this iPhone and plays that copy instead, shown as “Cached”. With Forever the cache can grow; clear it when you need the space.") {

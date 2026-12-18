@@ -228,11 +228,13 @@ private struct NearBottomTrigger: ViewModifier {
 struct HomeView: View {
     @Environment(AppModel.self) private var model
     @State private var home = HomeModel()
+    @State private var unseenReleases = 0
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 header
+                quickBar.padding(.bottom, 14)
                 if model.status.profile.active == .fresh {
                     Notice("**Fresh start** — you're listening as a brand-new user: no history, not signed in to YouTube, nothing scrobbled or added to your YouTube history. Recommendations build up from what you play here.", style: .fresh)
                         .padding(.bottom, 12)
@@ -272,6 +274,7 @@ struct HomeView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .navigationBar)
         .task(id: "\(model.youtubeOn)-\(model.statusLoaded)-\(model.profileGeneration)") {
+            unseenReleases = AppEnvironment.shared.data.followedArtists.unseenCount()
             guard model.statusLoaded else { return }
             await home.appeared(key: "\(model.youtubeOn)-\(model.profileGeneration)", youtubeOn: model.youtubeOn)
         }
@@ -282,6 +285,46 @@ struct HomeView: View {
     }
 
     private var folderOn: Bool { model.prefs.isOn(.local) && model.status.folder.state == .ready }
+
+    private var quickBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button { model.push(.whatsNew) } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: unseenReleases > 0 ? "bell.badge.fill" : "bell")
+                        Text(unseenReleases > 0 ? "What's New (\(unseenReleases))" : "What's New")
+                    }
+                    .font(.ytp(13, .semibold))
+                }
+                .buttonStyle(.glassCapsule(small: true))
+
+                Button { model.push(.stats) } label: {
+                    Label("Recap", systemImage: "chart.bar.xaxis")
+                        .font(.ytp(13, .semibold))
+                }
+                .buttonStyle(.glassCapsule(small: true))
+
+                Button { model.push(.history) } label: {
+                    Label("History", systemImage: "clock.arrow.circlepath")
+                        .font(.ytp(13, .semibold))
+                }
+                .buttonStyle(.glassCapsule(small: true))
+
+                Button { model.push(.socialHub) } label: {
+                    Label("Jam & Collab", systemImage: "person.2.wave.2")
+                        .font(.ytp(13, .semibold))
+                }
+                .buttonStyle(.glassCapsule(small: true))
+
+                Button { model.openConnectDevices() } label: {
+                    Label("Devices", systemImage: "hifispeaker.2")
+                        .font(.ytp(13, .semibold))
+                }
+                .buttonStyle(.glassCapsule(small: true))
+            }
+            .padding(.vertical, 2)
+        }
+    }
 
     private var tokenProblem: Bool {
         model.youtubeOn && model.status.ytmusic.authenticated && model.status.ytmusic.expiredSince != nil

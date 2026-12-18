@@ -21,6 +21,7 @@ let package = Package(
     platforms: [
         .iOS(.v17),
         .macOS(.v14),
+        .watchOS(.v10),
     ],
     products: [
         // xtool: main app library product + WidgetKit / Control Center extension library product.
@@ -56,6 +57,14 @@ let package = Package(
             linkerSettings: [
                 .unsafeFlags(["-Xlinker", "-e", "-Xlinker", "_main"], .when(platforms: [.iOS])),
             ]
+        ),
+        .target(
+            name: "YTPMac",
+            dependencies: ["YTPCore", "YTPYouTube", "YTPData", "YTPPlayback"]
+        ),
+        .target(
+            name: "YTPWatch",
+            dependencies: ["YTPCore"]
         ),
 
         .testTarget(name: "YTPCoreTests", dependencies: ["YTPCore"]),

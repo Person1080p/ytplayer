@@ -77,7 +77,10 @@ struct TrackRow: View {
                 CoverView(src: track.thumbnail, size: 48, videoId: track.videoId, track: track)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(track.title).font(.ytp(15, .medium)).foregroundStyle(isActive ? Theme.accent : Theme.text).lineLimit(1)
-                    Text(subtitle).font(.ytp(13)).foregroundStyle(Theme.muted).lineLimit(1)
+                    HStack(spacing: 5) {
+                        TrackDownloadBadge(videoId: track.videoId)
+                        Text(subtitle).font(.ytp(13)).foregroundStyle(Theme.muted).lineLimit(1)
+                    }
                 }
                 Spacer(minLength: 0)
                 if sizeClass == .regular {

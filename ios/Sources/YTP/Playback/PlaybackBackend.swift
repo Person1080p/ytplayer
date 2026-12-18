@@ -31,6 +31,13 @@ protocol PlaybackBackend: AnyObject {
     func seek(to seconds: Double)
     func restartCurrent()
     func stop()
+    func setPlaybackRate(_ rate: Double)
+    func setVolume(_ volume: Float)
+}
+
+extension PlaybackBackend {
+    func setPlaybackRate(_ rate: Double) {}
+    func setVolume(_ volume: Float) {}
 }
 
 /// Watches one AVPlayer + item pair by polling (4 Hz) and turns changes into `BackendEvent`s. Polling avoids KVO

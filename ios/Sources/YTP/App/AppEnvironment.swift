@@ -22,6 +22,7 @@ final class AppEnvironment {
     let data: DataServices
     let folder: FolderAccessManager
     let player: PlayerEngine
+    let downloads: OfflineDownloadManager
     let model: AppModel
     /// Server sync (docs/SYNC.md): reachability, two-way sync, credentials, cache sync.
     let sync: SyncService
@@ -70,6 +71,8 @@ final class AppEnvironment {
                                               missing: data.missing)
         player = PlayerEngine(queue: data.queue, resolver: resolver, reporter: data.reporter, settings: data.settings,
                               library: data.library, cache: audioCache, notifier: notifier, changes: changes)
+        downloads = OfflineDownloadManager(cache: audioCache, pinned: data.pinnedDownloads, resolver: resolver,
+                                           settings: data.settings, tracks: store.tracks, notifier: notifier, changes: changes)
         let inbox = paths.syncInbox
         BackgroundCacheTransfer.shared.configure(inbox: inbox)
         sync = SyncService(store: store, settings: store.settings, secrets: secrets, http: http, clock: clock, random: random,
@@ -89,7 +92,10 @@ final class AppEnvironment {
             _ = data.settings.update(d)
         }
         player.start()
+        downloads.start()
         model.attach(environment: self)
+        RemoteConnectService.shared.start()
+        WatchBridge.shared.activate(player: player, model: model)
         let sync = self.sync
         syncNetwork.start { Task { await sync.trigger(.network) } }
         Task { await sync.start() }

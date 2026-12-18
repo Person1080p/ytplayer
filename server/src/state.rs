@@ -6,6 +6,7 @@ use tokio::sync::{broadcast, Mutex};
 use crate::{
     config::Config,
     db::Db,
+    routes::{connect::ConnectHub, social::SocialHub},
     services::{
         audiocache::AudioCache,
         jellyfin::Jellyfin,
@@ -53,6 +54,8 @@ pub struct AppState {
     pub player: std::sync::Mutex<Option<String>>,
     pub events: broadcast::Sender<ServerEvent>,
     pub tailscale: Arc<Mutex<TailscaleInfo>>,
+    pub connect: ConnectHub,
+    pub social: SocialHub,
 }
 
 pub type SharedState = Arc<AppState>;

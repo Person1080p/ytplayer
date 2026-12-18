@@ -92,6 +92,36 @@ public enum Schema {
       id TEXT PRIMARY KEY, service TEXT NOT NULL, remote_id TEXT NOT NULL, name TEXT NOT NULL,
       creator TEXT, thumbnail TEXT, count INTEGER NOT NULL, data TEXT NOT NULL,
       synced_at INTEGER NOT NULL, added_at INTEGER NOT NULL);
+    -- Playlist folders, custom metadata (description, cover, pinning) and pinned library items.
+    CREATE TABLE IF NOT EXISTS playlist_folders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+      sort_order INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS playlist_meta (
+      playlist_id INTEGER PRIMARY KEY REFERENCES playlists(id) ON DELETE CASCADE,
+      description TEXT, cover_path TEXT,
+      folder_id INTEGER REFERENCES playlist_folders(id) ON DELETE SET NULL,
+      pinned INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS pinned_items (
+      kind TEXT NOT NULL, item_id TEXT NOT NULL, title TEXT NOT NULL, subtitle TEXT,
+      thumbnail TEXT, pinned_at INTEGER NOT NULL, PRIMARY KEY (kind, item_id));
+    -- Recent search queries for instant history + autocomplete.
+    CREATE TABLE IF NOT EXISTS search_history (
+      query TEXT PRIMARY KEY, searched_at INTEGER NOT NULL);
+    -- Disliked/hidden songs and blocked artists used to steer recommendations and radio.
+    CREATE TABLE IF NOT EXISTS content_filters (
+      kind TEXT NOT NULL, key TEXT NOT NULL, label TEXT NOT NULL, created_at INTEGER NOT NULL,
+      PRIMARY KEY (kind, key));
+    -- Followed artists and discovered new releases ("What's New" feed).
+    CREATE TABLE IF NOT EXISTS followed_artists (
+      artist_key TEXT PRIMARY KEY, artist_id TEXT, name TEXT NOT NULL, thumbnail TEXT,
+      followed_at INTEGER NOT NULL, last_checked_at INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS new_releases (
+      id TEXT PRIMARY KEY, title TEXT NOT NULL, artist_name TEXT NOT NULL, artist_id TEXT,
+      kind TEXT NOT NULL, thumbnail TEXT, year TEXT, discovered_at INTEGER NOT NULL,
+      seen INTEGER NOT NULL DEFAULT 0);
+    -- Tracks explicitly downloaded by the user so cache purge keeps them offline.
+    CREATE TABLE IF NOT EXISTS pinned_downloads (
+      video_id TEXT PRIMARY KEY, collection_id TEXT, added_at INTEGER NOT NULL);
     """
 
     /// Creates/updates the schema. v1 is the script above; v2 (server sync, `SyncSchema`) is additive and runs in one

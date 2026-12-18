@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, NavLink, Route, Routes, useLocation } from "react-router-dom";
 import { api } from "./lib/api";
 import { initPlayer } from "./lib/player";
+import { startConnect, stopConnect } from "./lib/connect";
 import { loadProfile, useProfile } from "./lib/profile";
 import { loadLibraryIds } from "./lib/library";
 import { fetchStatus } from "./lib/serverStatus";
@@ -120,6 +121,8 @@ export default function App() {
       loadProfile();
       loadLibraryIds();
       fetchStatus().catch(() => {});
+      startConnect();
+      return () => stopConnect();
     }
   }, [online]);
 
