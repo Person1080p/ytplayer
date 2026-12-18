@@ -172,7 +172,7 @@ def write_ipa(stage, out):
 
 
 def stamp_version(app, a):
-    """Write the version, build number and commit into the app's Info.plist (keeps xtool's plist format)."""
+    """Write the version, build number and commit into the app's Info.plist (and matching versions on PlugIns/*.appex)."""
     stamps = {'CFBundleShortVersionString': a.short_version, 'CFBundleVersion': a.build_number,
               'YTPCommit': a.commit, 'YTPBuiltAt': a.built_at}
     stamps = {k: v for k, v in stamps.items() if v is not None and v != ''}
@@ -187,6 +187,24 @@ def stamp_version(app, a):
     with open(path, 'wb') as fh:
         fh.write(plistlib.dumps(p, fmt=fmt, sort_keys=True))
     log('stamped ' + ', '.join(f'{k}={v}' for k, v in stamps.items()))
+
+    ext_stamps = {k: v for k, v in (('CFBundleShortVersionString', a.short_version), ('CFBundleVersion', a.build_number)) if v}
+    plugins = os.path.join(app, 'PlugIns')
+    if ext_stamps and os.path.isdir(plugins):
+        for name in sorted(os.listdir(plugins)):
+            if not name.endswith('.appex'):
+                continue
+            ext_plist = os.path.join(plugins, name, 'Info.plist')
+            if not os.path.isfile(ext_plist):
+                continue
+            with open(ext_plist, 'rb') as fh:
+                eraw = fh.read()
+            efmt = plistlib.FMT_BINARY if eraw.startswith(b'bplist') else plistlib.FMT_XML
+            ep = plistlib.loads(eraw)
+            ep.update(ext_stamps)
+            with open(ext_plist, 'wb') as fh:
+                fh.write(plistlib.dumps(ep, fmt=efmt, sort_keys=True))
+            log(f'stamped {name} ' + ', '.join(f'{k}={v}' for k, v in ext_stamps.items()))
 
 
 def patch_sdk_version(binary, version):
@@ -236,10 +254,11 @@ def verify_appintents_binary(binary, actions_data):
     if not has_appintents:
         raise SystemExit(f'{binary}: AppIntents.framework not linked (types were dead-stripped in release?)')
     needed = []
-    for act in actions_data.get('actions', {}).values():
-        m = act.get('mangledTypeName')
-        if m:
-            needed.append(m)
+    for section in ('actions', 'entities', 'queries'):
+        for item in actions_data.get(section, {}).values():
+            m = item.get('mangledTypeName')
+            if m:
+                needed.append(m)
     prov = actions_data.get('autoShortcutProviderMangledName')
     if prov:
         needed.append(prov)
@@ -264,6 +283,7 @@ def main():
     ap.add_argument('--commit', help='YTPCommit shown on the Settings version line')
     ap.add_argument('--sdk-version', help='real iOS SDK version (e.g. 27.2) to record in the app binary; xtool\'s lld writes the deployment target there, and iOS only gives apps built against SDK 26+ the Liquid Glass design')
     ap.add_argument('--appintents', help='Metadata.appintents folder (from scripts/mac-appintents-metadata.sh) to put in the .app, so Shortcuts/Siri see the app\'s App Intents; xtool doesn\'t generate it')
+    ap.add_argument('--widget-appintents', help='Metadata.appintents folder for PlugIns/YTPWidgets.appex (interactive widgets / Control Center controls)')
     ap.add_argument('--built-at', type=int, help='YTPBuiltAt in epoch seconds; the commit time keeps the IPA deterministic')
     a = ap.parse_args()
 
@@ -286,6 +306,16 @@ def main():
     if a.sdk_version:
         exe = plistlib.load(open(os.path.join(app, 'Info.plist'), 'rb'))['CFBundleExecutable']
         patch_sdk_version(os.path.join(app, exe), a.sdk_version)
+        plugins = os.path.join(app, 'PlugIns')
+        if os.path.isdir(plugins):
+            for name in sorted(os.listdir(plugins)):
+                if not name.endswith('.appex'):
+                    continue
+                ext_dir = os.path.join(plugins, name)
+                ext_plist = os.path.join(ext_dir, 'Info.plist')
+                if os.path.isfile(ext_plist):
+                    ext_exe = plistlib.load(open(ext_plist, 'rb'))['CFBundleExecutable']
+                    patch_sdk_version(os.path.join(ext_dir, ext_exe), a.sdk_version)
 
     xc = a.xcframework
     slice_dir = os.path.join(xc, 'ios-arm64')
@@ -353,6 +383,18 @@ def main():
         verify_appintents_binary(os.path.join(app, exe), actions_data)
         copytree(a.appintents, os.path.join(app, 'Metadata.appintents'))
         log(f'Metadata.appintents embedded (actions: {", ".join(names)}; binary verified)')
+
+    if a.widget_appintents:
+        widget_appex = os.path.join(app, 'PlugIns', 'YTPWidgets.appex')
+        w_actions = os.path.join(a.widget_appintents, 'extract.actionsdata')
+        if os.path.isdir(widget_appex) and os.path.isfile(w_actions):
+            with open(w_actions) as fh:
+                w_data = json.load(fh)
+            w_names = sorted(w_data.get('actions', {}))
+            w_exe = plistlib.load(open(os.path.join(widget_appex, 'Info.plist'), 'rb'))['CFBundleExecutable']
+            verify_appintents_binary(os.path.join(widget_appex, w_exe), w_data)
+            copytree(a.widget_appintents, os.path.join(widget_appex, 'Metadata.appintents'))
+            log(f'YTPWidgets.appex/Metadata.appintents embedded (actions: {", ".join(w_names)}; binary verified)')
 
     # 8. Zip.
     write_ipa(a.stage, a.out)

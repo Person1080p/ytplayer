@@ -16,12 +16,15 @@ cd ~/ytp-ci/ios
 DD=~/ytp-ci/dd
 xcodebuild -scheme YTP -destination 'generic/platform=iOS Simulator' -derivedDataPath "$DD" \
   -configuration "$CONFIG" ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CLANG_ENABLE_CODE_COVERAGE=NO build 2>&1 | grep -E 'error:|warning: unable|BUILD (SUCCEEDED|FAILED)' || true
+xcodebuild -scheme YTPWidgets -destination 'generic/platform=iOS Simulator' -derivedDataPath "$DD" \
+  -configuration "$CONFIG" ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CLANG_ENABLE_CODE_COVERAGE=NO build 2>&1 | grep -E 'error:|warning: unable|BUILD (SUCCEEDED|FAILED)' || true
 P="$DD/Build/Products/$CONFIG-iphonesimulator"
 [[ -f "$P/YTP.o" ]] || { echo "build failed: no $P/YTP.o"; exit 1; }
+[[ -f "$P/YTPWidgets.o" ]] || { echo "build failed: no $P/YTPWidgets.o"; exit 1; }
 SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
 OUT=~/ytp-ci/out; APP="$OUT/YTP.app"
 rm -rf "$OUT"; mkdir -p "$APP" "$OUT/obj"
-for t in YTP YTPCore YTPData YTPPlayback YTPYouTube; do
+for t in YTP YTPCore YTPData YTPPlayback YTPYouTube YTPWidgetShared; do
   lipo "$P/$t.o" -thin arm64 -output "$OUT/obj/$t.o" 2>/dev/null || cp "$P/$t.o" "$OUT/obj/$t.o"
 done
 xcrun swiftc -target arm64-apple-ios17.0-simulator -sdk "$SDK" "$OUT"/obj/*.o -o "$APP/YTP" \

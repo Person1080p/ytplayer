@@ -23,8 +23,9 @@ let package = Package(
         .macOS(.v14),
     ],
     products: [
-        // xtool: exactly one library product = the app.
+        // xtool: main app library product + WidgetKit / Control Center extension library product.
         .library(name: "YTP", targets: ["YTP"]),
+        .library(name: "YTPWidgets", targets: ["YTPWidgets"]),
     ],
     targets: [
         // Linux: system SQLite via libsqlite3-dev. iOS: the SDK's `SQLite3` module (no dependency needed).
@@ -44,12 +45,21 @@ let package = Package(
             ]
         ),
         .target(name: "YTPPlayback", dependencies: ["YTPCore"]),
+        .target(name: "YTPWidgetShared"),
         .target(
             name: "YTP",
-            dependencies: ["YTPCore", "YTPYouTube", "YTPData", "YTPPlayback"]
+            dependencies: ["YTPCore", "YTPYouTube", "YTPData", "YTPPlayback", "YTPWidgetShared"]
+        ),
+        .target(
+            name: "YTPWidgets",
+            dependencies: ["YTPWidgetShared"],
+            linkerSettings: [
+                .unsafeFlags(["-Xlinker", "-e", "-Xlinker", "_main"], .when(platforms: [.iOS])),
+            ]
         ),
 
         .testTarget(name: "YTPCoreTests", dependencies: ["YTPCore"]),
+        .testTarget(name: "YTPWidgetSharedTests", dependencies: ["YTPWidgetShared"]),
         .testTarget(name: "YTPYouTubeTests", dependencies: ["YTPYouTube", "YTPCore"], exclude: ["Fixtures"]),
         .testTarget(name: "YTPDataTests", dependencies: ["YTPData", "YTPCore"], exclude: ["Fixtures"]),
         .testTarget(name: "YTPIntegrationTests", dependencies: ["YTPCore", "YTPYouTube", "YTPData", "YTPPlayback"]),

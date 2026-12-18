@@ -25,14 +25,27 @@ cd ~/ytp-ci/intents/ios
 DD=~/ytp-ci/intents/dd
 xcodebuild -scheme YTP -destination "$DEST" -derivedDataPath "$DD" -configuration Debug ARCHS=arm64 \
   ONLY_ACTIVE_ARCH=YES CLANG_ENABLE_CODE_COVERAGE=NO CODE_SIGNING_ALLOWED=NO build > ~/ytp-ci/intents/build.log 2>&1 \
-  || { grep -E 'error:' ~/ytp-ci/intents/build.log | head -20; echo "xcodebuild failed"; exit 1; }
+  || { grep -E 'error:' ~/ytp-ci/intents/build.log | head -20; echo "xcodebuild YTP failed"; exit 1; }
+xcodebuild -scheme YTPWidgets -destination "$DEST" -derivedDataPath "$DD" -configuration Debug ARCHS=arm64 \
+  ONLY_ACTIVE_ARCH=YES CLANG_ENABLE_CODE_COVERAGE=NO CODE_SIGNING_ALLOWED=NO build >> ~/ytp-ci/intents/build.log 2>&1 \
+  || { grep -E 'error:' ~/ytp-ci/intents/build.log | head -20; echo "xcodebuild YTPWidgets failed"; exit 1; }
 M="$DD/Build/Products/Debug-$SDK/YTP.appintents/Metadata.appintents"
 [[ -f "$M/extract.actionsdata" ]] || { echo "no $M (ExtractAppIntentsMetadata didn't run for YTP)"; exit 1; }
 grep -q '"PlayYTPIntent"' "$M/extract.actionsdata" || { echo "PlayYTPIntent missing from the metadata"; exit 1; }
 rm -rf ~/ytp-ci/intents/Metadata.appintents && cp -R "$M" ~/ytp-ci/intents/Metadata.appintents
+WM="$DD/Build/Products/Debug-$SDK/YTPWidgets.appintents/Metadata.appintents"
+rm -rf ~/ytp-ci/intents/YTPWidgets.Metadata.appintents
+if [[ -f "$WM/extract.actionsdata" ]]; then
+  cp -R "$WM" ~/ytp-ci/intents/YTPWidgets.Metadata.appintents
+fi
 REMOTE
 mkdir -p "$OUT"
-rm -rf "$OUT/Metadata.appintents.tmp"
+rm -rf "$OUT/Metadata.appintents.tmp" "$OUT/YTPWidgets.Metadata.appintents.tmp"
 rsync -a "$MAC:ytp-ci/intents/Metadata.appintents/" "$OUT/Metadata.appintents.tmp/"
 rm -rf "$OUT/Metadata.appintents" && mv "$OUT/Metadata.appintents.tmp" "$OUT/Metadata.appintents"
+if ssh "$MAC" 'test -d ~/ytp-ci/intents/YTPWidgets.Metadata.appintents'; then
+  rsync -a "$MAC:ytp-ci/intents/YTPWidgets.Metadata.appintents/" "$OUT/YTPWidgets.Metadata.appintents.tmp/"
+  rm -rf "$OUT/YTPWidgets.Metadata.appintents" && mv "$OUT/YTPWidgets.Metadata.appintents.tmp" "$OUT/YTPWidgets.Metadata.appintents"
+  echo "widget intents metadata -> $OUT/YTPWidgets.Metadata.appintents ($(ls "$OUT/YTPWidgets.Metadata.appintents" | tr '\n' ' '))"
+fi
 echo "app intents metadata -> $OUT/Metadata.appintents ($(ls "$OUT/Metadata.appintents" | tr '\n' ' '))"

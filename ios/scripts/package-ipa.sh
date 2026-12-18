@@ -84,11 +84,14 @@ SDK_VERSION=$(python3 -I -c 'import json,sys,glob; f=glob.glob(sys.argv[1]+"/Dev
 # is made on the Mac mini (scripts/mac-appintents-metadata.sh). Without the Mac the IPA is still built, but Shortcuts
 # won't list YTP's actions in it; set YTP_NO_APPINTENTS=1 to skip the Mac on purpose.
 INTENTS=""
+WIDGET_INTENTS=""
 if [[ "${YTP_NO_APPINTENTS:-}" != 1 ]]; then
   if ./scripts/mac-appintents-metadata.sh .build-intents; then
     INTENTS=.build-intents/Metadata.appintents
+    [[ -f .build-intents/YTPWidgets.Metadata.appintents/extract.actionsdata ]] && WIDGET_INTENTS=.build-intents/YTPWidgets.Metadata.appintents
   elif [[ -f .build-intents/Metadata.appintents/extract.actionsdata ]]; then
     INTENTS=.build-intents/Metadata.appintents
+    [[ -f .build-intents/YTPWidgets.Metadata.appintents/extract.actionsdata ]] && WIDGET_INTENTS=.build-intents/YTPWidgets.Metadata.appintents
     echo "WARNING: Mac mini metadata refresh failed; reusing cached $INTENTS"
   else
     echo "WARNING: no App Intents metadata (Mac mini unreachable or its build failed): this IPA has no Shortcuts actions"
@@ -112,4 +115,5 @@ PY=$(command -v python3.13 || command -v python3)
   --commit "$COMMIT" \
   --built-at "$BUILT_AT" \
   ${SDK_VERSION:+--sdk-version "$SDK_VERSION"} \
-  ${INTENTS:+--appintents "$INTENTS"}
+  ${INTENTS:+--appintents "$INTENTS"} \
+  ${WIDGET_INTENTS:+--widget-appintents "$WIDGET_INTENTS"}

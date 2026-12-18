@@ -271,6 +271,12 @@ final class AppModel {
         switch action {
         case .tab(let t): tab = t
         case .queue: openQueue()
+        case .nowPlaying:
+            if environment?.player.queue.current != nil {
+                nowPlayingOpen = true
+            } else {
+                tab = .home
+            }
         case .push(let t, let route):
             tab = t
             paths[t, default: []].append(route)

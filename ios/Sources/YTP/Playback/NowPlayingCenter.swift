@@ -29,6 +29,7 @@ final class NowPlayingCenter {
     private var artworkTask: Task<Void, Never>?
     /// The thumbnail being loaded right now, so repeated updates for the same song don't restart the load.
     private var artworkLoading: String?
+    private let widgetPublisher = WidgetStatePublisher()
     var artworkURL: @Sendable (String?) async -> URL? = { _ in nil }
     /// Instant cached / overridden cover URL, when already known (avoids flashing the thumbnail).
     var cachedArtworkURL: @Sendable (Track) async -> URL? = { _ in nil }
@@ -44,6 +45,7 @@ final class NowPlayingCenter {
         artwork = nil
         artworkFor = nil
         artworkLoading = nil
+        widgetPublisher.invalidateArtwork()
     }
 
     private static func artworkKey(for track: Track) -> String {
@@ -65,6 +67,7 @@ final class NowPlayingCenter {
                 center.playbackState = .paused
                 Self.trace("publish (queue empty) · keeps \"\(info[MPMediaItemPropertyTitle] as? String ?? "-")\" · rate 0 · state paused")
             }
+            widgetPublisher.publish(track: nil, snapshot: snapshot, queue: queue)
             return
         }
         // Artwork follows the song's id + thumbnail, not the queue-item uid: at a gapless boundary the uid changes
@@ -81,6 +84,7 @@ final class NowPlayingCenter {
         let state = Pushed(uid: snapshot.currentUID, playing: snapshot.playing, rolling: snapshot.playing && !snapshot.buffering,
                            duration: Int(duration.rounded()),
                            isLive: snapshot.isLive, index: queue.index, count: queue.items.count)
+        widgetPublisher.publish(track: track, snapshot: snapshot, queue: queue)
         guard force || state != last else { return }
         last = state
         var info: [String: Any] = [
@@ -168,6 +172,7 @@ final class NowPlayingCenter {
         guard (info[MPMediaItemPropertyTitle] as? String) == track.title else { return }
         info[MPMediaItemPropertyArtwork] = art
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        widgetPublisher.publishArtwork(image, for: track)
         Self.trace("artwork \(source) \(Int(image.size.width * image.scale))x\(Int(image.size.height * image.scale)) for \"\(track.title)\"")
     }
 }

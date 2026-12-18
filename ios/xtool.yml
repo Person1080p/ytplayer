@@ -4,3 +4,7 @@ product: YTP
 infoPath: Info.plist
 entitlementsPath: App.entitlements
 iconPath: Resources/AppIcon.png
+extensions:
+  - product: YTPWidgets
+    infoPath: Widgets-Info.plist
+    entitlementsPath: Widgets.entitlements

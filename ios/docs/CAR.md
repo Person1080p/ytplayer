@@ -39,7 +39,13 @@ Optional: a second automation "Bluetooth → the car → **Is Disconnected** →
 keep playing on the phone's speaker when you leave the car (YTP already pauses when the car's audio route goes
 away).
 
-Siri also knows the actions: "Play YTP Music", "Resume YTP Music", "Pause YTP Music".
+Siri also knows the playback and voice search actions:
+- "Play YTP Music", "Resume YTP Music", "Pause YTP Music"
+- "Play \<song\> by \<artist\> on YTP Music" (for example, *"Play Oblivion by Grimes on YTP Music"*)
+- "Search and play on YTP Music" (prompts for any song or artist query)
+- "Next song on YTP Music", "Previous song on YTP Music", "Toggle YTP Music"
+
+Home Screen widgets (Small / Medium), Lock Screen widgets (Circular / Rectangular / Inline), and Control Center playback controls (Play/Pause, Next, Previous) are also bundled in `PlugIns/YTPWidgets.appex` and execute playback actions in the background via `AudioPlaybackIntent`.
 
 If **Play YTP Music** doesn't appear in the action search, YTP was built without its App Intents metadata (the
 build log says "WARNING: no App Intents metadata"); install a build that has it, then open YTP once so Shortcuts

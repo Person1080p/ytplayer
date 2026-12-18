@@ -5,6 +5,7 @@ import UIKit
 import YTPCore
 import YTPData
 import YTPPlayback
+import YTPWidgetShared
 
 /// The app's player: AVQueuePlayer (gapless, preloads the next item) or two AVPlayers when crossfade is on,
 /// the caching resource loader, the audio session, Now Playing and remote commands, all driven by
@@ -274,11 +275,15 @@ final class PlayerEngine: PlayerControlling {
     /// What the "Play YTP Music" Shortcuts action did (`PlayYTPIntent`).
     enum IntentPlayOutcome: Sendable { case resumed, shuffledLibrary, nothingToPlay }
 
+    func waitForQueueRestored() async {
+        for _ in 0..<50 where !queueRestored { try? await Task.sleep(for: .milliseconds(100)) }
+    }
+
     /// The "Play YTP Music" action (a car / Bluetooth Shortcuts automation, Siri). It may run on a cold background
     /// launch: it waits for the saved queue, then resumes it (already playing: nothing to do); with an empty queue it
     /// shuffles the library's playable songs.
     func playFromIntent() async -> IntentPlayOutcome {
-        for _ in 0..<50 where !queueRestored { try? await Task.sleep(for: .milliseconds(100)) }
+        await waitForQueueRestored()
         trace("intent", "Play YTP Music · queue \(queue.items.count) · \(stateLine)")
         if queue.current != nil {
             if !machine.snapshot.playing { play(from: "shortcut") }
@@ -294,6 +299,168 @@ final class PlayerEngine: PlayerControlling {
         }
         await play(tracks: tracks.shuffled(), startingAt: 0)
         return .shuffledLibrary
+    }
+
+    /// Widget / Control Center toggle: resumes or pauses the current queue, or shuffles the library if empty.
+    func toggleFromWidget() async -> Bool {
+        await waitForQueueRestored()
+        if queue.current == nil {
+            let outcome = await playFromIntent()
+            return outcome != .nothingToPlay
+        }
+        toggle(from: "widget")
+        return machine.snapshot.playing
+    }
+
+    /// Control Center explicit playing-state setter (`SetPlayingYTPIntent`).
+    func setPlayingFromWidget(_ wantPlaying: Bool) async -> Bool {
+        await waitForQueueRestored()
+        if wantPlaying {
+            if queue.current == nil {
+                let outcome = await playFromIntent()
+                return outcome != .nothingToPlay
+            }
+            if !machine.snapshot.playing { play(from: "control") }
+            return true
+        } else {
+            if machine.snapshot.playing { pause(from: "control") }
+            return false
+        }
+    }
+
+    /// Widget / Control Center next button.
+    func nextFromWidget() async {
+        await waitForQueueRestored()
+        guard !queue.items.isEmpty else { return }
+        session.activate()
+        remoteNext()
+    }
+
+    /// Widget / Control Center previous button.
+    func previousFromWidget() async {
+        await waitForQueueRestored()
+        guard !queue.items.isEmpty else { return }
+        previous()
+    }
+
+    /// Unified track search for Siri / AppIntents voice queries (e.g. "Oblivion by Grimes").
+    /// Searches local library, music folder / Plex / Jellyfin, play history, and YouTube Music, then ranks
+    /// candidates with `VoiceSearchParser`.
+    func voiceSearchTracks(query rawQuery: String, explicitArtist: String? = nil, limit: Int = 8) async -> (parsed: VoiceSearchQuery, tracks: [Track]) {
+        await waitForQueueRestored()
+        let parsed = VoiceSearchParser.parse(rawQuery, explicitArtist: explicitArtist)
+        guard !parsed.searchQuery.isEmpty else { return (parsed, []) }
+
+        let env = AppEnvironment.shared
+        var byID: [String: Track] = [:]
+        var libraryIDs = Set<String>()
+        var orderedIDs: [String] = []
+
+        func add(_ track: Track, inLibrary: Bool) {
+            if inLibrary { libraryIDs.insert(track.videoId) }
+            if byID[track.videoId] == nil {
+                byID[track.videoId] = track
+                orderedIDs.append(track.videoId)
+            }
+        }
+
+        // 1. Local liked library (instant SQLite). Query both the full cleaned phrase and title/artist hints so
+        //    "Oblivion by Grimes" matches even if the SQL filter expects substring matches on title or artist.
+        let localQueries = Array(Set([parsed.searchQuery, parsed.titleHint, parsed.artistHint].compactMap { q -> String? in
+            guard let q, !q.isEmpty else { return nil }
+            return q
+        }))
+        for q in localQueries {
+            if let liked = try? await library.liked(LikedFilter(query: q)) {
+                for entry in liked where entry.status != .unmatched && entry.status != .error {
+                    if let track = entry.track { add(track, inLibrary: true) }
+                }
+            }
+        }
+
+        // 2. Local folder / Plex / Jellyfin libraries (fast local/LAN index).
+        let hubMatches = await env.data.hub.searchLibrary(parsed.searchQuery, limit: max(limit, 12))
+        for track in hubMatches { add(track, inLibrary: true) }
+
+        // 3. Recent listening history (fast SQLite).
+        if let history = try? await env.data.history.history() {
+            for item in history.prefix(80) {
+                let cand = VoiceSearchCandidate(id: item.track.videoId, title: item.track.title, artist: item.track.artist, inLibrary: true)
+                if VoiceSearchParser.score(candidate: cand, for: parsed) >= 0.45 {
+                    add(item.track, inLibrary: true)
+                }
+            }
+        }
+
+        // 4. YouTube Music catalog search when enabled (returns canonical official songs even for tracks not in library).
+        if let ytTracks = try? await env.data.music.searchSongs(parsed.searchQuery, limit: max(limit, 12)) {
+            for track in ytTracks { add(track, inLibrary: false) }
+        }
+
+        let candidates = orderedIDs.compactMap { id -> VoiceSearchCandidate? in
+            guard let t = byID[id] else { return nil }
+            return VoiceSearchCandidate(id: id, title: t.title, artist: t.artist, inLibrary: libraryIDs.contains(id))
+        }
+        let ranked = VoiceSearchParser.rankCandidates(candidates, for: parsed)
+            .prefix(max(1, limit))
+            .compactMap { byID[$0.id] }
+        return (parsed, Array(ranked))
+    }
+
+    /// Suggested songs surfaced to Siri and Shortcuts before the user speaks or types a search query.
+    func suggestedVoiceTracks(limit: Int = 12) async -> [Track] {
+        await waitForQueueRestored()
+        let env = AppEnvironment.shared
+        var seen = Set<String>()
+        var out: [Track] = []
+        func append(_ track: Track) {
+            guard out.count < limit, seen.insert(track.videoId).inserted else { return }
+            out.append(track)
+        }
+        if let current = queue.current?.track { append(current) }
+        if let history = try? await env.data.history.history() {
+            for entry in history.prefix(limit) { append(entry.track) }
+        }
+        if out.count < limit, let liked = try? await library.liked(LikedFilter()) {
+            for entry in liked where entry.status != .unmatched && entry.status != .error {
+                if let track = entry.track { append(track) }
+                if out.count >= limit { break }
+            }
+        }
+        return out
+    }
+
+    /// Plays the best match for a voice search query (e.g. "Oblivion by Grimes") immediately in the background.
+    func playFromVoiceSearch(query rawQuery: String, artist: String? = nil) async -> (played: Track, artistMix: Bool)? {
+        let (parsed, tracks) = await voiceSearchTracks(query: rawQuery, explicitArtist: artist, limit: 15)
+        trace("intent", "voice search \"\(parsed.searchQuery)\" -> \(tracks.count) match(es)")
+        guard let best = tracks.first else {
+            trace("intent", "voice search found no matches for \"\(rawQuery)\"", outcome: "error")
+            return nil
+        }
+        if parsed.artistOnly, tracks.count > 1 {
+            await play(tracks: tracks, startingAt: 0)
+            return (best, true)
+        }
+        await playRadio(from: best)
+        return (best, false)
+    }
+
+    /// Plays a specific `YTPSongEntity` resolved by Siri / Shortcuts.
+    func playFromVoiceEntity(videoId: String, fallbackTitle: String, fallbackArtist: String) async -> Track {
+        await waitForQueueRestored()
+        let env = AppEnvironment.shared
+        let track: Track
+        if let cached = env.store.tracks.track(videoId) {
+            track = cached
+        } else if let fetched = try? await env.data.music.track(videoId: videoId) {
+            track = fetched
+        } else {
+            track = Track(videoId: videoId, title: fallbackTitle, artist: fallbackArtist)
+        }
+        trace("intent", "Play Song \"\(track.title)\" · \(track.artist) (\(track.videoId))")
+        await playRadio(from: track)
+        return track
     }
 
     func pause(from origin: String) {
