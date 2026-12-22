@@ -39,6 +39,26 @@ struct RootView: View {
         .fullScreenCover(isPresented: $model.showSignIn) { GoogleSignInSheet() }
         .appSheets()
         .sheet(item: $model.safariURL) { url in SafariView(url: url).ignoresSafeArea() }
+        .alert(
+            "Start Song Radio?",
+            isPresented: Binding(
+                get: { model.pendingRadioConfirmation != nil },
+                set: { if !$0 { model.pendingRadioConfirmation = nil } }
+            ),
+            presenting: model.pendingRadioConfirmation
+        ) { track in
+            Button("Cancel", role: .cancel) { model.pendingRadioConfirmation = nil }
+            Button("OK") {
+                model.pendingRadioConfirmation = nil
+                Task { await player.playRadio(from: track) }
+            }
+        } message: { track in
+            if player.queue.current?.track.videoId == track.videoId {
+                Text("Your current song will keep playing, and the rest of your queue will be cleared and replaced with a song radio based on “\(track.title)”.")
+            } else {
+                Text("This will clear your current queue and start a song radio based on “\(track.title)”.")
+            }
+        }
     }
 
     private func tabs(rail: Bool) -> some View {

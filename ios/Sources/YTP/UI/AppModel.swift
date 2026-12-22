@@ -77,6 +77,8 @@ final class AppModel {
     var settingsAnchor: String?
     var showSignIn = false
     var safariURL: URL?
+    /// Track awaiting confirmation before clearing the queue to start a song radio.
+    var pendingRadioConfirmation: Track?
     /// The Spotify playlist whose Chosic export the app is waiting for (a CSV opened with YTP fills it in).
     var awaitingSpotifyExport: String?
     /// Bumped when an opened CSV filled in a Spotify playlist, so its screen reloads.
@@ -241,6 +243,18 @@ final class AppModel {
     func openAudioEffects() { sheet = .audioEffects }
     func openSleepTimer() { sheet = .sleepTimer }
     func openConnectDevices() { sheet = .connectDevices }
+
+    func requestStartRadio(from track: Track) {
+        if sheet != nil {
+            sheet = nil
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(350))
+                self?.pendingRadioConfirmation = track
+            }
+        } else {
+            pendingRadioConfirmation = track
+        }
+    }
 
     func openSearch(q: String, tab: String? = nil) {
         searchRequest = SearchRequest(q: q, tab: tab)

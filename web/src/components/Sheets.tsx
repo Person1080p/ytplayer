@@ -95,7 +95,17 @@ export function TrackMenu() {
       <button className="sheet-item" onClick={act(() => enqueue([track], "end"))}>
         <QueueIcon size={20} /> Add to queue
       </button>
-      <button className="sheet-item" onClick={act(() => playRadio(track))}>
+      <button
+        className="sheet-item"
+        onClick={act(() => {
+          const q = useStore.getState().queue;
+          const isCurrent = q?.items[q.index]?.track.videoId === track.videoId;
+          const msg = isCurrent
+            ? `Start song radio from “${track.title}”?\n\nYour current song will keep playing, and the rest of your queue will be cleared and replaced with a song radio.`
+            : `Start song radio from “${track.title}”?\n\nThis will clear your current queue and start a song radio.`;
+          if (window.confirm(msg)) playRadio(track);
+        })}
+      >
         <RadioIcon size={20} /> Start radio
       </button>
       <button className="sheet-item" onClick={() => pick([track])}>

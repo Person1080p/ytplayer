@@ -93,7 +93,7 @@ struct NowPlayingView: View {
             .buttonStyle(.glassCircle(34, style: .clear))
             .accessibilityLabel("Share lyrics card")
 
-            Button { Task { await player.playRadio(from: track) } } label: {
+            Button { model.requestStartRadio(from: track) } label: {
                 Image(systemName: "dot.radiowaves.left.and.right")
             }
             .buttonStyle(.glassCircle(34, style: .clear))

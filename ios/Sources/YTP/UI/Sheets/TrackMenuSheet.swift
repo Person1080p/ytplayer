@@ -56,7 +56,7 @@ struct TrackMenuSheet: View {
                     row("play.fill", "Play now") { Task { await player.enqueue([track], at: .now) }; model.closeSheet() }
                     row("text.insert", "Play next") { Task { await player.enqueue([track], at: .next) }; model.closeSheet() }
                     row("list.bullet", "Add to queue") { Task { await player.enqueue([track], at: .end) }; model.closeSheet() }
-                    row("dot.radiowaves.left.and.right", "Start radio") { Task { await player.playRadio(from: track) }; model.closeSheet() }
+                    row("dot.radiowaves.left.and.right", "Start radio") { model.requestStartRadio(from: track) }
                     row("music.note.list", "Add to playlist…") { model.openPicker([track]) }
                     TrackDownloadActionRow(track: track) { model.closeSheet() }
                     row(liked ? "heart.fill" : "heart", liked ? "Remove from library" : "Add to library", tint: liked ? Theme.accent : Theme.text) {

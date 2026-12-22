@@ -362,7 +362,18 @@ export function NowPlaying() {
         </button>
       </div>
       <VolumeControl className="np-volume" />
-      <button className="btn ghost np-radio" onClick={() => playRadio(track)}>
+      <button
+        className="btn ghost np-radio"
+        onClick={() => {
+          if (
+            window.confirm(
+              `Start song radio from “${track.title}”?\n\nYour current song will keep playing, and the rest of your queue will be cleared and replaced with a song radio.`,
+            )
+          ) {
+            playRadio(track);
+          }
+        }}
+      >
         <RadioIcon size={18} /> Start radio from this song
       </button>
     </div>
