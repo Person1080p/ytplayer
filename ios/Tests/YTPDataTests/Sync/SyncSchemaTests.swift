@@ -39,8 +39,8 @@ struct SyncSchemaTests {
         #expect(try db.queryOne("SELECT COUNT(*) FROM sync_index WHERE pending=1")?[0].int == 7)
         #expect(try db.queryOne("SELECT changed_at FROM sync_index WHERE entity='liked' AND key=?1", ["local\u{1F}aaaaaaaaaaa"])?[0].int == 1_000_000)
         #expect(try db.queryOne("SELECT changed_at FROM sync_index WHERE entity='setting'")?[0].int == 1)
-        // 19 triggers + the uid trigger.
-        #expect(try db.queryOne("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'")?[0].int == 20)
+        // All v2 sync triggers + the two uid triggers (playlists_uid, playlist_folders_uid).
+        #expect(try db.queryOne("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'")?[0].int == Int64(SyncSchema.specs().count + 2))
         // Second open changes nothing.
         try Schema.migrate(db)
         #expect(try db.queryOne("SELECT COUNT(*) FROM sync_index")?[0].int == 7)

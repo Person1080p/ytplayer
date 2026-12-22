@@ -11,7 +11,7 @@ struct CredentialSync: Sendable {
     let client: SyncClient
     let changes: ChangeBroadcaster
 
-    static let services = ["plex", "lastfm", "jellyfin"]
+    static let services = ["plex", "lastfm", "jellyfin", "listenbrainz", "librefm", "customScrobble"]
 
     /// The gate of §6.3; nil = allowed.
     static func gate(settings: ServerSettings, info: SyncInfo, base: String) -> SyncStatus.CredentialState? {
@@ -82,7 +82,7 @@ struct CredentialSync: Sendable {
                 if let u = kv.string(SettingsKey.lastfmUsername), !u.isEmpty { o["username"] = .string(u) }
             }
             return .object(o)
-        default:
+        case "jellyfin":
             let url = kv.string(SettingsKey.jellyfinURL), tok = secrets.secret(SecretKey.jellyfinToken)
             guard has(url), has(tok) else { return nil }
             var o: [String: JSONValue] = ["url": .string(url!), "token": .string(tok!)]
@@ -91,6 +91,26 @@ struct CredentialSync: Sendable {
                 if let v = kv.string(setting), !v.isEmpty { o[key] = .string(v) }
             }
             return .object(o)
+        case "listenbrainz":
+            let tok = secrets.secret(SecretKey.listenbrainzToken)
+            guard has(tok) else { return nil }
+            var o: [String: JSONValue] = ["token": .string(tok!)]
+            if let u = kv.string(SettingsKey.listenbrainzUsername), !u.isEmpty { o["username"] = .string(u) }
+            return .object(o)
+        case "librefm":
+            let sk = secrets.secret(SecretKey.librefmSessionKey)
+            guard has(sk) else { return nil }
+            var o: [String: JSONValue] = ["sessionKey": .string(sk!)]
+            if let u = kv.string(SettingsKey.librefmUsername), !u.isEmpty { o["username"] = .string(u) }
+            return .object(o)
+        case "customScrobble":
+            let url = kv.string(SettingsKey.customScrobbleURL), tok = secrets.secret(SecretKey.customScrobbleToken)
+            guard has(url), has(tok) else { return nil }
+            var o: [String: JSONValue] = ["url": .string(url!), "token": .string(tok!)]
+            if let u = kv.string(SettingsKey.customScrobbleUsername), !u.isEmpty { o["username"] = .string(u) }
+            return .object(o)
+        default:
+            return nil
         }
     }
 
@@ -126,7 +146,7 @@ struct CredentialSync: Sendable {
                 secrets.setSecret(SecretKey.lastfmSessionKey, nil)
             }
             changes.publish(.lastfm)
-        default:
+        case "jellyfin":
             if let url = str(b, "url") { kv.set(SettingsKey.jellyfinURL, url) }
             secrets.setSecret(SecretKey.jellyfinToken, str(b, "token"))
             for (key, setting) in [("userId", SettingsKey.jellyfinUserId), ("user", SettingsKey.jellyfinUser),
@@ -134,6 +154,25 @@ struct CredentialSync: Sendable {
                 if let v = str(b, key) { kv.set(setting, v) }
             }
             changes.publish(.jellyfin)
+        case "listenbrainz":
+            if let tok = str(b, "token") {
+                secrets.setSecret(SecretKey.listenbrainzToken, tok)
+                kv.set(SettingsKey.listenbrainzUsername, str(b, "username"))
+            }
+            changes.publish(.lastfm)
+        case "librefm":
+            if let sk = str(b, "sessionKey") {
+                secrets.setSecret(SecretKey.librefmSessionKey, sk)
+                kv.set(SettingsKey.librefmUsername, str(b, "username"))
+            }
+            changes.publish(.lastfm)
+        case "customScrobble":
+            if let url = str(b, "url") { kv.set(SettingsKey.customScrobbleURL, url) }
+            if let tok = str(b, "token") { secrets.setSecret(SecretKey.customScrobbleToken, tok) }
+            kv.set(SettingsKey.customScrobbleUsername, str(b, "username"))
+            changes.publish(.lastfm)
+        default:
+            break
         }
     }
 }

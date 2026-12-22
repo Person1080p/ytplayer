@@ -77,7 +77,7 @@ final class AppEnvironment {
         BackgroundCacheTransfer.shared.configure(inbox: inbox)
         sync = SyncService(store: store, settings: store.settings, secrets: secrets, http: http, clock: clock, random: random,
                            changes: changes, cache: audioCache, transfer: BackgroundCacheTransfer.shared, network: syncNetwork,
-                           inboxDirectory: inbox)
+                           inboxDirectory: inbox, baseDirectory: paths.base)
     }
 
     /// Launch sequence (spec-ui 1.8): restore queue paused, profile, liked ids, status; catch-up jobs.

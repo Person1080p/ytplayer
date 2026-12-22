@@ -35,12 +35,21 @@ struct PlaylistCoverView: View {
             customImage = nil
             return
         }
-        let url = Self.resolveURL(path)
-        if let data = try? Data(contentsOf: url), let img = UIImage(data: data) {
+        if let img = Self.loadImage(from: path) {
             customImage = img
         } else {
             customImage = nil
         }
+    }
+
+    static func loadImage(from path: String) -> UIImage? {
+        if path.hasPrefix("data:image/"), let range = path.range(of: ";base64,"),
+           let data = Data(base64Encoded: String(path[range.upperBound...]), options: .ignoreUnknownCharacters) {
+            return UIImage(data: data)
+        }
+        let url = resolveURL(path)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return UIImage(data: data)
     }
 
     static func resolveURL(_ path: String) -> URL {
@@ -235,8 +244,7 @@ struct PlaylistEditSheet: View {
         existingCoverPath = meta.customCoverPath
         folders = org.folders()
         if let path = meta.customCoverPath, !path.isEmpty,
-           let data = try? Data(contentsOf: PlaylistCoverView.resolveURL(path)),
-           let img = UIImage(data: data) {
+           let img = PlaylistCoverView.loadImage(from: path) {
             previewImage = img
         }
     }

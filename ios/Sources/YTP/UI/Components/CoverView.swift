@@ -76,13 +76,19 @@ struct CoverView: View {
     /// current image then). An upgrade always cross-fades.
     @discardableResult
     private func show(_ source: String, upgrade: Bool = false) async -> Bool {
-        let url: URL?
-        if source.hasPrefix("http://") || source.hasPrefix("https://") {
-            url = URL(string: source)
+        let img: UIImage?
+        if source.hasPrefix("data:image/"), let range = source.range(of: ";base64,"),
+           let data = Data(base64Encoded: String(source[range.upperBound...]), options: .ignoreUnknownCharacters) {
+            img = UIImage(data: data)
         } else {
-            url = await AppEnvironment.shared.data.artwork.url(for: source)
+            let url: URL?
+            if source.hasPrefix("http://") || source.hasPrefix("https://") {
+                url = URL(string: source)
+            } else {
+                url = await AppEnvironment.shared.data.artwork.url(for: source)
+            }
+            img = if let url { await ImageCache.shared.image(for: url) } else { nil }
         }
-        let img: UIImage? = if let url { await ImageCache.shared.image(for: url) } else { nil }
         guard !Task.isCancelled else { return false }
         guard let img else { if !upgrade { image = nil }; return false }
         guard img !== image else { return true }

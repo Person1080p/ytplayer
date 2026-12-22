@@ -22,7 +22,7 @@ use crate::db::Db;
 pub const PROTOCOL: u32 = 1;
 
 /// The settings that are shared between devices (SYNC.md §2.4).
-pub const ALLOWED_SETTINGS: [&str; 8] = [
+pub const ALLOWED_SETTINGS: [&str; 26] = [
     "prefs.scrobble",
     "prefs.report_youtube",
     "prefs.love_on_lastfm",
@@ -31,6 +31,24 @@ pub const ALLOWED_SETTINGS: [&str; 8] = [
     "prefs.sources",
     "prefs.deezer",
     "deezer.user_id",
+    "prefs.artwork_sources",
+    "scrobble.target.lastfm.playlists",
+    "scrobble.target.lastfm.recommendations",
+    "scrobble.target.listenbrainz.enabled",
+    "scrobble.target.listenbrainz.love",
+    "scrobble.target.listenbrainz.sync_mode",
+    "scrobble.target.listenbrainz.playlists",
+    "scrobble.target.listenbrainz.recommendations",
+    "scrobble.target.librefm.enabled",
+    "scrobble.target.librefm.love",
+    "scrobble.target.librefm.sync_mode",
+    "scrobble.target.librefm.playlists",
+    "scrobble.target.librefm.recommendations",
+    "scrobble.target.custom.enabled",
+    "scrobble.target.custom.love",
+    "scrobble.target.custom.sync_mode",
+    "scrobble.target.custom.playlists",
+    "scrobble.target.custom.recommendations",
 ];
 
 pub const SERVER_ID_KEY: &str = "sync.server_id";
@@ -88,10 +106,116 @@ fn backfill_sql() -> String {
            SELECT 'history', profile || char(31) || video_id || char(31) || played_at, 0, played_at * 1000, 0 FROM history;
          INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
            SELECT 'setting', key, 0, 1, 0 FROM settings WHERE key IN {allow};
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'playlist_folder', uid, 0, MAX(created_at * 1000, 1), 0 FROM playlist_folders WHERE uid IS NOT NULL;
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'pin', kind || char(31) || COALESCE((SELECT uid FROM playlists WHERE CAST(id AS TEXT) = pinned_items.item_id AND pinned_items.kind = 'playlist'), item_id), 0, MAX(pinned_at * 1000, 1), 0 FROM pinned_items;
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'content_filter', kind || char(31) || target, 0, MAX(created_at * 1000, 1), 0 FROM content_filters;
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'followed_artist', COALESCE(NULLIF(artist_key, ''), lower(trim(name))), 0, MAX(followed_at * 1000, 1), 0 FROM followed_artists WHERE trim(name) <> '';
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'new_release', id, 0, MAX(discovered_at * 1000, 1), 0 FROM new_releases;
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'search_history', query, 0, MAX(searched_at * 1000, 1), 0 FROM search_history;
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'artwork_override', video_id, 0, MAX(updated_at * 1000, 1), 0 FROM artwork_overrides;
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'scrobble_playlist', id, 0, MAX(MAX(synced_at, added_at) * 1000, 1), 0 FROM scrobble_playlists;
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'video_override', video_id, 0, MAX(at * 1000, 1), 0 FROM video_overrides;
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'plex_match', video_id, 0, MAX(checked_at * 1000, 1), 0 FROM plex_matches WHERE manual = 1;
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'source_match', source || char(31) || video_id, 0, MAX(checked_at * 1000, 1), 0 FROM source_matches WHERE manual = 1;
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'missing_audio', video_id, 0, MAX(at * 1000, 1), 0 FROM missing_audio;
          UPDATE sync_index SET seq = rowid;
          UPDATE sync_counter SET seq = (SELECT COALESCE(MAX(seq), 0) FROM sync_index) WHERE id = 1;",
         allow = triggers::allow_list()
     )
+}
+
+/// Incremental idempotent backfill when upgrading from trigger version < 2:
+/// inserts newly synced entities & newly allowlisted settings with freshly incremented `seq`
+/// and `changed_at = now_ms()`, and bumps existing playlists that carry `playlist_meta`.
+fn backfill_v2(tx: &Connection, ts_ms: i64) -> rusqlite::Result<()> {
+    let ts_ms = ts_ms.max(1);
+    let allow = triggers::allow_list();
+    let sql = format!(
+        "INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'setting', key, 0, {ts_ms}, 0 FROM settings WHERE key IN {allow};
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'playlist_folder', uid, 0, {ts_ms}, 0 FROM playlist_folders WHERE uid IS NOT NULL;
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'pin', kind || char(31) || COALESCE((SELECT uid FROM playlists WHERE CAST(id AS TEXT) = pinned_items.item_id AND pinned_items.kind = 'playlist'), item_id), 0, {ts_ms}, 0 FROM pinned_items;
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'content_filter', kind || char(31) || target, 0, {ts_ms}, 0 FROM content_filters;
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'followed_artist', COALESCE(NULLIF(artist_key, ''), lower(trim(name))), 0, {ts_ms}, 0 FROM followed_artists WHERE trim(name) <> '';
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'new_release', id, 0, {ts_ms}, 0 FROM new_releases;
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'search_history', query, 0, {ts_ms}, 0 FROM search_history;
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'artwork_override', video_id, 0, {ts_ms}, 0 FROM artwork_overrides;
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'scrobble_playlist', id, 0, {ts_ms}, 0 FROM scrobble_playlists;
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'video_override', video_id, 0, {ts_ms}, 0 FROM video_overrides;
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'plex_match', video_id, 0, {ts_ms}, 0 FROM plex_matches WHERE manual = 1;
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'source_match', source || char(31) || video_id, 0, {ts_ms}, 0 FROM source_matches WHERE manual = 1;
+         INSERT OR IGNORE INTO sync_index(entity, key, seq, changed_at, deleted)
+           SELECT 'missing_audio', video_id, 0, {ts_ms}, 0 FROM missing_audio;"
+    );
+    tx.execute_batch(&sql)?;
+
+    let base: i64 = tx.query_row("SELECT seq FROM sync_counter WHERE id=1", [], |r| r.get(0))?;
+    let mut next_seq = base;
+
+    let added_rowids: Vec<i64> = {
+        let mut stmt = tx.prepare("SELECT rowid FROM sync_index WHERE seq = 0 ORDER BY rowid")?;
+        let rows = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    if !added_rowids.is_empty() {
+        let mut upd = tx.prepare("UPDATE sync_index SET seq = ?1 WHERE rowid = ?2")?;
+        for rid in added_rowids {
+            next_seq += 1;
+            upd.execute(params![next_seq, rid])?;
+        }
+    }
+
+    // Re-emit playlists that already carry playlist_meta so iOS receives their folder/description/cover/pin.
+    let meta_uids: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT p.uid FROM playlists p JOIN playlist_meta m ON m.playlist_id = p.id WHERE p.uid IS NOT NULL ORDER BY p.id",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    if !meta_uids.is_empty() {
+        let mut upd = tx.prepare(
+            "INSERT INTO sync_index(entity, key, seq, changed_at, deleted, origin)
+             VALUES('playlist', ?1, ?2, ?3, 0, '')
+             ON CONFLICT(entity, key) DO UPDATE SET
+               seq = excluded.seq,
+               changed_at = MAX(excluded.changed_at, sync_index.changed_at + 1),
+               deleted = 0,
+               origin = ''",
+        )?;
+        for uid in meta_uids {
+            next_seq += 1;
+            upd.execute(params![uid, next_seq, ts_ms])?;
+        }
+    }
+
+    if next_seq > base {
+        tx.execute("UPDATE sync_counter SET seq = ?1 WHERE id = 1", [next_seq])?;
+    }
+    Ok(())
 }
 
 /// Create the change-tracking tables, the playlist ids, the triggers and the server id. Additive,
@@ -110,18 +234,53 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
          CREATE INDEX IF NOT EXISTS history_key ON history(profile, video_id, played_at);",
     )?;
 
+    // playlist_folders.uid
+    let has_folder_uid = tx.prepare("SELECT 1 FROM pragma_table_info('playlist_folders') WHERE name='uid'")?.exists([])?;
+    if !has_folder_uid {
+        tx.execute_batch("ALTER TABLE playlist_folders ADD COLUMN uid TEXT;")?;
+    }
+    tx.execute_batch(
+        "UPDATE playlist_folders SET uid = lower(hex(randomblob(16))) WHERE uid IS NULL;
+         CREATE UNIQUE INDEX IF NOT EXISTS playlist_folders_uid ON playlist_folders(uid);",
+    )?;
+
+    // playlist_meta.pinned & pinned_at
+    let has_meta_pinned = tx.prepare("SELECT 1 FROM pragma_table_info('playlist_meta') WHERE name='pinned'")?.exists([])?;
+    if !has_meta_pinned {
+        tx.execute_batch("ALTER TABLE playlist_meta ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    let has_meta_pinned_at = tx.prepare("SELECT 1 FROM pragma_table_info('playlist_meta') WHERE name='pinned_at'")?.exists([])?;
+    if !has_meta_pinned_at {
+        tx.execute_batch("ALTER TABLE playlist_meta ADD COLUMN pinned_at INTEGER NOT NULL DEFAULT 0;")?;
+    }
+
+    // followed_artists.artist_key
+    let has_artist_key = tx.prepare("SELECT 1 FROM pragma_table_info('followed_artists') WHERE name='artist_key'")?.exists([])?;
+    if !has_artist_key {
+        tx.execute_batch("ALTER TABLE followed_artists ADD COLUMN artist_key TEXT;")?;
+    }
+    tx.execute_batch(
+        "UPDATE followed_artists SET artist_key = lower(trim(name)) WHERE artist_key IS NULL OR artist_key = '';
+         CREATE INDEX IF NOT EXISTS followed_artists_key ON followed_artists(artist_key);",
+    )?;
+
     // First run: record what is already there (before the triggers exist, so no noise).
     let (seq, rows): (i64, i64) = tx.query_row(
         "SELECT (SELECT seq FROM sync_counter WHERE id=1), (SELECT COUNT(*) FROM sync_index)",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    if seq == 0 && rows == 0 {
+    let fresh = seq == 0 && rows == 0;
+    if fresh {
         tx.execute_batch(&backfill_sql())?;
     }
 
     let have: Option<String> =
         tx.query_row("SELECT value FROM settings WHERE key=?1", [triggers::VERSION_KEY], |r| r.get(0)).optional()?;
+    let have_ver: u32 = have.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0);
+    if !fresh && have_ver < 2 {
+        backfill_v2(&tx, now_ms())?;
+    }
     if have.as_deref() != Some(triggers::VERSION) {
         tx.execute_batch(&triggers::drop_sql())?;
         tx.execute_batch(&triggers::create_sql())?;

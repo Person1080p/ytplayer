@@ -24,7 +24,8 @@ final class FakeSyncServer: HTTPTransport, @unchecked Sendable {
     var failNextCredentialCalls = 0
 
     init(token: String? = nil, skewMs: Int64 = 0) throws {
-        db = try ServerSchemaFixture.open(path: nil)
+        db = try SQLiteDatabase(path: nil)
+        try db.executeScript(Schema.v1)
         self.token = token
         self.skewMs = skewMs
         codec = EntityCodec(db: db, mapThumbnails: false)
@@ -162,8 +163,9 @@ final class FakeSyncServer: HTTPTransport, @unchecked Sendable {
         }
         do {
             try db.transaction {
+                try db.execute("UPDATE sync_counter SET muted = 1 WHERE id = 1")
                 _ = try codec.apply(c, now: Int(nowMs / 1000))
-                try db.execute("UPDATE sync_counter SET seq = seq + 1 WHERE id = 1")
+                try db.execute("UPDATE sync_counter SET muted = 0, seq = seq + 1 WHERE id = 1")
                 try db.execute("""
                     INSERT INTO sync_index(entity,key,seq,changed_at,deleted,origin)
                     VALUES(?1,?2,(SELECT seq FROM sync_counter WHERE id=1),?3,?4,?5)
@@ -191,7 +193,9 @@ final class FakeSyncServer: HTTPTransport, @unchecked Sendable {
     }
 
     private func credentialsGet() -> HTTPResponse {
-        json(["plex": credentialsStore["plex"] ?? .null, "lastfm": credentialsStore["lastfm"] ?? .null, "jellyfin": credentialsStore["jellyfin"] ?? .null])
+        var out: [String: JSONValue] = [:]
+        for s in CredentialSync.services { out[s] = credentialsStore[s] ?? .null }
+        return json(.object(out))
     }
 
     var lastfmEnvKey: String?
@@ -199,7 +203,7 @@ final class FakeSyncServer: HTTPTransport, @unchecked Sendable {
     private func credentialsPut(_ r: HTTPRequest) throws -> HTTPResponse {
         guard let body = try? JSONValue.parse(r.body ?? Data()) else { return error(400, "invalid") }
         var out: [String: JSONValue] = [:]
-        for s in ["plex", "lastfm", "jellyfin"] {
+        for s in CredentialSync.services {
             guard let block = body[s], !block.isNull else { out[s] = .null; continue }
             if has(s) { out[s] = "exists"; continue }
             if s == "lastfm", let env = lastfmEnvKey, block["apiKey"]?.stringValue != env { out[s] = "key_mismatch"; continue }

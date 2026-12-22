@@ -117,17 +117,164 @@ pub fn display_name(id: &str) -> &'static str {
     }
 }
 
+fn parse_bool_setting(v: &str) -> Option<bool> {
+    match v {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
 pub async fn load_configs(db: &Db) -> HashMap<String, TargetConfig> {
-    db.get_setting(TARGETS_KEY)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    db.call(|c| {
+        let mut stmt = c.prepare(
+            "SELECT key, value FROM settings
+             WHERE key = ?1
+                OR key IN ('prefs.scrobble', 'prefs.love_on_lastfm', 'prefs.lastfm_sync_mode')
+                OR key LIKE 'scrobble.target.%'",
+        )?;
+        let rows = stmt.query_map([TARGETS_KEY], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut kv: HashMap<String, String> = HashMap::new();
+        for row in rows.flatten() {
+            kv.insert(row.0, row.1);
+        }
+
+        let mut map: HashMap<String, TargetConfig> = kv
+            .get(TARGETS_KEY)
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+
+        // Overlay Last.fm synced feature toggles.
+        let lfm_scrobble = kv.get("prefs.scrobble").and_then(|v| parse_bool_setting(v));
+        let lfm_love = kv.get("prefs.love_on_lastfm").and_then(|v| parse_bool_setting(v));
+        let lfm_sync = kv.get("prefs.lastfm_sync_mode").map(|v| v != "off");
+        let lfm_playlists = kv.get("scrobble.target.lastfm.playlists").and_then(|v| parse_bool_setting(v));
+        let lfm_recs = kv.get("scrobble.target.lastfm.recommendations").and_then(|v| parse_bool_setting(v));
+        if map.contains_key("lastfm")
+            || lfm_scrobble.is_some()
+            || lfm_love.is_some()
+            || lfm_sync.is_some()
+            || lfm_playlists.is_some()
+            || lfm_recs.is_some()
+        {
+            let entry = map.entry("lastfm".to_string()).or_insert_with(|| TargetConfig {
+                features: TargetFeatures {
+                    scrobble: true,
+                    love: true,
+                    loves_sync: false,
+                    playlists: true,
+                    recommendations: true,
+                },
+                ..Default::default()
+            });
+            if let Some(v) = lfm_scrobble {
+                entry.features.scrobble = v;
+            }
+            if let Some(v) = lfm_love {
+                entry.features.love = v;
+            }
+            if let Some(v) = lfm_sync {
+                entry.features.loves_sync = v;
+            }
+            if let Some(v) = lfm_playlists {
+                entry.features.playlists = v;
+            }
+            if let Some(v) = lfm_recs {
+                entry.features.recommendations = v;
+            }
+        }
+
+        // Overlay ListenBrainz, Libre.fm, and Custom synced feature toggles.
+        for id in ["listenbrainz", "librefm", "custom"] {
+            let enabled = kv.get(&format!("scrobble.target.{id}.enabled")).and_then(|v| parse_bool_setting(v));
+            let love = kv.get(&format!("scrobble.target.{id}.love")).and_then(|v| parse_bool_setting(v));
+            let sync_mode = kv.get(&format!("scrobble.target.{id}.sync_mode")).map(|v| v != "off");
+            let playlists = kv.get(&format!("scrobble.target.{id}.playlists")).and_then(|v| parse_bool_setting(v));
+            let recs = kv.get(&format!("scrobble.target.{id}.recommendations")).and_then(|v| parse_bool_setting(v));
+            if map.contains_key(id)
+                || enabled.is_some()
+                || love.is_some()
+                || sync_mode.is_some()
+                || playlists.is_some()
+                || recs.is_some()
+            {
+                let entry = map.entry(id.to_string()).or_default();
+                if let Some(v) = enabled {
+                    entry.features.scrobble = v;
+                }
+                if let Some(v) = love {
+                    entry.features.love = v;
+                }
+                if let Some(v) = sync_mode {
+                    entry.features.loves_sync = v;
+                }
+                if let Some(v) = playlists {
+                    entry.features.playlists = v;
+                }
+                if let Some(v) = recs {
+                    entry.features.recommendations = v;
+                }
+            }
+        }
+
+        Ok(map)
+    })
+    .await
+    .unwrap_or_default()
 }
 
 pub async fn save_configs(db: &Db, map: &HashMap<String, TargetConfig>) -> anyhow::Result<()> {
-    db.set_setting(TARGETS_KEY, &serde_json::to_string(map)?).await
+    let raw = serde_json::to_string(map)?;
+    let map = map.clone();
+    db.call(move |c| {
+        let tx = c.transaction()?;
+        let upsert = |tx: &rusqlite::Transaction, k: &str, v: &str| -> rusqlite::Result<()> {
+            tx.execute(
+                "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![k, v],
+            )?;
+            Ok(())
+        };
+        let resolve_sync_mode = |tx: &rusqlite::Transaction, key: &str, on: bool| -> rusqlite::Result<String> {
+            if !on {
+                return Ok("off".to_string());
+            }
+            let cur: Option<String> = tx
+                .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0))
+                .ok();
+            match cur.as_deref() {
+                Some(m @ ("pull" | "both")) => Ok(m.to_string()),
+                _ => Ok("both".to_string()),
+            }
+        };
+
+        upsert(&tx, TARGETS_KEY, &raw)?;
+        for (id, cfg) in &map {
+            let b = |v: bool| if v { "1" } else { "0" };
+            match id.as_str() {
+                "lastfm" => {
+                    upsert(&tx, "prefs.scrobble", b(cfg.features.scrobble))?;
+                    upsert(&tx, "prefs.love_on_lastfm", b(cfg.features.love))?;
+                    let mode = resolve_sync_mode(&tx, "prefs.lastfm_sync_mode", cfg.features.loves_sync)?;
+                    upsert(&tx, "prefs.lastfm_sync_mode", &mode)?;
+                    upsert(&tx, "scrobble.target.lastfm.playlists", b(cfg.features.playlists))?;
+                    upsert(&tx, "scrobble.target.lastfm.recommendations", b(cfg.features.recommendations))?;
+                }
+                "listenbrainz" | "librefm" | "custom" => {
+                    upsert(&tx, &format!("scrobble.target.{id}.enabled"), b(cfg.features.scrobble))?;
+                    upsert(&tx, &format!("scrobble.target.{id}.love"), b(cfg.features.love))?;
+                    let mode_key = format!("scrobble.target.{id}.sync_mode");
+                    let mode = resolve_sync_mode(&tx, &mode_key, cfg.features.loves_sync)?;
+                    upsert(&tx, &mode_key, &mode)?;
+                    upsert(&tx, &format!("scrobble.target.{id}.playlists"), b(cfg.features.playlists))?;
+                    upsert(&tx, &format!("scrobble.target.{id}.recommendations"), b(cfg.features.recommendations))?;
+                }
+                _ => {}
+            }
+        }
+        tx.commit()
+    })
+    .await
 }
 
 pub async fn target_statuses(st: &AppState) -> Vec<TargetStatus> {

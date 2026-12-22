@@ -83,8 +83,7 @@ public struct ArtworkSourcePref: Hashable, Codable, Sendable {
 }
 
 public enum ArtworkSources {
-    /// Device-only: not in `SettingsKey.syncedSettingsKeys` (the server doesn't know the key, and the covers depend on
-    /// each device's Plex / Last.fm setup).
+    /// Synced across devices via `SettingsKey.syncedSettingsKeys`.
     public static let settingsKey = "prefs.artwork_sources"
     public static let defaultOrder: [ArtworkSourceID] = [.plex, .itunes, .deezer, .coverart, .lastfm, .youtube]
 

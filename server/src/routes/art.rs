@@ -46,7 +46,34 @@ const ALLOWED_HOSTS: &[&str] = &[
 ];
 pub const DEFAULT_SOURCES: &[&str] = &["plex", "itunes", "deezer", "musicbrainz", "lastfm"];
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtworkSourceEntry {
+    pub id: String,
+    pub on: bool,
+}
+
 pub async fn enabled_sources(db: &Db) -> Vec<String> {
+    if let Ok(Some(raw)) = db.get_setting("prefs.artwork_sources").await {
+        if let Ok(entries) = serde_json::from_str::<Vec<ArtworkSourceEntry>>(&raw) {
+            let mut out = Vec::new();
+            for e in entries {
+                if e.id == "youtube" {
+                    break;
+                }
+                if !e.on {
+                    continue;
+                }
+                let mapped = match e.id.as_str() {
+                    "coverart" => "musicbrainz",
+                    other => other,
+                };
+                if DEFAULT_SOURCES.contains(&mapped) && !out.iter().any(|x| x == mapped) {
+                    out.push(mapped.to_string());
+                }
+            }
+            return out;
+        }
+    }
     if let Ok(Some(raw)) = db.get_setting("prefs.artworkSources").await {
         if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
             return list;

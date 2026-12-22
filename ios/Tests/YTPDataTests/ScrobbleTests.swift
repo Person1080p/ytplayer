@@ -258,7 +258,13 @@ import YTPCore
 
     @Test func secretKeysAreBackedUpOptIn() {
         for k in [SecretKey.listenbrainzToken, SecretKey.librefmSessionKey, SecretKey.customScrobbleToken] { #expect(SecretKey.all.contains(k)) }
-        #expect(!SettingsKey.syncedSettingsKeys.contains { $0.hasPrefix("scrobble.") })
+        // Secret/credential/state keys never sync via the plain settings allowlist; only per-target preference toggles do.
+        for k in [SecretKey.listenbrainzToken, SecretKey.librefmSessionKey, SecretKey.customScrobbleToken,
+                  SettingsKey.listenbrainzUsername, SettingsKey.librefmUsername, SettingsKey.customScrobbleURL,
+                  SettingsKey.customScrobbleUsername, SettingsKey.scrobbleSyncLastRun("listenbrainz")] {
+            #expect(!SettingsKey.syncedSettingsKeys.contains(k))
+        }
+        #expect(SettingsKey.syncedSettingsKeys.contains(SettingsKey.scrobbleTargetEnabled("listenbrainz")))
     }
 
     @Test func perServiceTogglesControlLovesSyncPlaylistsAndRecommendations() throws {

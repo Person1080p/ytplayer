@@ -39,7 +39,7 @@ pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/sync/info", get(info))
         .route("/sync/changes", get(changes))
-        .route("/sync/push", axum::routing::post(push).layer(DefaultBodyLimit::max(16 * 1024 * 1024)))
+        .route("/sync/push", axum::routing::post(push).layer(DefaultBodyLimit::max(32 * 1024 * 1024)))
         .route("/sync/credentials", get(credentials_get).put(credentials_put))
         .route("/sync/cache", get(cache_list))
         .route(
@@ -201,6 +201,8 @@ async fn push(State(st): State<SharedState>, headers: HeaderMap, body: Bytes) ->
         if r.status == "applied" && ch.entity == "setting" && ch.key == "prefs.import_pace" {
             let pace = super::settings::import_pace(&st).await;
             st.yt.set_pace(&pace);
+        } else if r.status == "applied" && ch.entity == "missing_audio" {
+            crate::services::missing::sync_cache(&ch.key, !ch.deleted);
         }
     }
     Ok(Json(json!({ "serverTimeMs": sync::now_ms(), "results": results })))

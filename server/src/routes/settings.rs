@@ -261,6 +261,24 @@ pub async fn set_prefs(State(st): State<SharedState>, Json(p): Json<Prefs>) -> A
             .collect();
         let raw = serde_json::to_string(&clean).map_err(|e| AppError::Other(e.into()))?;
         st.db.set_setting("prefs.artworkSources", &raw).await?;
+
+        let mut canonical: Vec<crate::routes::art::ArtworkSourceEntry> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for s in &clean {
+            let id = if s == "musicbrainz" { "coverart" } else { s.as_str() };
+            if seen.insert(id.to_string()) {
+                canonical.push(crate::routes::art::ArtworkSourceEntry { id: id.to_string(), on: true });
+            }
+        }
+        for &s in crate::routes::art::DEFAULT_SOURCES {
+            let id = if s == "musicbrainz" { "coverart" } else { s };
+            if seen.insert(id.to_string()) {
+                canonical.push(crate::routes::art::ArtworkSourceEntry { id: id.to_string(), on: false });
+            }
+        }
+        canonical.push(crate::routes::art::ArtworkSourceEntry { id: "youtube".to_string(), on: true });
+        let canonical_raw = serde_json::to_string(&canonical).map_err(|e| AppError::Other(e.into()))?;
+        st.db.set_setting("prefs.artwork_sources", &canonical_raw).await?;
     }
     Ok(Json(load_prefs(&st).await))
 }

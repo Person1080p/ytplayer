@@ -60,7 +60,7 @@ public enum SettingsKey {
     public static let lastfmUsername = "lastfm.username"
     public static let lastfmSyncLastRun = "lastfm.sync_last_run"
 
-    // Extra scrobble targets (non-secret; the tokens are in SecretKey). None of these is synced.
+    // Extra scrobble targets (non-secret; the tokens are in SecretKey). Per-target preference toggles sync via syncedSettingsKeys.
     public static func scrobbleTargetEnabled(_ id: String) -> String { "scrobble.target.\(id).enabled" }
     /// Per-service feature toggles & sync state. Last.fm maps to the existing synced `prefs.*` / `lastfm.*` keys.
     public static func scrobbleLoveEnabled(_ id: String) -> String { id == "lastfm" ? loveOnLastfm : "scrobble.target.\(id).love" }
@@ -111,5 +111,16 @@ public enum SettingsKey {
     public static let syncedSettingsKeys: [String] = [
         "prefs.scrobble", "prefs.report_youtube", "prefs.love_on_lastfm", "prefs.lastfm_sync_mode",
         "prefs.import_pace", "prefs.sources", "prefs.deezer", "deezer.user_id",
+        "prefs.artwork_sources",
+        "scrobble.target.lastfm.playlists", "scrobble.target.lastfm.recommendations",
+        "scrobble.target.listenbrainz.enabled", "scrobble.target.listenbrainz.love",
+        "scrobble.target.listenbrainz.sync_mode", "scrobble.target.listenbrainz.playlists",
+        "scrobble.target.listenbrainz.recommendations",
+        "scrobble.target.librefm.enabled", "scrobble.target.librefm.love",
+        "scrobble.target.librefm.sync_mode", "scrobble.target.librefm.playlists",
+        "scrobble.target.librefm.recommendations",
+        "scrobble.target.custom.enabled", "scrobble.target.custom.love",
+        "scrobble.target.custom.sync_mode", "scrobble.target.custom.playlists",
+        "scrobble.target.custom.recommendations",
     ]
 }

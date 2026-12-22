@@ -50,8 +50,38 @@ pub struct Jellyfin {
     pub device_id: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Default, PartialEq, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ListenBrainzCred {
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Default, PartialEq, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct LibreFmCred {
+    #[serde(default)]
+    pub session_key: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Default, PartialEq, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomScrobbleCred {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+}
+
 /// Body of GET (and PUT) `/api/sync/credentials`. A service is None when not connected.
 #[derive(Serialize, Deserialize, Debug, Default, PartialEq, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct Credentials {
     #[serde(default)]
     pub plex: Option<Plex>,
@@ -59,14 +89,25 @@ pub struct Credentials {
     pub lastfm: Option<Lastfm>,
     #[serde(default)]
     pub jellyfin: Option<Jellyfin>,
+    #[serde(default)]
+    pub listenbrainz: Option<ListenBrainzCred>,
+    #[serde(default)]
+    pub librefm: Option<LibreFmCred>,
+    #[serde(default, rename = "customScrobble")]
+    pub custom_scrobble: Option<CustomScrobbleCred>,
 }
 
 /// Answer of PUT: per service "stored", "exists", "key_mismatch" or null (not sent).
 #[derive(Serialize, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct StoreResult {
     pub plex: Option<&'static str>,
     pub lastfm: Option<&'static str>,
     pub jellyfin: Option<&'static str>,
+    pub listenbrainz: Option<&'static str>,
+    pub librefm: Option<&'static str>,
+    #[serde(rename = "customScrobble")]
+    pub custom_scrobble: Option<&'static str>,
 }
 
 async fn settings(st: &AppState, keys: &[&str]) -> anyhow::Result<HashMap<String, String>> {
@@ -134,7 +175,27 @@ pub async fn gather(st: &AppState) -> anyhow::Result<Credentials> {
         username: session_key.as_ref().and_then(|_| get("lastfm.username")),
         session_key,
     });
-    Ok(Credentials { plex: plex_connected(&plex).then_some(plex), lastfm, jellyfin: jellyfin_connected(&jf).then_some(jf) })
+    let scrobble_cfgs = crate::services::scrobble::load_configs(&st.db).await;
+    let listenbrainz = scrobble_cfgs
+        .get("listenbrainz")
+        .filter(|c| c.connected && c.token.as_deref().is_some_and(|t| !t.is_empty()))
+        .map(|c| ListenBrainzCred { token: c.token.clone(), username: c.username.clone() });
+    let librefm = scrobble_cfgs
+        .get("librefm")
+        .filter(|c| c.connected && c.session_key.as_deref().is_some_and(|k| !k.is_empty()))
+        .map(|c| LibreFmCred { session_key: c.session_key.clone(), username: c.username.clone() });
+    let custom_scrobble = scrobble_cfgs
+        .get("custom")
+        .filter(|c| c.connected && c.endpoint.as_deref().is_some_and(|u| !u.is_empty()) && c.token.as_deref().is_some_and(|t| !t.is_empty()))
+        .map(|c| CustomScrobbleCred { url: c.endpoint.clone(), token: c.token.clone(), username: c.username.clone() });
+    Ok(Credentials {
+        plex: plex_connected(&plex).then_some(plex),
+        lastfm,
+        jellyfin: jellyfin_connected(&jf).then_some(jf),
+        listenbrainz,
+        librefm,
+        custom_scrobble,
+    })
 }
 
 /// Why a PUT body was refused (the whole request: nothing is stored).
@@ -180,6 +241,30 @@ fn validate(c: &Credentials, env_keys: bool) -> Result<(), Invalid> {
         }
         if !env_keys && (l.api_key.is_none() || l.api_secret.is_none()) {
             return bad("lastfm needs apiKey and apiSecret");
+        }
+    }
+    if let Some(lb) = &c.listenbrainz {
+        if !token_ok(&lb.token) || !short_ok(&lb.username) {
+            return bad("invalid listenbrainz block");
+        }
+        if lb.token.is_none() {
+            return bad("listenbrainz needs a token");
+        }
+    }
+    if let Some(lf) = &c.librefm {
+        if !token_ok(&lf.session_key) || !short_ok(&lf.username) {
+            return bad("invalid librefm block");
+        }
+        if lf.session_key.is_none() {
+            return bad("librefm needs a sessionKey");
+        }
+    }
+    if let Some(cs) = &c.custom_scrobble {
+        if !url_ok(&cs.url) || !token_ok(&cs.token) || !short_ok(&cs.username) {
+            return bad("invalid customScrobble block");
+        }
+        if cs.url.is_none() || cs.token.is_none() {
+            return bad("customScrobble needs url and token");
         }
     }
     Ok(())
@@ -248,6 +333,56 @@ pub async fn store(st: &AppState, c: Credentials) -> anyhow::Result<Result<Store
             res.jellyfin = Some("stored");
         }
     }
+
+    let mut scrobble_cfgs = crate::services::scrobble::load_configs(&st.db).await;
+    let mut scrobble_dirty = false;
+    if let Some(lb) = &c.listenbrainz {
+        if have.listenbrainz.is_some() {
+            res.listenbrainz = Some("exists");
+        } else {
+            let entry = scrobble_cfgs.entry("listenbrainz".to_string()).or_default();
+            entry.connected = true;
+            entry.token = lb.token.clone();
+            if let Some(u) = &lb.username {
+                entry.username = Some(u.clone());
+            }
+            scrobble_dirty = true;
+            res.listenbrainz = Some("stored");
+        }
+    }
+    if let Some(lf) = &c.librefm {
+        if have.librefm.is_some() {
+            res.librefm = Some("exists");
+        } else {
+            let entry = scrobble_cfgs.entry("librefm".to_string()).or_default();
+            entry.connected = true;
+            entry.session_key = lf.session_key.clone();
+            if let Some(u) = &lf.username {
+                entry.username = Some(u.clone());
+            }
+            scrobble_dirty = true;
+            res.librefm = Some("stored");
+        }
+    }
+    if let Some(cs) = &c.custom_scrobble {
+        if have.custom_scrobble.is_some() {
+            res.custom_scrobble = Some("exists");
+        } else {
+            let entry = scrobble_cfgs.entry("custom".to_string()).or_default();
+            entry.connected = true;
+            entry.endpoint = cs.url.as_deref().map(|u| u.trim_end_matches('/').to_string());
+            entry.token = cs.token.clone();
+            if let Some(u) = &cs.username {
+                entry.username = Some(u.clone());
+            }
+            scrobble_dirty = true;
+            res.custom_scrobble = Some("stored");
+        }
+    }
+    if scrobble_dirty {
+        sets.push((crate::services::scrobble::TARGETS_KEY, serde_json::to_string(&scrobble_cfgs)?));
+    }
+
     if !sets.is_empty() {
         st.db
             .call(move |conn| {

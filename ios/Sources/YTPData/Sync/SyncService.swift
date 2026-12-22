@@ -46,7 +46,8 @@ public actor SyncService {
 
     public init(store: DataStore, settings: any KeyValueStore, secrets: any SecretStore, http: any HTTPTransport, clock: any Clock,
                 random: any RandomSource, changes: ChangeBroadcaster, cache: any AudioCacheSyncing, transfer: any CacheTransferring,
-                network: any NetworkConditions, inboxDirectory: URL? = nil, freeSpace: (any FreeSpaceProviding)? = nil) {
+                network: any NetworkConditions, inboxDirectory: URL? = nil, freeSpace: (any FreeSpaceProviding)? = nil,
+                baseDirectory: URL? = nil) {
         self.store = store; self.kv = settings; self.secrets = secrets; self.http = http; self.clock = clock; self.random = random
         self.changes = changes; self.cache = cache; self.transfer = transfer; self.network = network; self.inboxDirectory = inboxDirectory
         self.freeSpace = freeSpace ?? SystemFreeSpace()   // the app container: the same volume as the audio cache
@@ -54,7 +55,7 @@ public actor SyncService {
         self.settings = s
         monitor = ServerMonitor(settings: s, http: http, clock: clock, random: random, network: network)
         index = SyncStore(db: store.db)
-        codec = EntityCodec(db: store.db)
+        codec = EntityCodec(db: store.db, baseDirectory: baseDirectory)
     }
 
     // MARK: Public API
@@ -67,7 +68,9 @@ public actor SyncService {
         changeTask = Task { [weak self] in
             for await change in stream {
                 switch change {
-                case .liked, .playlists, .linkedPlaylists, .spotifyPlaylists, .history, .scrobbled, .prefs:
+                case .liked, .playlists, .linkedPlaylists, .spotifyPlaylists, .scrobblePlaylists,
+                     .history, .scrobbled, .prefs, .playlistMeta, .contentFilters,
+                     .followedArtists, .searchHistory, .artwork, .missing, .plex, .jellyfin, .lastfm:
                     await self?.localDataChanged()
                 default: break
                 }
@@ -285,14 +288,15 @@ public actor SyncService {
         }
 
         var touched = Set<String>()
-        try await pull(client: client, base: base, from: cursor, reconcile: reconcile, touched: &touched)
+        var touchedSettings = Set<String>()
+        try await pull(client: client, base: base, from: cursor, reconcile: reconcile, touched: &touched, touchedSettings: &touchedSettings)
         try await pushPending(client: client, base: base)
-        try await pull(client: client, base: base, from: kv.int(SettingsKey.syncCursor) ?? 0, reconcile: false, touched: &touched)
+        try await pull(client: client, base: base, from: kv.int(SettingsKey.syncCursor) ?? 0, reconcile: false, touched: &touched, touchedSettings: &touchedSettings)
 
         kv.set(SettingsKey.syncFirstDone, "1")
         kv.set(SettingsKey.syncLastSyncAt, String(clock.unixNow()))
         index.pruneTombstones(nowMs: Int64(clock.now().timeIntervalSince1970 * 1000) + (Int64(kv.string(SettingsKey.syncClockOffsetMs) ?? "") ?? 0))
-        publishChanges(touched)
+        publishChanges(touched, settings: touchedSettings)
         await publish()
 
         // Credentials (§6)
@@ -317,49 +321,101 @@ public actor SyncService {
         if out.moreToDownload, allowTransfers, foreground { rerun = true }
     }
 
-    private func publishChanges(_ entities: Set<String>) {
+    private func publishChanges(_ entities: Set<String>, settings touchedSettings: Set<String>) {
+        var publishedPlaylistMeta = false
+        var publishedArtwork = false
         for e in entities.sorted() {
             switch e {
             case "liked": changes.publish(.liked)
-            case "playlist": changes.publish(.playlists)
+            case "playlist":
+                changes.publish(.playlists)
+                if !publishedPlaylistMeta { publishedPlaylistMeta = true; changes.publish(.playlistMeta) }
+            case "playlist_folder", "pin":
+                if !publishedPlaylistMeta { publishedPlaylistMeta = true; changes.publish(.playlistMeta) }
             case "linked": changes.publish(.linkedPlaylists)
             case "spotify": changes.publish(.spotifyPlaylists)
+            case "scrobble_playlist": changes.publish(.scrobblePlaylists)
             case "history": changes.publish(.history)
-            case "setting": changes.publish(.prefs(SettingsManager(settings: kv, changes: changes).prefs()))
+            case "content_filter": changes.publish(.contentFilters)
+            case "followed_artist", "new_release": changes.publish(.followedArtists)
+            case "search_history": changes.publish(.searchHistory)
+            case "artwork_override":
+                if !publishedArtwork { publishedArtwork = true; changes.publish(.artwork(videoId: "")) }
+            case "plex_match": changes.publish(.plex)
+            case "source_match": changes.publish(.jellyfin)
+            case "missing_audio":
+                let rows = (try? store.db.query("SELECT video_id FROM missing_audio")) ?? []
+                changes.publish(.missing(Set(rows.compactMap { $0[0].text })))
+            case "setting":
+                changes.publish(.prefs(SettingsManager(settings: kv, changes: changes).prefs()))
+                if touchedSettings.contains(where: { $0.hasPrefix("scrobble.") }) { changes.publish(.lastfm) }
+                if touchedSettings.contains(ArtworkSources.settingsKey), !publishedArtwork {
+                    publishedArtwork = true
+                    changes.publish(.artwork(videoId: ""))
+                }
             default: break
             }
         }
     }
 
+    /// Ensures `playlist_folder` applies/pushes before `playlist`, and `playlist` before `pin` (preserving order within tiers).
+    private static func entityOrder(_ entity: String) -> Int {
+        switch entity {
+        case "playlist_folder": return 0
+        case "playlist": return 1
+        default: return 2
+        }
+    }
+
     // MARK: Pull (§4.4, §4.7)
 
-    private func pull(client: SyncClient, base: String, from start: Int, reconcile startReconcile: Bool, touched: inout Set<String>) async throws {
+    private func pull(client: SyncClient, base: String, from start: Int, reconcile startReconcile: Bool,
+                      touched: inout Set<String>, touchedSettings: inout Set<String>) async throws {
         var cursor = start
         var reconcile = startReconcile
         var seen = Set<String>()
         var expiredOnce = false
+        var deferredFolders: [(playlistUid: String, folderUid: String)] = []
+        var deferredPins: [SyncChange] = []
         while true {
             try Task.checkCancellation()
             let page: ChangesPage
             do { page = try await client.changes(base: base, since: cursor) } catch SyncClientError.cursorExpired {
                 guard !expiredOnce else { throw SyncClientError.cursorExpired }
                 expiredOnce = true; reconcile = true; cursor = 0; seen = []
+                deferredFolders = []; deferredPins = []
                 continue
             }
             let firstDone = kv.string(SettingsKey.syncFirstDone) == "1"
             let now = clock.unixNow()
+            // Apply playlist_folder before playlist, and playlist before pin, so references resolve on first pass.
+            let ordered = page.changes.enumerated().sorted { a, b in
+                let oa = Self.entityOrder(a.element.entity), ob = Self.entityOrder(b.element.entity)
+                return oa != ob ? oa < ob : a.offset < b.offset
+            }.map(\.element)
             try index.muted {
-                for c in page.changes {
+                for c in ordered {
                     if reconcile { seen.insert(c.entity + "\u{0}" + c.key) }
                     guard SyncEntity(rawValue: c.entity) != nil else { continue }
                     if let err = EntityCodec.validate(c) { Log.warn("skipped invalid \(c.entity) change: \(err)"); continue }
                     if let l = index.index(entity: c.entity, key: c.key), l.pending, l.changedAt > c.changedAt { continue }
-                    if !firstDone, c.entity == "playlist", !c.deleted, let d = EntityCodec.decode(PlaylistData.self, c.data), !codec.playlistExists(uid: d.uid) {
-                        _ = try codec.adoptLocalPlaylist(matching: d)
+                    if c.entity == "playlist", !c.deleted, let d = EntityCodec.decode(PlaylistData.self, c.data) {
+                        if !firstDone, !codec.playlistExists(uid: d.uid) {
+                            _ = try codec.adoptLocalPlaylist(matching: d)
+                        }
+                        if let fuid = d.folderUid, !codec.folderExists(uid: fuid) {
+                            deferredFolders.append((d.uid, fuid))
+                        }
+                    }
+                    if c.entity == "pin", !c.deleted, let d = EntityCodec.decode(PinData.self, c.data),
+                       d.kind == "playlist", !codec.playlistExists(uid: d.itemId) {
+                        deferredPins.append(c)
+                        continue
                     }
                     if case .applied = try codec.apply(c, now: now) {
                         try index.recordApplied(entity: c.entity, key: c.key, changedAt: c.changedAt, deleted: c.deleted)
                         touched.insert(c.entity)
+                        if c.entity == "setting" { touchedSettings.insert(c.key) }
                     }
                 }
                 _ = try store.db.execute("INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -367,6 +423,21 @@ public actor SyncService {
             }
             cursor = page.next
             if !page.hasMore { break }
+        }
+        if !deferredFolders.isEmpty || !deferredPins.isEmpty {
+            let now = clock.unixNow()
+            try index.muted {
+                for link in deferredFolders {
+                    try codec.resolvePlaylistFolder(playlistUid: link.playlistUid, folderUid: link.folderUid)
+                }
+                for c in deferredPins {
+                    if let l = index.index(entity: c.entity, key: c.key), l.pending, l.changedAt > c.changedAt { continue }
+                    if case .applied = try codec.apply(c, now: now) {
+                        try index.recordApplied(entity: c.entity, key: c.key, changedAt: c.changedAt, deleted: c.deleted)
+                        touched.insert(c.entity)
+                    }
+                }
+            }
         }
         if reconcile { try removeUnseen(seen, touched: &touched) }
     }
@@ -414,6 +485,11 @@ public actor SyncService {
                 batch.append((row, change))
             }
             if batch.isEmpty { continue }
+            // Send playlist_folder before playlist, and playlist before pin, so server resolves references in one pass.
+            batch = batch.enumerated().sorted { a, b in
+                let oa = Self.entityOrder(a.element.change.entity), ob = Self.entityOrder(b.element.change.entity)
+                return oa != ob ? oa < ob : a.offset < b.offset
+            }.map(\.element)
             let resp = try await client.push(base: base, PushRequest(deviceId: deviceId, changes: batch.map(\.change)))
             for (i, item) in batch.enumerated() {
                 if i < resp.results.count, resp.results[i].status == "invalid" {

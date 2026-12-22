@@ -66,6 +66,19 @@ pub async fn clear(st: &AppState, video_id: &str) {
     st.emit(ServerEvent::Missing { video_id: video_id.to_string(), missing: false });
 }
 
+/// Keep the in-memory set coherent when `missing_audio` changes arrive over sync.
+pub fn sync_cache(video_id: &str, missing: bool) {
+    if let Ok(mut m) = MISSING.lock() {
+        if let Some(set) = m.as_mut() {
+            if missing {
+                set.insert(video_id.to_string());
+            } else {
+                set.remove(video_id);
+            }
+        }
+    }
+}
+
 /// Whether a yt-dlp error means the video itself can't be played (as opposed to a passing
 /// network or rate-limit problem).
 pub fn video_gone(error: &str) -> bool {

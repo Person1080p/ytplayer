@@ -5,6 +5,18 @@ import YTPCore
 
 public enum SyncEntity: String, Sendable, CaseIterable {
     case liked, playlist, linked, spotify, history, setting
+    case playlistFolder = "playlist_folder"
+    case pin = "pin"
+    case contentFilter = "content_filter"
+    case followedArtist = "followed_artist"
+    case newRelease = "new_release"
+    case searchHistory = "search_history"
+    case artworkOverride = "artwork_override"
+    case scrobblePlaylist = "scrobble_playlist"
+    case videoOverride = "video_override"
+    case plexMatch = "plex_match"
+    case sourceMatch = "source_match"
+    case missingAudio = "missing_audio"
 }
 
 public struct SyncInfo: Codable, Hashable, Sendable {
@@ -178,6 +190,98 @@ struct LikedData: Codable {
 struct PlaylistData: Codable {
     var uid: String, name: String, createdAt: Int, updatedAt: Int
     var items: [String], tracks: [Track]
+    var folderUid: String?
+    var description: String?
+    var coverData: String?
+    var pinned: Bool?
+    var pinnedAt: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case uid, name, createdAt, updatedAt, items, tracks
+        case folderUid, description, coverData, pinned, pinnedAt
+    }
+
+    init(uid: String, name: String, createdAt: Int, updatedAt: Int, items: [String], tracks: [Track],
+         folderUid: String? = nil, description: String? = nil, coverData: String? = nil,
+         pinned: Bool? = nil, pinnedAt: Int? = nil) {
+        self.uid = uid; self.name = name; self.createdAt = createdAt; self.updatedAt = updatedAt
+        self.items = items; self.tracks = tracks
+        self.folderUid = folderUid; self.description = description; self.coverData = coverData
+        self.pinned = pinned; self.pinnedAt = pinnedAt
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(uid, forKey: .uid)
+        try c.encode(name, forKey: .name)
+        try c.encode(createdAt, forKey: .createdAt)
+        try c.encode(updatedAt, forKey: .updatedAt)
+        try c.encode(items, forKey: .items)
+        try c.encode(tracks, forKey: .tracks)
+        try c.encode(folderUid, forKey: .folderUid)
+        try c.encode(description, forKey: .description)
+        try c.encode(coverData, forKey: .coverData)
+        try c.encode(pinned, forKey: .pinned)
+        try c.encode(pinnedAt, forKey: .pinnedAt)
+    }
+}
+struct PlaylistFolderData: Codable {
+    var uid: String, name: String, position: Int, createdAt: Int
+}
+struct PinData: Codable {
+    var kind: String, itemId: String, title: String
+    var subtitle: String?, thumbnail: String?
+    var pinnedAt: Int
+}
+struct ContentFilterData: Codable {
+    var kind: String, target: String, label: String, createdAt: Int
+}
+struct FollowedArtistData: Codable {
+    var artistKey: String
+    var channelId: String?
+    var name: String
+    var thumbnail: String?
+    var followedAt: Int, lastChecked: Int
+}
+struct NewReleaseData: Codable {
+    var id: String
+    var artistId: String?
+    var artistName: String, title: String, kind: String
+    var year: String?, thumbnail: String?, browseId: String?
+    var discoveredAt: Int
+    var seen: Bool
+}
+struct SearchHistoryData: Codable {
+    var query: String, searchedAt: Int
+}
+struct ArtworkOverrideData: Codable {
+    var videoId: String, mode: String
+    var url: String?
+    var source: String
+    var updatedAt: Int
+}
+struct ScrobblePlaylistData: Codable {
+    var id: String, service: String, remoteId: String, name: String
+    var creator: String?, thumbnail: String?
+    var count: Int
+    var tracks: [Track]
+    var syncedAt: Int, addedAt: Int
+}
+struct VideoOverrideData: Codable {
+    var videoId: String, targetId: String, at: Int
+}
+struct PlexMatchData: Codable {
+    var videoId: String, matched: Bool
+    var ratingKey: String?, partKey: String?, codec: String?, title: String?, artist: String?
+    var checkedAt: Int, manual: Bool, version: Int
+}
+struct SourceMatchData: Codable {
+    var source: String, videoId: String, matched: Bool
+    var itemId: String?, codec: String?, title: String?, artist: String?
+    var checkedAt: Int, manual: Bool, version: Int
+}
+struct MissingAudioData: Codable {
+    var videoId: String, reason: String, at: Int
 }
 struct LinkedData: Codable {
     var id: String, title: String
@@ -203,8 +307,13 @@ public struct CredentialsBundle: Sendable {
     public var plex: JSONValue?
     public var lastfm: JSONValue?
     public var jellyfin: JSONValue?
-    public init(plex: JSONValue? = nil, lastfm: JSONValue? = nil, jellyfin: JSONValue? = nil) {
+    public var listenbrainz: JSONValue?
+    public var librefm: JSONValue?
+    public var customScrobble: JSONValue?
+    public init(plex: JSONValue? = nil, lastfm: JSONValue? = nil, jellyfin: JSONValue? = nil,
+                listenbrainz: JSONValue? = nil, librefm: JSONValue? = nil, customScrobble: JSONValue? = nil) {
         self.plex = plex; self.lastfm = lastfm; self.jellyfin = jellyfin
+        self.listenbrainz = listenbrainz; self.librefm = librefm; self.customScrobble = customScrobble
     }
     public init(json: JSONValue) {
         func block(_ k: String) -> JSONValue? {
@@ -212,12 +321,17 @@ public struct CredentialsBundle: Sendable {
             return v
         }
         plex = block("plex"); lastfm = block("lastfm"); jellyfin = block("jellyfin")
+        listenbrainz = block("listenbrainz"); librefm = block("librefm"); customScrobble = block("customScrobble")
     }
     public func block(_ service: String) -> JSONValue? {
         switch service {
         case "plex": return plex
         case "lastfm": return lastfm
-        default: return jellyfin
+        case "jellyfin": return jellyfin
+        case "listenbrainz": return listenbrainz
+        case "librefm": return librefm
+        case "customScrobble": return customScrobble
+        default: return nil
         }
     }
 }

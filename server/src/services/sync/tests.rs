@@ -56,12 +56,12 @@ fn is_uid(s: &str) -> bool {
 fn migration_on_a_fresh_database() {
     let (c, _d) = conn();
     let n: i64 = q1(&c, "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'");
-    assert_eq!(n, 20, "19 sync triggers + playlists_uid");
+    assert_eq!(n, triggers::trigger_count() as i64, "all sync triggers + helper triggers");
     assert_eq!(q1::<String>(&c, "SELECT value FROM settings WHERE key='sync.triggers_version'"), triggers::VERSION);
     assert!(is_uid(&q1::<String>(&c, "SELECT value FROM settings WHERE key='sync.server_id'")));
     assert_eq!(seq(&c), 0);
     assert_eq!(q1::<i64>(&c, "SELECT COUNT(*) FROM sync_index"), 0);
-    for name in ["playlists_uid", "history_key", "sync_index_seq"] {
+    for name in ["playlists_uid", "playlist_folders_uid", "followed_artists_key", "history_key", "sync_index_seq"] {
         assert_eq!(q1::<i64>(&c, &format!("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='{name}'")), 1, "{name}");
     }
 }
@@ -135,7 +135,7 @@ fn migration_on_a_database_made_by_the_old_migrations() {
     assert_eq!(snapshot(&c), snap2);
     assert_eq!(q1::<String>(&c, "SELECT value FROM settings WHERE key='sync.server_id'"), server_id);
     assert_eq!(q1::<String>(&c, "SELECT group_concat(uid) FROM playlists"), uid_snap);
-    assert_eq!(q1::<i64>(&c, "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'"), 20);
+    assert_eq!(q1::<i64>(&c, "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'"), triggers::trigger_count() as i64);
 }
 
 #[test]
@@ -198,7 +198,7 @@ fn bumping_the_trigger_version_recreates_triggers() {
     c.execute("UPDATE settings SET value='0' WHERE key='sync.triggers_version'", []).unwrap();
     c.execute_batch("DROP TRIGGER sync_liked_ai;").unwrap();
     migrate(&c).unwrap();
-    assert_eq!(q1::<i64>(&c, "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'"), 20);
+    assert_eq!(q1::<i64>(&c, "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'"), triggers::trigger_count() as i64);
     assert_eq!(q1::<String>(&c, "SELECT value FROM settings WHERE key='sync.triggers_version'"), triggers::VERSION);
 }
 
@@ -770,7 +770,7 @@ async fn routes_need_the_token_when_one_is_set() {
     assert_eq!(v["protocol"], 1);
     assert_eq!(v["accessTokenConfigured"], true);
     assert!(is_uid(v["serverId"].as_str().unwrap()));
-    assert_eq!(v["settingsKeys"].as_array().unwrap().len(), 8);
+    assert_eq!(v["settingsKeys"].as_array().unwrap().len(), 26);
     assert_eq!(v["cache"]["maxUploadBytes"], 209_715_200);
 }
 
@@ -866,7 +866,7 @@ async fn credentials_round_trip_and_rules() {
     let h = harness(Some(TOKEN), |_| {}).await;
     let (s, v) = h.json("GET", "/api/sync/credentials", true, None).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(v, json!({"plex":null,"lastfm":null,"jellyfin":null}));
+    assert_eq!(v, json!({"plex":null,"lastfm":null,"jellyfin":null,"listenbrainz":null,"librefm":null,"customScrobble":null}));
     let put = json!({
         "plex": {"url":"http://127.0.0.1:9","token":"t"},
         "lastfm": {"apiKey":"k","apiSecret":"s","keysFromEnv":false,"sessionKey":"sk","username":"al"},
@@ -874,9 +874,9 @@ async fn credentials_round_trip_and_rules() {
     });
     let (s, v) = h.json("PUT", "/api/sync/credentials", true, Some(put.clone())).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(v, json!({"plex":"stored","lastfm":"stored","jellyfin":"stored"}));
+    assert_eq!(v, json!({"plex":"stored","lastfm":"stored","jellyfin":"stored","listenbrainz":null,"librefm":null,"customScrobble":null}));
     let (_, v) = h.json("PUT", "/api/sync/credentials", true, Some(put)).await;
-    assert_eq!(v, json!({"plex":"exists","lastfm":"exists","jellyfin":"exists"}));
+    assert_eq!(v, json!({"plex":"exists","lastfm":"exists","jellyfin":"exists","listenbrainz":null,"librefm":null,"customScrobble":null}));
     let (_, v) = h.json("GET", "/api/sync/credentials", true, None).await;
     assert_eq!(v["plex"], json!({"url":"http://127.0.0.1:9","token":"t","accountToken":null}));
     assert_eq!(v["lastfm"]["apiKey"], "k");
@@ -1145,4 +1145,665 @@ async fn cache_upload_gates() {
         assert_eq!(s, StatusCode::PRECONDITION_FAILED);
         assert!(String::from_utf8_lossy(&b).contains("cache_off"));
     }
+}
+
+// ---- v2 sync entities, migrations, bridges & extended credentials ----------------------------
+
+#[test]
+fn playlist_meta_and_folder_round_trip() {
+    let (mut c, _d) = conn();
+    let at = now_ms() + 1000;
+    let folder_uid = "11112222333344445555666677778888";
+    let pl_uid = "aaaabbbbccccddddeeeeffff00001111";
+
+    // Web insert into playlist_folders gets auto-uid & triggers sync_index
+    c.execute("INSERT INTO playlist_folders(name, position, created_at) VALUES('Web Folder', 0, 100)", []).unwrap();
+    let web_fuid: String = q1(&c, "SELECT uid FROM playlist_folders WHERE name='Web Folder'");
+    assert!(is_uid(&web_fuid));
+    assert_eq!(idx(&c, "playlist_folder", &web_fuid).unwrap().2, 0);
+
+    // Push a playlist_folder and a playlist referencing it (with description, coverData, pinned)
+    let folder_ch = PushChange {
+        entity: "playlist_folder".into(),
+        key: folder_uid.into(),
+        deleted: false,
+        changed_at: at,
+        data: Some(json!({ "uid": folder_uid, "name": "Chill", "position": 2, "createdAt": 1700000000 })),
+    };
+    let pl_ch = PushChange {
+        entity: "playlist".into(),
+        key: pl_uid.into(),
+        deleted: false,
+        changed_at: at,
+        data: Some(json!({
+            "uid": pl_uid,
+            "name": "Late Night",
+            "createdAt": 1700000000,
+            "updatedAt": 1700000050,
+            "items": ["dQw4w9WgXcQ"],
+            "tracks": [{"videoId": "dQw4w9WgXcQ", "title": "Never", "artist": "Rick"}],
+            "folderUid": folder_uid,
+            "description": "Ambient mix",
+            "coverData": "data:image/png;base64,iVBORw0KGgo=",
+            "pinned": true,
+            "pinnedAt": 1700000100
+        })),
+    };
+    let r = push(&mut c, "dev1", &[folder_ch, pl_ch]).unwrap();
+    assert_eq!(status_of(&r), ["applied", "applied"]);
+
+    // Pull verifies exact wire shape
+    let page = changes(&c, 0, 50).unwrap();
+    let pf = page.changes.iter().find(|x| x.entity == "playlist_folder" && x.key == folder_uid).unwrap();
+    assert_eq!(pf.data.as_ref().unwrap()["name"], "Chill");
+    assert_eq!(pf.data.as_ref().unwrap()["position"], 2);
+
+    let pl = page.changes.iter().find(|x| x.entity == "playlist" && x.key == pl_uid).unwrap();
+    let pd = pl.data.as_ref().unwrap();
+    assert_eq!(pd["folderUid"], folder_uid);
+    assert_eq!(pd["description"], "Ambient mix");
+    assert_eq!(pd["coverData"], "data:image/png;base64,iVBORw0KGgo=");
+    assert_eq!(pd["pinned"], true);
+    assert_eq!(pd["pinnedAt"], 1700000100);
+
+    // Updating playlist_meta directly (Web path) emits a playlist change
+    let s_before = seq(&c);
+    c.execute("UPDATE playlist_meta SET description='Updated desc' WHERE playlist_id=(SELECT id FROM playlists WHERE uid=?1)", [pl_uid]).unwrap();
+    assert!(seq(&c) > s_before);
+    let page2 = changes(&c, s_before, 10).unwrap();
+    let pl2 = page2.changes.iter().find(|x| x.entity == "playlist" && x.key == pl_uid).unwrap();
+    assert_eq!(pl2.data.as_ref().unwrap()["description"], "Updated desc");
+
+    // Oversized coverData (> 512KB) is omitted on materialize
+    let big_cover = format!("data:image/png;base64,{}", "A".repeat(600 * 1024));
+    c.execute("UPDATE playlist_meta SET cover_data=?1 WHERE playlist_id=(SELECT id FROM playlists WHERE uid=?2)", params![big_cover, pl_uid]).unwrap();
+    let mat = entities::materialize(&c, "playlist", pl_uid).unwrap().unwrap();
+    assert!(mat["coverData"].is_null());
+
+    // Unknown folderUid on push leaves folder_id NULL gracefully
+    let pl_missing_folder = PushChange {
+        entity: "playlist".into(),
+        key: pl_uid.into(),
+        deleted: false,
+        changed_at: at + 100_000,
+        data: Some(json!({
+            "uid": pl_uid,
+            "name": "Late Night",
+            "createdAt": 1700000000,
+            "updatedAt": 1700000099,
+            "items": [],
+            "tracks": [],
+            "folderUid": "99999999999999999999999999999999",
+            "pinned": false,
+            "pinnedAt": 0
+        })),
+    };
+    assert_eq!(status_of(&push(&mut c, "dev1", &[pl_missing_folder]).unwrap()), ["applied"]);
+    let mat2 = entities::materialize(&c, "playlist", pl_uid).unwrap().unwrap();
+    assert!(mat2["folderUid"].is_null());
+    assert_eq!(mat2["pinned"], false);
+
+    // Delete folder
+    let del_f = PushChange { entity: "playlist_folder".into(), key: folder_uid.into(), deleted: true, changed_at: at + 100_001, data: None };
+    assert_eq!(status_of(&push(&mut c, "dev1", &[del_f]).unwrap()), ["applied"]);
+    assert_eq!(q1::<i64>(&c, "SELECT COUNT(*) FROM playlist_folders WHERE uid='11112222333344445555666677778888'"), 0);
+}
+
+#[test]
+fn pins_content_filters_followed_artists_and_new_releases_round_trip() {
+    let (mut c, _d) = conn();
+    let at = now_ms() + 1000;
+
+    // Create a playlist so we can test numeric id <-> uid translation for playlist pins
+    c.execute("INSERT INTO playlists(name, created_at, updated_at) VALUES('Pinned Mix', 10, 10)", []).unwrap();
+    let pl_id = c.last_insert_rowid();
+    let pl_uid: String = c.query_row("SELECT uid FROM playlists WHERE id=?1", [pl_id], |r| r.get(0)).unwrap();
+
+    // Web pins playlist using numeric id -> trigger translates to playlist uid!
+    c.execute(
+        "INSERT INTO pinned_items(kind, item_id, title, subtitle, thumbnail, pinned_at) VALUES('playlist', ?1, 'Pinned Mix', '3 tracks', NULL, 500)",
+        [pl_id.to_string()],
+    )
+    .unwrap();
+    let pin_key = format!("playlist{SEP}{pl_uid}");
+    assert_eq!(idx(&c, "pin", &pin_key).unwrap().2, 0);
+    let mat_pin = entities::materialize(&c, "pin", &pin_key).unwrap().unwrap();
+    assert_eq!(mat_pin["itemId"], pl_uid);
+    assert_eq!(mat_pin["title"], "Pinned Mix");
+
+    // Push updates that playlist pin by uid and adds an artist pin
+    let pin_upd = PushChange {
+        entity: "pin".into(),
+        key: pin_key.clone(),
+        deleted: false,
+        changed_at: at,
+        data: Some(json!({"kind":"playlist","itemId":pl_uid,"title":"Pinned Mix Edited","subtitle":"5 tracks","thumbnail":null,"pinnedAt":600})),
+    };
+    let artist_pin_key = format!("artist{SEP}UC123");
+    let artist_pin = PushChange {
+        entity: "pin".into(),
+        key: artist_pin_key.clone(),
+        deleted: false,
+        changed_at: at,
+        data: Some(json!({"kind":"artist","itemId":"UC123","title":"Daft Punk","subtitle":null,"thumbnail":"https://img/dp.jpg","pinnedAt":700})),
+    };
+    // Content filter (valid + invalid kind)
+    let cf_key = format!("block_artist{SEP}bad artist");
+    let cf = PushChange {
+        entity: "content_filter".into(),
+        key: cf_key.clone(),
+        deleted: false,
+        changed_at: at,
+        data: Some(json!({"kind":"block_artist","target":"bad artist","label":"Bad Artist","createdAt":800})),
+    };
+    let bad_cf = PushChange {
+        entity: "content_filter".into(),
+        key: format!("mute{SEP}x"),
+        deleted: false,
+        changed_at: at,
+        data: Some(json!({"kind":"mute","target":"x","label":"X","createdAt":800})),
+    };
+    // Followed artist (synthetic name key, then upgraded with channelId without duplicate)
+    let fa1 = PushChange {
+        entity: "followed_artist".into(),
+        key: "daft punk".into(),
+        deleted: false,
+        changed_at: at,
+        data: Some(json!({"artistKey":"daft punk","channelId":null,"name":"Daft Punk","thumbnail":null,"followedAt":900,"lastChecked":0})),
+    };
+    // New release
+    let nr = PushChange {
+        entity: "new_release".into(),
+        key: "MPREb_abc".into(),
+        deleted: false,
+        changed_at: at,
+        data: Some(json!({"id":"MPREb_abc","artistId":"UC123","artistName":"Daft Punk","title":"RAM 10th","kind":"album","year":"2023","thumbnail":null,"browseId":"MPREb_abc","discoveredAt":1000,"seen":false})),
+    };
+
+    let r = push(&mut c, "dev1", &[pin_upd, artist_pin, cf, bad_cf, fa1, nr]).unwrap();
+    assert_eq!(status_of(&r), ["applied", "applied", "applied", "invalid", "applied", "applied"]);
+
+    // Verify playlist pin was updated in-place under numeric id (no duplicate row)
+    assert_eq!(q1::<i64>(&c, "SELECT COUNT(*) FROM pinned_items WHERE kind='playlist'"), 1);
+    assert_eq!(q1::<String>(&c, "SELECT title FROM pinned_items WHERE kind='playlist'"), "Pinned Mix Edited");
+
+    // Upgrade followed_artist with real channelId -> still 1 row, channelId materialized
+    let fa2 = PushChange {
+        entity: "followed_artist".into(),
+        key: "daft punk".into(),
+        deleted: false,
+        changed_at: at + 1,
+        data: Some(json!({"artistKey":"daft punk","channelId":"UC123","name":"Daft Punk","thumbnail":"https://img/dp.jpg","followedAt":900,"lastChecked":950})),
+    };
+    assert_eq!(status_of(&push(&mut c, "dev1", &[fa2]).unwrap()), ["applied"]);
+    assert_eq!(q1::<i64>(&c, "SELECT COUNT(*) FROM followed_artists"), 1);
+    let mat_fa = entities::materialize(&c, "followed_artist", "daft punk").unwrap().unwrap();
+    assert_eq!(mat_fa["channelId"], "UC123");
+    assert_eq!(mat_fa["lastChecked"], 950);
+
+    // Web insert into followed_artists auto-populates artist_key
+    c.execute("INSERT INTO followed_artists(channel_id, name, thumbnail, followed_at, last_checked) VALUES('name:air', '  Air ', NULL, 1000, 0)", []).unwrap();
+    assert_eq!(q1::<String>(&c, "SELECT artist_key FROM followed_artists WHERE channel_id='name:air'"), "air");
+    let mat_air = entities::materialize(&c, "followed_artist", "air").unwrap().unwrap();
+    assert!(mat_air["channelId"].is_null(), "synthetic name: prefix omitted from channelId");
+
+    // Mark new_release seen
+    let nr_seen = PushChange {
+        entity: "new_release".into(),
+        key: "MPREb_abc".into(),
+        deleted: false,
+        changed_at: at + 2,
+        data: Some(json!({"id":"MPREb_abc","artistId":"UC123","artistName":"Daft Punk","title":"RAM 10th","kind":"album","year":"2023","thumbnail":null,"browseId":"MPREb_abc","discoveredAt":1000,"seen":true})),
+    };
+    assert_eq!(status_of(&push(&mut c, "dev1", &[nr_seen]).unwrap()), ["applied"]);
+    assert_eq!(entities::materialize(&c, "new_release", "MPREb_abc").unwrap().unwrap()["seen"], true);
+
+    // Deletes
+    let dels = [
+        PushChange { entity: "pin".into(), key: pin_key, deleted: true, changed_at: at + 10, data: None },
+        PushChange { entity: "pin".into(), key: artist_pin_key, deleted: true, changed_at: at + 10, data: None },
+        PushChange { entity: "content_filter".into(), key: cf_key, deleted: true, changed_at: at + 10, data: None },
+        PushChange { entity: "followed_artist".into(), key: "daft punk".into(), deleted: true, changed_at: at + 10, data: None },
+        PushChange { entity: "new_release".into(), key: "MPREb_abc".into(), deleted: true, changed_at: at + 10, data: None },
+    ];
+    assert_eq!(status_of(&push(&mut c, "dev1", &dels).unwrap()), ["applied", "applied", "applied", "applied", "applied"]);
+    assert_eq!(q1::<i64>(&c, "SELECT COUNT(*) FROM pinned_items"), 0);
+    assert_eq!(q1::<i64>(&c, "SELECT COUNT(*) FROM content_filters"), 0);
+    assert_eq!(q1::<i64>(&c, "SELECT COUNT(*) FROM followed_artists WHERE artist_key='daft punk'"), 0);
+    assert_eq!(q1::<i64>(&c, "SELECT COUNT(*) FROM new_releases"), 0);
+}
+
+#[test]
+fn search_history_artwork_override_and_scrobble_playlist_round_trip() {
+    let (mut c, _d) = conn();
+    let at = now_ms() + 1000;
+
+    let sh = PushChange {
+        entity: "search_history".into(),
+        key: "boards of canada".into(),
+        deleted: false,
+        changed_at: at,
+        data: Some(json!({"query":"boards of canada","searchedAt":1700000100})),
+    };
+    let art_custom = PushChange {
+        entity: "artwork_override".into(),
+        key: "dQw4w9WgXcQ".into(),
+        deleted: false,
+        changed_at: at,
+        data: Some(json!({"videoId":"dQw4w9WgXcQ","mode":"custom","url":"data:image/jpeg;base64,/9j/4AAQ","source":"upload","updatedAt":1700000200})),
+    };
+    let art_orig = PushChange {
+        entity: "artwork_override".into(),
+        key: "abcdefghijk".into(),
+        deleted: false,
+        changed_at: at,
+        data: Some(json!({"videoId":"abcdefghijk","mode":"original","url":null,"source":"youtube","updatedAt":1700000201})),
+    };
+    let art_bad = PushChange {
+        entity: "artwork_override".into(),
+        key: "zzzzzzzzzzz".into(),
+        deleted: false,
+        changed_at: at,
+        data: Some(json!({"videoId":"zzzzzzzzzzz","mode":"custom","url":"ftp://bad","source":"x","updatedAt":1700000202})),
+    };
+    let sc_pl = PushChange {
+        entity: "scrobble_playlist".into(),
+        key: "listenbrainz:jspf:1234".into(),
+        deleted: false,
+        changed_at: at,
+        data: Some(json!({
+            "id": "listenbrainz:jspf:1234",
+            "service": "listenbrainz",
+            "remoteId": "jspf:1234",
+            "name": "Weekly Jams",
+            "creator": "by troi",
+            "thumbnail": "https://img/thumb.jpg",
+            "count": 1,
+            "tracks": [{"videoId":"song_0123456789abcdef","title":"Roygbiv","artist":"Boards of Canada","thumbnail":"https://img/thumb.jpg"}],
+            "syncedAt": 1700000300,
+            "addedAt": 1700000250
+        })),
+    };
+
+    let r = push(&mut c, "dev1", &[sh, art_custom, art_orig, art_bad, sc_pl]).unwrap();
+    assert_eq!(status_of(&r), ["applied", "applied", "applied", "invalid", "applied"]);
+
+    // Verify pull materialization
+    let page = changes(&c, 0, 50).unwrap();
+    let sh_out = page.changes.iter().find(|x| x.entity == "search_history").unwrap().data.as_ref().unwrap();
+    assert_eq!(sh_out["query"], "boards of canada");
+    assert_eq!(sh_out["searchedAt"], 1700000100);
+
+    let ao_out = page.changes.iter().find(|x| x.entity == "artwork_override" && x.key == "dQw4w9WgXcQ").unwrap().data.as_ref().unwrap();
+    assert_eq!(ao_out["mode"], "custom");
+    assert_eq!(ao_out["source"], "upload");
+
+    let sp_out = page.changes.iter().find(|x| x.entity == "scrobble_playlist").unwrap().data.as_ref().unwrap();
+    assert_eq!(sp_out["service"], "listenbrainz");
+    assert_eq!(sp_out["remoteId"], "jspf:1234");
+    assert_eq!(sp_out["name"], "Weekly Jams");
+    assert_eq!(sp_out["creator"], "by troi");
+    assert_eq!(sp_out["thumbnail"], "https://img/thumb.jpg");
+    assert_eq!(sp_out["count"], 1);
+    assert_eq!(q1::<String>(&c, "SELECT title FROM tracks WHERE video_id='song_0123456789abcdef'"), "Roygbiv");
+
+    // Deletes
+    let dels = [
+        PushChange { entity: "search_history".into(), key: "boards of canada".into(), deleted: true, changed_at: at + 10, data: None },
+        PushChange { entity: "artwork_override".into(), key: "dQw4w9WgXcQ".into(), deleted: true, changed_at: at + 10, data: None },
+        PushChange { entity: "scrobble_playlist".into(), key: "listenbrainz:jspf:1234".into(), deleted: true, changed_at: at + 10, data: None },
+    ];
+    assert_eq!(status_of(&push(&mut c, "dev1", &dels).unwrap()), ["applied", "applied", "applied"]);
+    assert_eq!(q1::<i64>(&c, "SELECT COUNT(*) FROM search_history"), 0);
+    assert_eq!(q1::<i64>(&c, "SELECT COUNT(*) FROM artwork_overrides WHERE video_id='dQw4w9WgXcQ'"), 0);
+    assert_eq!(q1::<i64>(&c, "SELECT COUNT(*) FROM scrobble_playlists"), 0);
+}
+
+#[test]
+fn video_override_plex_match_source_match_and_missing_audio_round_trip() {
+    let (mut c, _d) = conn();
+    let at = now_ms() + 1000;
+
+    // Automatic (manual=0) matches must NOT be tracked
+    c.execute(
+        "INSERT INTO plex_matches(video_id,matched,rating_key,part_key,codec,title,artist,checked_at,manual,version)
+         VALUES('auto_vid',1,'rk1','/p','flac','T','A',100,0,1)",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO source_matches(source,video_id,matched,item_id,codec,title,artist,checked_at,manual,version)
+         VALUES('jellyfin','auto_vid',1,'jf1','flac','T','A',100,0,1)",
+        [],
+    )
+    .unwrap();
+    assert_eq!(seq(&c), 0, "automatic matches are never tracked");
+
+    // Manual (manual=1) matches ARE tracked, and reverting manual 1 -> 0 emits a tombstone!
+    c.execute(
+        "INSERT INTO plex_matches(video_id,matched,rating_key,part_key,codec,title,artist,checked_at,manual,version)
+         VALUES('man_vid',1,'rk2','/p2','mp3','T2','A2',200,1,2)",
+        [],
+    )
+    .unwrap();
+    assert_eq!(idx(&c, "plex_match", "man_vid").unwrap().2, 0);
+    c.execute("UPDATE plex_matches SET manual=0 WHERE video_id='man_vid'", []).unwrap();
+    assert_eq!(idx(&c, "plex_match", "man_vid").unwrap().2, 1, "reverting to automatic emits delete");
+
+    c.execute(
+        "INSERT INTO source_matches(source,video_id,matched,item_id,codec,title,artist,checked_at,manual,version)
+         VALUES('jellyfin','man_vid',1,'jf2','aac','T2','A2',200,1,1)",
+        [],
+    )
+    .unwrap();
+    let sm_man_key = format!("jellyfin{SEP}man_vid");
+    assert_eq!(idx(&c, "source_match", &sm_man_key).unwrap().2, 0);
+    c.execute("UPDATE source_matches SET manual=0 WHERE source='jellyfin' AND video_id='man_vid'", []).unwrap();
+    assert_eq!(idx(&c, "source_match", &sm_man_key).unwrap().2, 1);
+
+    // Push video_override, plex_match (valid + manual=false invalid), source_match, missing_audio
+    let vo = PushChange {
+        entity: "video_override".into(),
+        key: "dQw4w9WgXcQ".into(),
+        deleted: false,
+        changed_at: at,
+        data: Some(json!({"videoId":"dQw4w9WgXcQ","targetId":"abcdefghijk","at":1700000100})),
+    };
+    let pm = PushChange {
+        entity: "plex_match".into(),
+        key: "dQw4w9WgXcQ".into(),
+        deleted: false,
+        changed_at: at,
+        data: Some(json!({"videoId":"dQw4w9WgXcQ","matched":true,"ratingKey":"555","partKey":"/library/parts/1","codec":"flac","title":"Never","artist":"Rick","checkedAt":1700000200,"manual":true,"version":3})),
+    };
+    let pm_auto = PushChange {
+        entity: "plex_match".into(),
+        key: "zzzzzzzzzzz".into(),
+        deleted: false,
+        changed_at: at,
+        data: Some(json!({"videoId":"zzzzzzzzzzz","matched":true,"checkedAt":1700000200,"manual":false,"version":1})),
+    };
+    let sm_key = format!("jellyfin{SEP}dQw4w9WgXcQ");
+    let sm = PushChange {
+        entity: "source_match".into(),
+        key: sm_key.clone(),
+        deleted: false,
+        changed_at: at,
+        data: Some(json!({"source":"jellyfin","videoId":"dQw4w9WgXcQ","matched":true,"itemId":"item99","codec":"opus","title":"Never","artist":"Rick","checkedAt":1700000250,"manual":true,"version":1})),
+    };
+    let ma = PushChange {
+        entity: "missing_audio".into(),
+        key: "deadbeef123".into(),
+        deleted: false,
+        changed_at: at,
+        data: Some(json!({"videoId":"deadbeef123","reason":"Video unavailable","at":1700000300})),
+    };
+
+    let r = push(&mut c, "dev1", &[vo, pm, pm_auto, sm, ma]).unwrap();
+    assert_eq!(status_of(&r), ["applied", "applied", "invalid", "applied", "applied"]);
+
+    // Verify pull materialization
+    assert_eq!(entities::materialize(&c, "video_override", "dQw4w9WgXcQ").unwrap().unwrap()["targetId"], "abcdefghijk");
+    let pm_m = entities::materialize(&c, "plex_match", "dQw4w9WgXcQ").unwrap().unwrap();
+    assert_eq!((pm_m["matched"].as_bool(), pm_m["ratingKey"].as_str(), pm_m["manual"].as_bool()), (Some(true), Some("555"), Some(true)));
+    let sm_m = entities::materialize(&c, "source_match", &sm_key).unwrap().unwrap();
+    assert_eq!((sm_m["source"].as_str(), sm_m["itemId"].as_str(), sm_m["manual"].as_bool()), (Some("jellyfin"), Some("item99"), Some(true)));
+    let ma_m = entities::materialize(&c, "missing_audio", "deadbeef123").unwrap().unwrap();
+    assert_eq!(ma_m["reason"], "Video unavailable");
+
+    // Deletes
+    let dels = [
+        PushChange { entity: "video_override".into(), key: "dQw4w9WgXcQ".into(), deleted: true, changed_at: at + 10, data: None },
+        PushChange { entity: "plex_match".into(), key: "dQw4w9WgXcQ".into(), deleted: true, changed_at: at + 10, data: None },
+        PushChange { entity: "source_match".into(), key: sm_key, deleted: true, changed_at: at + 10, data: None },
+        PushChange { entity: "missing_audio".into(), key: "deadbeef123".into(), deleted: true, changed_at: at + 10, data: None },
+    ];
+    assert_eq!(status_of(&push(&mut c, "dev1", &dels).unwrap()), ["applied", "applied", "applied", "applied"]);
+    assert_eq!(q1::<i64>(&c, "SELECT COUNT(*) FROM video_overrides"), 0);
+    assert_eq!(q1::<i64>(&c, "SELECT COUNT(*) FROM plex_matches WHERE manual=1"), 0);
+    assert_eq!(q1::<i64>(&c, "SELECT COUNT(*) FROM source_matches WHERE manual=1"), 0);
+    assert_eq!(q1::<i64>(&c, "SELECT COUNT(*) FROM missing_audio"), 0);
+}
+
+#[tokio::test]
+async fn new_settings_validation_and_bridges() {
+    // Setting validation for all 18 new keys
+    let ok = |k: &str, v: &str| entities::validate("setting", k, false, Some(&json!({ "value": v }))).is_ok();
+    assert!(ok("prefs.artwork_sources", r#"[{"id":"itunes","on":true},{"id":"coverart","on":true},{"id":"youtube","on":true}]"#));
+    assert!(!ok("prefs.artwork_sources", "not json"));
+    assert!(!ok("prefs.artwork_sources", &format!(r#"[{{"id":"{}","on":true}}]"#, "a".repeat(5000))));
+    for k in [
+        "scrobble.target.lastfm.playlists",
+        "scrobble.target.lastfm.recommendations",
+        "scrobble.target.listenbrainz.enabled",
+        "scrobble.target.listenbrainz.love",
+        "scrobble.target.listenbrainz.playlists",
+        "scrobble.target.listenbrainz.recommendations",
+        "scrobble.target.librefm.enabled",
+        "scrobble.target.librefm.love",
+        "scrobble.target.librefm.playlists",
+        "scrobble.target.librefm.recommendations",
+        "scrobble.target.custom.enabled",
+        "scrobble.target.custom.love",
+        "scrobble.target.custom.playlists",
+        "scrobble.target.custom.recommendations",
+    ] {
+        assert!(ok(k, "0") && ok(k, "1") && ok(k, "true") && ok(k, "false") && !ok(k, "yes"), "{k}");
+    }
+    for k in [
+        "scrobble.target.listenbrainz.sync_mode",
+        "scrobble.target.librefm.sync_mode",
+        "scrobble.target.custom.sync_mode",
+    ] {
+        assert!(ok(k, "off") && ok(k, "pull") && ok(k, "both") && !ok(k, "push"), "{k}");
+    }
+
+    // Bridge: Web PUT /api/prefs -> writes both prefs.artworkSources & prefs.artwork_sources
+    let h = harness(None, |_| {}).await;
+    let (s, _) = h
+        .json(
+            "PUT",
+            "/api/prefs",
+            false,
+            Some(json!({
+                "scrobble": true,
+                "reportYoutube": true,
+                "loveOnLastfm": true,
+                "lastfmSync": "off",
+                "logYoutube": false,
+                "importPace": "normal",
+                "deezer": false,
+                "audioCacheHours": 24,
+                "artworkSources": ["itunes", "musicbrainz"]
+            })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let canonical_raw = h.st.db.get_setting("prefs.artwork_sources").await.unwrap().unwrap();
+    let canonical: Value = serde_json::from_str(&canonical_raw).unwrap();
+    let arr = canonical.as_array().unwrap();
+    assert_eq!(arr[0], json!({"id":"itunes","on":true}));
+    assert_eq!(arr[1], json!({"id":"coverart","on":true}));
+    assert_eq!(arr.last().unwrap(), &json!({"id":"youtube","on":true}));
+    assert_eq!(crate::routes::art::enabled_sources(&h.st.db).await, vec!["itunes", "musicbrainz"]);
+
+    // Bridge: iOS pushes prefs.artwork_sources stopping at youtube -> Web art::enabled_sources reflects it
+    let push_body = json!({
+        "deviceId": "dev1",
+        "changes": [
+            {
+                "entity": "setting",
+                "key": "prefs.artwork_sources",
+                "deleted": false,
+                "changedAt": now_ms() + 10_000,
+                "data": { "value": r#"[{"id":"deezer","on":true},{"id":"coverart","on":true},{"id":"youtube","on":true},{"id":"itunes","on":true}]"# }
+            },
+            {
+                "entity": "setting",
+                "key": "scrobble.target.listenbrainz.enabled",
+                "deleted": false,
+                "changedAt": now_ms() + 10_000,
+                "data": { "value": "false" }
+            },
+            {
+                "entity": "setting",
+                "key": "scrobble.target.listenbrainz.sync_mode",
+                "deleted": false,
+                "changedAt": now_ms() + 10_000,
+                "data": { "value": "both" }
+            }
+        ]
+    });
+    let (s, v) = h.json("POST", "/api/sync/push", false, Some(push_body)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["results"][0]["status"], "applied");
+    assert_eq!(v["results"][1]["status"], "applied");
+    assert_eq!(v["results"][2]["status"], "applied");
+    assert_eq!(crate::routes::art::enabled_sources(&h.st.db).await, vec!["deezer", "musicbrainz"]);
+
+    // Bridge: scrobble::load_configs overlays synced toggles, and save_configs emits scrobble.target.* keys
+    let cfgs = crate::services::scrobble::load_configs(&h.st.db).await;
+    let lb = cfgs.get("listenbrainz").unwrap();
+    assert!(!lb.features.scrobble);
+    assert!(lb.features.loves_sync);
+
+    let mut updated = cfgs.clone();
+    updated.entry("librefm".into()).or_default().features.recommendations = true;
+    updated.entry("librefm".into()).or_default().features.scrobble = false;
+    crate::services::scrobble::save_configs(&h.st.db, &updated).await.unwrap();
+    assert_eq!(h.st.db.get_setting("scrobble.target.librefm.recommendations").await.unwrap().as_deref(), Some("1"));
+    assert_eq!(h.st.db.get_setting("scrobble.target.librefm.enabled").await.unwrap().as_deref(), Some("0"));
+}
+
+#[test]
+fn trigger_version_upgrade_v1_to_v2_backfills_existing_rows() {
+    let dir = tmp_dir();
+    let path = dir.join("v1.sqlite3");
+    {
+        // Construct a realistic v1 database state before v2 migration runs.
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(crate::db::SCHEMA).unwrap();
+        c.execute_batch(
+            "ALTER TABLE history ADD COLUMN profile TEXT NOT NULL DEFAULT 'main';
+             ALTER TABLE plex_matches ADD COLUMN manual INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE plex_matches ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE playlists ADD COLUMN uid TEXT;
+             CREATE TABLE sync_index (
+               entity TEXT NOT NULL, key TEXT NOT NULL, seq INTEGER NOT NULL,
+               changed_at INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, origin TEXT NOT NULL DEFAULT '',
+               PRIMARY KEY (entity, key)
+             );
+             CREATE INDEX sync_index_seq ON sync_index(seq);
+             CREATE TABLE sync_counter (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL DEFAULT 0, min_seq INTEGER NOT NULL DEFAULT 0, muted INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO sync_counter(id, seq, min_seq, muted) VALUES (1, 2, 0, 0);
+             INSERT INTO settings(key, value) VALUES
+               ('sync.triggers_version', '1'),
+               ('sync.server_id', '0123456789abcdef0123456789abcdef'),
+               ('prefs.scrobble', '1'),
+               ('prefs.artwork_sources', '[{\"id\":\"itunes\",\"on\":true}]'),
+               ('scrobble.target.listenbrainz.enabled', '1');
+             INSERT INTO playlists(id, name, created_at, updated_at, uid) VALUES(1, 'Existing', 100, 100, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+             INSERT INTO sync_index(entity, key, seq, changed_at, deleted) VALUES
+               ('playlist', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 100000, 0),
+               ('setting', 'prefs.scrobble', 2, 1, 0);
+             INSERT INTO playlist_folders(id, name, position, created_at) VALUES(1, 'Favs', 0, 50);
+             INSERT INTO playlist_meta(playlist_id, folder_id, description, cover_data) VALUES(1, 1, 'My desc', NULL);
+             INSERT INTO pinned_items(kind, item_id, title, pinned_at) VALUES('playlist', '1', 'Existing', 200);
+             INSERT INTO content_filters(kind, target, label, created_at) VALUES('hide', 'vid1', 'Track 1', 200);
+             INSERT INTO followed_artists(channel_id, name, followed_at, last_checked) VALUES('UC999', 'Boards of Canada', 200, 0);
+             INSERT INTO new_releases(id, artist_id, artist_name, title, kind, discovered_at, seen) VALUES('rel1', 'UC999', 'Boards of Canada', 'Geogaddi', 'album', 200, 0);
+             INSERT INTO search_history(query, searched_at) VALUES('ambient', 200);
+             INSERT INTO artwork_overrides(video_id, mode, url, source, updated_at) VALUES('dQw4w9WgXcQ', 'custom', 'https://img/a.jpg', 'itunes', 200);
+             INSERT INTO scrobble_playlists(id, target_id, source_id, title, tracks_json, synced_at, added_at) VALUES('lb:1', 'listenbrainz', 'smart:loved', 'Loved', '[]', 200, 200);
+             INSERT INTO video_overrides(video_id, target_id, at) VALUES('dQw4w9WgXcQ', 'abcdefghijk', 200);
+             INSERT INTO plex_matches(video_id, matched, rating_key, checked_at, manual, version) VALUES('dQw4w9WgXcQ', 1, 'rk1', 200, 1, 1), ('auto1111111', 1, 'rk2', 200, 0, 1);
+             INSERT INTO source_matches(source, video_id, matched, item_id, checked_at, manual, version) VALUES('jellyfin', 'dQw4w9WgXcQ', 1, 'jf1', 200, 1, 1), ('jellyfin', 'auto1111111', 1, 'jf2', 200, 0, 1);
+             INSERT INTO missing_audio(video_id, reason, at) VALUES('missing1234', 'gone', 200);",
+        )
+        .unwrap();
+    }
+
+    // Run v2 migration via Db::open
+    drop(Db::open(&path).unwrap());
+    let c = Connection::open(&path).unwrap();
+    assert_eq!(q1::<String>(&c, "SELECT value FROM settings WHERE key='sync.triggers_version'"), "2");
+    assert_eq!(q1::<i64>(&c, "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'"), triggers::trigger_count() as i64);
+
+    // Client previously synced through cursor 2 pulls everything added in v2!
+    let page = changes(&c, 2, 100).unwrap();
+    let entities_seen: std::collections::HashSet<&str> = page.changes.iter().map(|ch| ch.entity.as_str()).collect();
+    for expected in [
+        "playlist",
+        "playlist_folder",
+        "pin",
+        "content_filter",
+        "followed_artist",
+        "new_release",
+        "search_history",
+        "artwork_override",
+        "scrobble_playlist",
+        "video_override",
+        "plex_match",
+        "source_match",
+        "missing_audio",
+        "setting",
+    ] {
+        assert!(entities_seen.contains(expected), "missing backfilled entity {expected}: {entities_seen:?}");
+    }
+    // Automatic matches were NOT backfilled
+    assert!(idx(&c, "plex_match", "auto1111111").is_none());
+    assert!(idx(&c, "source_match", &format!("jellyfin{SEP}auto1111111")).is_none());
+    // Playlist pin key was translated to playlist uid
+    assert!(idx(&c, "pin", &format!("playlist{SEP}aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")).is_some());
+    // New settings backfilled, old setting untouched at seq=2
+    assert_eq!(idx(&c, "setting", "prefs.scrobble").unwrap().0, 2);
+    assert!(idx(&c, "setting", "prefs.artwork_sources").unwrap().0 > 2);
+    assert!(idx(&c, "setting", "scrobble.target.listenbrainz.enabled").unwrap().0 > 2);
+
+    // Second migration is a complete no-op
+    let seq_after = seq(&c);
+    migrate(&c).unwrap();
+    assert_eq!(seq(&c), seq_after);
+}
+
+#[tokio::test]
+async fn extended_credentials_sync_listenbrainz_librefm_custom() {
+    let h = harness(Some(TOKEN), |_| {}).await;
+    let put = json!({
+        "listenbrainz": { "token": "lb-secret-tok", "username": "lbuser" },
+        "librefm": { "sessionKey": "lf-secret-sk", "username": "lfuser" },
+        "customScrobble": { "url": "https://maloja.example.com/", "token": "cs-secret-tok", "username": "csuser" }
+    });
+    let (s, v) = h.json("PUT", "/api/sync/credentials", true, Some(put.clone())).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["listenbrainz"], "stored");
+    assert_eq!(v["librefm"], "stored");
+    assert_eq!(v["customScrobble"], "stored");
+
+    // Second PUT returns "exists" and does not overwrite
+    let (s, v) = h.json("PUT", "/api/sync/credentials", true, Some(put)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["listenbrainz"], "exists");
+    assert_eq!(v["librefm"], "exists");
+    assert_eq!(v["customScrobble"], "exists");
+
+    // GET returns the stored blocks in exact camelCase wire format
+    let (s, v) = h.json("GET", "/api/sync/credentials", true, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["listenbrainz"], json!({ "token": "lb-secret-tok", "username": "lbuser" }));
+    assert_eq!(v["librefm"], json!({ "sessionKey": "lf-secret-sk", "username": "lfuser" }));
+    assert_eq!(v["customScrobble"], json!({ "url": "https://maloja.example.com", "token": "cs-secret-tok", "username": "csuser" }));
+
+    // Validation failures reject cleanly
+    let (s, _) = h.json("PUT", "/api/sync/credentials", true, Some(json!({"listenbrainz":{"username":"onlyuser"}}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = h.json("PUT", "/api/sync/credentials", true, Some(json!({"librefm":{"username":"onlyuser"}}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = h.json("PUT", "/api/sync/credentials", true, Some(json!({"customScrobble":{"url":"ftp://bad","token":"t"}}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // Secrets never leak into /api/sync/changes
+    let (_, ch) = h.json("GET", "/api/sync/changes?since=0", true, None).await;
+    let dump = ch.to_string();
+    assert!(!dump.contains("lb-secret-tok") && !dump.contains("lf-secret-sk") && !dump.contains("cs-secret-tok"));
 }
