@@ -1,11 +1,13 @@
 pub mod art;
 pub mod connect;
+pub mod features;
 pub mod jellyfin;
 pub mod library;
 pub mod music;
 pub mod playlists;
 pub mod profile;
 pub mod queue;
+pub mod scrobble;
 pub mod settings;
 pub mod social;
 pub mod stream;
@@ -55,14 +57,18 @@ pub fn router(state: SharedState) -> Router {
         .route("/podcast/{id}/more", get(music::podcast_more))
         .route("/recommendations/{video_id}", get(music::recommendations))
         .route("/tracks/{video_id}", get(music::track))
+        .route("/tracks/{video_id}/info", get(music::track_info))
+        .route("/tracks/{video_id}/lyrics", get(music::lyrics))
         .route("/tracks/{video_id}/source", get(stream::source))
         .route("/tracks/{video_id}/youtube", get(music::youtube_match).put(music::set_youtube_match))
         .route("/tracks/{video_id}/youtube/retry", post(music::retry_youtube_match))
         .route("/missing", get(music::missing))
         .route("/stream/{video_id}", get(stream::stream))
+        .route("/stream/{video_id}/video", get(stream::video))
         .route("/stream/{video_id}/hls.m3u8", get(stream::hls))
         .route("/stream/{video_id}/seg", get(stream::live_segment))
         .route("/history", get(music::history))
+        .route("/stats", get(music::stats))
         .route("/playback", post(settings::playback_event))
         // queue
         .route("/queue", get(queue::get))
@@ -75,10 +81,15 @@ pub fn router(state: SharedState) -> Router {
         .route("/queue/clear", post(queue::clear))
         .route("/queue/shuffle", post(queue::shuffle))
         .route("/queue/autoplay", post(queue::autoplay))
+        .route("/queue/repeat", post(queue::repeat))
         .route("/player/claim", post(queue::claim_player))
         // saved playlists
         .route("/playlists", get(playlists::list).post(playlists::create))
         .route("/playlists/{id}", get(playlists::get).put(playlists::update).delete(playlists::delete))
+        .route("/playlists/{id}/meta", put(features::set_playlist_meta))
+        .route("/playlist-folders", get(features::list_folders).post(features::create_folder))
+        .route("/playlist-folders/{id}", put(features::update_folder).delete(features::delete_folder))
+        .route("/pins", get(features::list_pins).post(features::add_pin).delete(features::delete_pin))
         .route("/linked-playlists", get(playlists::linked).post(playlists::link))
         .route("/linked-playlists/{id}", delete(playlists::unlink))
         .route("/spotify-playlists", get(playlists::spotify_list).post(playlists::spotify_import))
@@ -98,6 +109,38 @@ pub fn router(state: SharedState) -> Router {
         .route("/library/sync-lastfm", post(library::sync_lastfm))
         .route("/tracks/{video_id}/liked", get(library::get_liked).put(library::set_liked))
         .route("/art", get(art::art))
+        .route("/art/search", get(art::search))
+        .route("/art/overrides", get(art::list_overrides))
+        .route("/art/override/{video_id}", put(art::set_override).delete(art::delete_override))
+        .route("/art/cache", delete(art::clear_cache))
+        // content filters, followed artists, what's new, search history/autocomplete, backup
+        .route("/filters", get(features::list_filters).post(features::add_filter).delete(features::delete_filter))
+        .route("/filters/all", delete(features::clear_filters))
+        .route("/followed-artists", get(features::list_followed_artists).post(features::follow_artist))
+        .route("/followed-artists/seed-library", post(features::seed_followed_from_library))
+        .route("/followed-artists/{id}", delete(features::unfollow_artist))
+        .route("/whats-new", get(features::whats_new))
+        .route("/whats-new/refresh", post(features::refresh_whats_new))
+        .route("/whats-new/seen", post(features::mark_whats_new_seen))
+        .route(
+            "/search/history",
+            get(features::get_search_history).post(features::add_search_history).delete(features::delete_search_history),
+        )
+        .route("/search/suggestions", get(features::search_suggestions))
+        .route("/backup/export", get(features::export_backup))
+        .route(
+            "/backup/restore",
+            post(features::restore_backup).layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        // multi-target scrobbling hub
+        .route("/scrobble/targets", get(scrobble::list_targets))
+        .route("/scrobble/targets/{id}", put(scrobble::update_target).delete(scrobble::delete_target))
+        .route("/scrobble/targets/{id}/import", post(scrobble::import_target))
+        .route("/scrobble/targets/{id}/browse-playlists", get(scrobble::browse_target_playlists))
+        .route("/scrobble/flush", post(scrobble::flush))
+        .route("/scrobble/playlists", get(scrobble::list_playlists).post(scrobble::save_playlist))
+        .route("/scrobble/playlists/{id}", get(scrobble::get_playlist).delete(scrobble::delete_playlist))
+        .route("/scrobble/playlists/{id}/sync", post(scrobble::sync_playlist))
         .route("/import/jobs", get(library::jobs))
         .route("/import/ytmusic", post(library::import_ytmusic))
         .route("/import/deezer", post(library::import_deezer))
@@ -109,6 +152,7 @@ pub fn router(state: SharedState) -> Router {
         // settings / connections
         .route("/status", get(settings::status))
         .route("/prefs", put(settings::set_prefs))
+        .route("/audio-cache", delete(settings::clear_audio_cache))
         .route("/ytdlp/update", post(settings::update_ytdlp))
         .route("/logs/youtube", get(settings::youtube_log).delete(settings::clear_youtube_log))
         .route("/logs/youtube/file", get(settings::youtube_log_file))

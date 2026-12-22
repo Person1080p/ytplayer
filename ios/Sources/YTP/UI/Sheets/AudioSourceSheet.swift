@@ -85,7 +85,15 @@ struct AudioSourceSheet: View {
             }
         }
         sentence = text
-        if tab == nil { tab = playing.map { .library($0) } ?? start.first }
+        if tab == nil {
+            if let playing, start.contains(.library(playing)) {
+                tab = .library(playing)
+            } else if start.contains(.youtube) {
+                tab = .youtube
+            } else {
+                tab = start.first
+            }
+        }
     }
 
     private func youtubeSentence(_ m: YoutubeMatch) -> String {
@@ -109,8 +117,13 @@ struct AudioSourceSheet: View {
             if ytMatch?.kind == YoutubeMatch.Kind.none || ytMatch?.missing == true { await searchYouTube() }
         case .library(let lib):
             query = track.title
+            choice = nil
             if let src = data.data.librarySources.first(where: { $0.id == lib }) {
-                choice = try? await src.choice(for: track)
+                do {
+                    choice = try await src.choice(for: track)
+                } catch {
+                    self.error = LoadFailure.from(error)?.message ?? YTPError.wrap(error).message
+                }
             }
         }
     }
@@ -146,10 +159,30 @@ struct AudioSourceSheet: View {
         searching = true
         error = nil
         let music = data.data.music
-        async let songs = try? await music.searchSongs(q, limit: 10)
-        async let videos = try? await music.searchVideos(q, limit: 10)
+        async let songsResult: Result<[Track], Error> = {
+            do { return .success(try await music.searchSongs(q, limit: 10)) }
+            catch { return .failure(error) }
+        }()
+        async let videosResult: Result<[Track], Error> = {
+            do { return .success(try await music.searchVideos(q, limit: 10)) }
+            catch { return .failure(error) }
+        }()
+        let sr = await songsResult
+        let vr = await videosResult
+        var found: [(track: Track, kind: String)] = []
+        var firstError: Error?
+        switch sr {
+        case .success(let tracks): found += tracks.map { (track: $0, kind: "Song") }
+        case .failure(let e): firstError = firstError ?? e
+        }
+        switch vr {
+        case .success(let tracks): found += tracks.map { (track: $0, kind: "Video") }
+        case .failure(let e): firstError = firstError ?? e
+        }
+        if found.isEmpty, let firstError {
+            self.error = LoadFailure.from(firstError)?.message ?? YTPError.wrap(firstError).message
+        }
         var seen = Set<String>()
-        let found = (await songs ?? []).map { (track: $0, kind: "Song") } + (await videos ?? []).map { (track: $0, kind: "Video") }
         yt = found.filter { !MediaID.isLibraryOnlyId($0.track.videoId) && seen.insert($0.track.videoId).inserted }
         searched = true
         searching = false
@@ -207,7 +240,7 @@ struct AudioSourceSheet: View {
                 }
             }
             if c.candidates.isEmpty && !searching { MutedText("Nothing in \(name) for that. Try a shorter search (just the title).") }
-        } else { Spinner() }
+        } else if error == nil { Spinner() }
     }
 
     private func modeText(_ c: LibraryChoice, _ name: String) -> String {

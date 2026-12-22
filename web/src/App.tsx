@@ -1,11 +1,12 @@
-import { useEffect, useState } from "react";
-import { Link, NavLink, Route, Routes, useLocation } from "react-router-dom";
+import { useEffect, useRef, useState } from "react";
+import { Link, NavLink, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { api } from "./lib/api";
-import { initPlayer } from "./lib/player";
-import { startConnect, stopConnect } from "./lib/connect";
+import { initPlayer, next, previous, seek, setVolume, toggle } from "./lib/player";
+import { startConnect, stopConnect, useConnect } from "./lib/connect";
 import { loadProfile, useProfile } from "./lib/profile";
 import { loadLibraryIds } from "./lib/library";
 import { fetchStatus } from "./lib/serverStatus";
+import { useStore } from "./lib/store";
 import ProfileToggle from "./components/ProfileToggle";
 import { useTailnet } from "./lib/tailnet";
 import { setToken as saveToken, useConnection, useTransportReady, watchConnection } from "./lib/transport";
@@ -21,6 +22,37 @@ import QueuePage from "./pages/QueuePage";
 import { PlaylistDetail, PlaylistsPage, SpotifyPlaylistPage } from "./pages/Playlists";
 import Library from "./pages/Library";
 import Settings from "./pages/Settings";
+import StatsRecap from "./pages/StatsRecap";
+import HistoryPage from "./pages/HistoryPage";
+import WhatsNew from "./pages/WhatsNew";
+import SocialHub from "./pages/SocialHub";
+import ScrobblePlaylistPage from "./pages/ScrobblePlaylistPage";
+
+type MiniIconProps = { size?: number };
+const miniSvg = (d: string) =>
+  function MiniIcon({ size = 18 }: MiniIconProps) {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden
+      >
+        <path d={d} />
+      </svg>
+    );
+  };
+
+const BellIcon = miniSvg("M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0");
+const ChartIcon = miniSvg("M18 20V10M12 20V4M6 20v-6");
+const ClockIcon = miniSvg("M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zM12 6v6l4 2");
+const UsersIcon = miniSvg("M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M9 7a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75");
+const DevicesIcon = miniSvg("M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6zM8 20h8M12 16v4");
 
 const NAV = [
   { to: "/", label: "Home", icon: HomeIcon, end: true },
@@ -29,6 +61,13 @@ const NAV = [
   { to: "/playlists", label: "Playlists", icon: ListIcon },
   { to: "/library", label: "Library", icon: LibraryIcon },
   { to: "/settings", label: "Settings", icon: SettingsIcon },
+];
+
+const DISCOVER_NAV = [
+  { to: "/whats-new", label: "What's New", icon: BellIcon },
+  { to: "/stats", label: "Recap", icon: ChartIcon },
+  { to: "/history", label: "History", icon: ClockIcon },
+  { to: "/social", label: "Jam & Collab", icon: UsersIcon },
 ];
 
 function Login({ onDone }: { onDone: () => void }) {
@@ -91,9 +130,15 @@ function ConnectionBanner() {
 }
 
 export default function App() {
+  const nav = useNavigate();
   const ready = useTransportReady();
   const conn = useConnection((s) => s.conn);
   const [auth, setAuth] = useState<"unknown" | "ok" | "needed">("unknown");
+  const openConnect = useStore((s) => s.openConnect);
+  const devices = useConnect((s) => s.devices);
+  const selfDeviceId = useConnect((s) => s.deviceId);
+  const otherDevices = devices.filter((d) => d.deviceId !== selfDeviceId).length;
+  const prevVolRef = useRef(1);
 
   // Direct if the page's own address reaches the server, otherwise the Tailscale fallback.
   // Runs in the background and keeps re-checking; the UI never waits on it.
@@ -126,6 +171,94 @@ export default function App() {
     }
   }, [online]);
 
+  // Global Desktop Keyboard Shortcuts
+  useEffect(() => {
+    if (auth === "needed") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName ?? "";
+      const isEditable =
+        tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(target?.isContentEditable);
+
+      if (e.key === "Escape") {
+        const s = useStore.getState();
+        const anySheet = Boolean(
+          s.menuTrack ||
+            s.playlistPickerTracks ||
+            s.plexMatchTrack ||
+            s.audioEffectsOpen ||
+            s.sleepTimerOpen ||
+            s.connectOpen ||
+            s.trackInfoOf ||
+            s.artworkPickerOf ||
+            s.lyricsShareOf,
+        );
+        if (!anySheet && s.nowPlayingOpen) {
+          s.setNowPlaying(false);
+        }
+        return;
+      }
+
+      if (isEditable) return;
+
+      if ((e.key === " " || e.code === "Space") && !e.altKey) {
+        e.preventDefault();
+        toggle();
+        return;
+      }
+
+      if ((e.shiftKey || e.altKey) && e.key === "ArrowRight") {
+        e.preventDefault();
+        next();
+        return;
+      }
+
+      if ((e.shiftKey || e.altKey) && e.key === "ArrowLeft") {
+        e.preventDefault();
+        previous();
+        return;
+      }
+
+      if (!e.shiftKey && !e.altKey && (e.key === "ArrowRight" || e.key === "ArrowLeft")) {
+        const isSliderOrButton =
+          tag === "BUTTON" ||
+          target?.getAttribute("role") === "slider" ||
+          Boolean(target?.closest('[role="slider"]'));
+        if (isSliderOrButton) return;
+        e.preventDefault();
+        const cur = useStore.getState().position;
+        seek(cur + (e.key === "ArrowRight" ? 5 : -5));
+        return;
+      }
+
+      if ((e.key === "m" || e.key === "M") && !e.altKey) {
+        const vol = useStore.getState().volume;
+        if (vol > 0) {
+          prevVolRef.current = vol;
+          setVolume(0);
+        } else {
+          setVolume(prevVolRef.current > 0 ? prevVolRef.current : 1);
+        }
+        return;
+      }
+
+      if (e.key === "/" && !e.altKey) {
+        e.preventDefault();
+        nav("/search");
+        setTimeout(() => {
+          const inp = document.querySelector<HTMLInputElement>(
+            'input[data-search-input="true"], input[type="search"]',
+          );
+          inp?.focus();
+          inp?.select();
+        }, 40);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [auth, nav]);
+
   if (auth === "needed") return <Login onDone={() => setAuth("ok")} />;
 
   return (
@@ -139,8 +272,47 @@ export default function App() {
             <Icon size={20} /> <span>{label}</span>
           </NavLink>
         ))}
+        <div
+          style={{
+            marginTop: 8,
+            paddingTop: 8,
+            borderTop: "1px solid var(--border, var(--line))",
+            display: "flex",
+            flexDirection: "column",
+            gap: 1,
+          }}
+        >
+          {DISCOVER_NAV.map(({ to, label, icon: Icon }) => (
+            <NavLink
+              key={to}
+              to={to}
+              className="nav-link"
+              style={{ padding: "7px 12px", fontSize: 13 }}
+            >
+              <Icon size={17} /> <span>{label}</span>
+            </NavLink>
+          ))}
+        </div>
         {online && (
-          <div className="sidebar-foot">
+          <div className="sidebar-foot" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <button
+              type="button"
+              className="nav-link"
+              onClick={openConnect}
+              style={{ padding: "7px 10px", fontSize: 13, width: "100%", textAlign: "left" }}
+              title="Connected devices & playback handoff"
+            >
+              <DevicesIcon size={17} />
+              <span style={{ flex: 1 }}>Devices</span>
+              {otherDevices > 0 && (
+                <span
+                  className="pill on"
+                  style={{ fontSize: 11, padding: "1px 7px", lineHeight: 1.3 }}
+                >
+                  {otherDevices}
+                </span>
+              )}
+            </button>
             <ProfileToggle />
           </div>
         )}
@@ -159,8 +331,13 @@ export default function App() {
           <Route path="/playlists" element={<PlaylistsPage />} />
           <Route path="/playlists/:id" element={<PlaylistDetail />} />
           <Route path="/spotify/:id" element={<SpotifyPlaylistPage />} />
+          <Route path="/scrobble-playlist/:id" element={<ScrobblePlaylistPage />} />
           <Route path="/library" element={<Library />} />
           <Route path="/settings" element={<Settings />} />
+          <Route path="/stats" element={<StatsRecap />} />
+          <Route path="/history" element={<HistoryPage />} />
+          <Route path="/whats-new" element={<WhatsNew />} />
+          <Route path="/social" element={<SocialHub />} />
           <Route path="/oauth/:provider" element={<OAuthReturn />} />
         </Routes>
       </main>

@@ -37,6 +37,8 @@ pub struct HomeItem {
 pub struct Shelf {
     pub title: String,
     pub items: Vec<HomeItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u32>,
 }
 
 /// Search across everything (not just songs): the best match, then results by kind.

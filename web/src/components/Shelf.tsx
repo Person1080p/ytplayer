@@ -1,9 +1,9 @@
 import { Link, useNavigate } from "react-router-dom";
-import type { HomeItem, Shelf } from "../lib/api";
+import type { HomeItem, Shelf, Track } from "../lib/api";
 import { playRadio, playTracks } from "../lib/player";
 import { usePressMenu } from "../lib/pressMenu";
-import { useStore } from "../lib/store";
-import { PlayIcon } from "./Icons";
+import { currentTrack, useStore } from "../lib/store";
+import { MoreIcon, PlayIcon } from "./Icons";
 import { Cover } from "./TrackRow";
 
 /** Where a card leads: artist page, album/playlist, or (for songs) nowhere — songs play. */
@@ -46,10 +46,63 @@ export function Card({ item, size = 148, onPlay }: { item: HomeItem; size?: numb
   );
 }
 
-/** A titled, horizontally scrolling row of cards. */
+/** Compact song row for multi-row Quick Picks style shelves. */
+function QuickPickRow({ item, track, onPlay }: { item: HomeItem; track: Track; onPlay: () => void }) {
+  const openMenu = useStore((s) => s.openMenu);
+  const playingId = useStore((s) => currentTrack(s)?.videoId);
+  const isActive = playingId === track.videoId;
+  const press = usePressMenu(() => openMenu(track));
+
+  return (
+    <div
+      className={`shelf-song-row track-row ${isActive ? "active" : ""}`}
+      style={{
+        display: "flex",
+        alignItems: "center",
+        gap: 6,
+        padding: "4px 2px",
+        borderRadius: 10,
+        minHeight: 56,
+      }}
+    >
+      <button
+        className="track-main"
+        onClick={onPlay}
+        {...press}
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 10,
+          flex: 1,
+          minWidth: 0,
+          textAlign: "left",
+          padding: 4,
+        }}
+      >
+        <Cover src={item.thumbnail ?? track.thumbnail} size={46} videoId={track.videoId} />
+        <div className="track-text" style={{ minWidth: 0, flex: 1 }}>
+          <div className="track-title" style={isActive ? { color: "var(--accent)" } : undefined}>
+            {item.title}
+          </div>
+          <div className="track-sub">{item.subtitle || track.artist}</div>
+        </div>
+      </button>
+      <button
+        className="icon-btn"
+        aria-label="More"
+        onClick={() => openMenu(track)}
+        style={{ width: 34, height: 34 }}
+      >
+        <MoreIcon size={18} />
+      </button>
+    </div>
+  );
+}
+
+/** A titled, horizontally scrolling row of cards, or a multi-row song grid (Quick Picks). */
 export function ShelfView({ shelf, more }: { shelf: Shelf; more?: string | null }) {
   const songs = shelf.items.filter((i) => i.track);
-  const allSongs = songs.length === shelf.items.length;
+  const allSongs = songs.length === shelf.items.length && songs.length > 0;
   // Quick-pick style shelves (all songs) play in order; single songs elsewhere start a radio.
   const playFrom = (item: HomeItem) =>
     allSongs && songs.length > 1
@@ -59,6 +112,17 @@ export function ShelfView({ shelf, more }: { shelf: Shelf; more?: string | null 
             songs.indexOf(item),
           )
       : undefined;
+
+  const rowCount = shelf.rows && shelf.rows >= 2 && allSongs ? shelf.rows : 0;
+
+  // Group items into vertical columns of `rowCount` rows for horizontal Quick Picks scrolling.
+  const columns: HomeItem[][] = [];
+  if (rowCount >= 2) {
+    for (let i = 0; i < shelf.items.length; i += rowCount) {
+      columns.push(shelf.items.slice(i, i + rowCount));
+    }
+  }
+
   return (
     <section className="shelf">
       <div className="shelf-head">
@@ -76,11 +140,50 @@ export function ShelfView({ shelf, more }: { shelf: Shelf; more?: string | null 
           )}
         </div>
       </div>
-      <div className="shelf-scroll">
-        {shelf.items.map((item, i) => (
-          <Card key={i} item={item} onPlay={playFrom(item)} />
-        ))}
-      </div>
+
+      {rowCount >= 2 ? (
+        <div
+          className="shelf-scroll shelf-grid-rows"
+          style={{
+            display: "flex",
+            gap: 14,
+            overflowX: "auto",
+            overscrollBehaviorX: "contain",
+            scrollSnapType: "x proximity",
+            paddingBottom: 6,
+          }}
+        >
+          {columns.map((col, ci) => (
+            <div
+              key={ci}
+              className="shelf-col"
+              style={{
+                flex: "0 0 min(320px, 84vw)",
+                scrollSnapAlign: "start",
+                display: "flex",
+                flexDirection: "column",
+                gap: 2,
+                minWidth: 0,
+              }}
+            >
+              {col.map((item, ri) => (
+                <QuickPickRow
+                  key={`${item.track!.videoId}-${ci}-${ri}`}
+                  item={item}
+                  track={item.track!}
+                  onPlay={playFrom(item) ?? (() => playRadio(item.track!))}
+                />
+              ))}
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="shelf-scroll">
+          {shelf.items.map((item, i) => (
+            <Card key={i} item={item} onPlay={playFrom(item)} />
+          ))}
+        </div>
+      )}
     </section>
   );
 }

@@ -22,6 +22,9 @@ pub struct PlaylistSummary {
     count: i64,
     updated_at: i64,
     thumbnail: Option<String>,
+    folder_id: Option<i64>,
+    description: Option<String>,
+    custom_cover: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -30,6 +33,9 @@ pub struct Playlist {
     id: i64,
     name: String,
     tracks: Vec<Track>,
+    folder_id: Option<i64>,
+    description: Option<String>,
+    custom_cover: Option<String>,
 }
 
 pub async fn list(State(st): State<SharedState>) -> ApiResult<Vec<PlaylistSummary>> {
@@ -40,11 +46,23 @@ pub async fn list(State(st): State<SharedState>) -> ApiResult<Vec<PlaylistSummar
                 "SELECT p.id, p.name, p.updated_at,
                         (SELECT COUNT(*) FROM playlist_items i WHERE i.playlist_id=p.id),
                         (SELECT t.thumbnail FROM playlist_items i JOIN tracks t ON t.video_id=i.video_id
-                          WHERE i.playlist_id=p.id ORDER BY i.pos LIMIT 1)
-                 FROM playlists p ORDER BY p.updated_at DESC",
+                          WHERE i.playlist_id=p.id ORDER BY i.pos LIMIT 1),
+                        m.folder_id, m.description, m.cover_data
+                 FROM playlists p
+                 LEFT JOIN playlist_meta m ON m.playlist_id = p.id
+                 ORDER BY p.updated_at DESC",
             )?;
             let rows = stmt.query_map([], |r| {
-                Ok(PlaylistSummary { id: r.get(0)?, name: r.get(1)?, updated_at: r.get(2)?, count: r.get(3)?, thumbnail: r.get(4)? })
+                Ok(PlaylistSummary {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    updated_at: r.get(2)?,
+                    count: r.get(3)?,
+                    thumbnail: r.get(4)?,
+                    folder_id: r.get(5)?,
+                    description: r.get(6)?,
+                    custom_cover: r.get(7)?,
+                })
             })?;
             rows.collect()
         })
@@ -80,14 +98,23 @@ pub async fn create(State(st): State<SharedState>, Json(b): Json<CreateBody>) ->
             Ok(id)
         })
         .await?;
-    Ok(Json(Playlist { id, name, tracks: b.tracks }))
+    Ok(Json(Playlist { id, name, tracks: b.tracks, folder_id: None, description: None, custom_cover: None }))
 }
 
 pub async fn get(State(st): State<SharedState>, Path(id): Path<i64>) -> ApiResult<Playlist> {
     let res = st
         .db
         .call(move |c| {
-            let Some(name) = c.query_row("SELECT name FROM playlists WHERE id=?1", [id], |r| r.get::<_, String>(0)).optional()? else {
+            let Some((name, folder_id, description, custom_cover)) = c
+                .query_row(
+                    "SELECT p.name, m.folder_id, m.description, m.cover_data
+                     FROM playlists p LEFT JOIN playlist_meta m ON m.playlist_id = p.id
+                     WHERE p.id=?1",
+                    [id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?)),
+                )
+                .optional()?
+            else {
                 return Ok(None);
             };
             let mut stmt = c.prepare(
@@ -96,7 +123,7 @@ pub async fn get(State(st): State<SharedState>, Path(id): Path<i64>) -> ApiResul
                  WHERE i.playlist_id=?1 ORDER BY i.pos",
             )?;
             let tracks = stmt.query_map([id], row_to_track)?.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(Some(Playlist { id, name, tracks }))
+            Ok(Some(Playlist { id, name, tracks, folder_id, description, custom_cover }))
         })
         .await?;
     res.map(Json).ok_or(AppError::NotFound)

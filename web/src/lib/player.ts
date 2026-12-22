@@ -13,9 +13,26 @@
 // `volume` and only lets an element that has already played auto-advance in the
 // background, so there a single element is kept and only the download is done ahead.
 
-import { api, bumpSourceRev, fetchAudio, hlsUrl, randomId, streamUrl, type AudioSource, type InsertAt, type SourceInfo, type Queue, type QueueItem, type Track } from "./api";
+import {
+  api,
+  bumpSourceRev,
+  fetchAudio,
+  hlsUrl,
+  randomId,
+  streamUrl,
+  type AudioSource,
+  type InsertAt,
+  type Queue,
+  type QueueItem,
+  type RepeatMode,
+  type SourceInfo,
+  type Track,
+} from "./api";
+import { attachAudioElements, getAudioEffectsState, resumeAudioContext, setTrackLoudnessDb } from "./audioEffects";
 import { invalidateLocal, localUrl, needsDecision, prepareLocal, skipLocal } from "./localFolder";
-import { useStore } from "./store";
+import { getOfflineBlobUrl, isDownloaded, isOfflineMode } from "./offlineDownloads";
+import { configureSleepTimer, getSleepTimerSnapshot, onTrackEndedForSleepTimer } from "./sleepTimer";
+import { refreshArtworkOverrides, useStore } from "./store";
 import { apiFetch, detectConnection, isTailnet } from "./transport";
 import { loadProfile } from "./profile";
 import { opusOk, qualityBudget, reportSpeed, reportStall } from "./quality";
@@ -27,6 +44,7 @@ function makeAudio() {
   return a;
 }
 const els = [makeAudio(), makeAudio()];
+attachAudioElements(els);
 /** The element playing the current queue item. */
 let audio = els[0];
 const spareEl = () => (audio === els[0] ? els[1] : els[0]);
@@ -84,7 +102,10 @@ function readVolume() {
 }
 /** Master volume, 0–1. Element volumes (crossfades included) are scaled by it. */
 let volume = readVolume();
-for (const el of els) el.volume = volume;
+/** Sleep timer fade-out multiplier, 0–1 (1 when not fading). */
+let sleepFadeFactor = 1;
+const effectiveVolume = () => Math.max(0, Math.min(1, volume * sleepFadeFactor));
+for (const el of els) el.volume = effectiveVolume();
 useStore.setState({ volume });
 export function setVolume(v: number) {
   if (!volumeAdjustable) return;
@@ -96,7 +117,92 @@ export function setVolume(v: number) {
   }
   useStore.setState({ volume });
   // A running crossfade picks the new level up on its next step.
-  if (!fade) audio.volume = volume;
+  if (!fade) audio.volume = effectiveVolume();
+}
+function setSleepFadeFactor(f: number) {
+  sleepFadeFactor = Math.max(0, Math.min(1, f));
+  if (!crossfadeSupported) return;
+  if (!fade) audio.volume = effectiveVolume();
+}
+
+// ---- resume playback position (per profile, per device) ----------------------------------
+
+type SavedResumePos = { uid: string; videoId: string; time: number; at: number };
+const RESUME_POS_PREFIX = "ytp.resumePos.";
+let lastResumeSaveAt = 0;
+let pendingSeek: { videoId: string; time: number; retries: number } | null = null;
+
+function resumeKey(profile?: string) {
+  return `${RESUME_POS_PREFIX}${profile || followedProfile || "main"}`;
+}
+
+function readSavedResumePos(profile?: string): SavedResumePos | null {
+  try {
+    const raw = localStorage.getItem(resumeKey(profile));
+    if (!raw) return null;
+    const p = JSON.parse(raw) as Partial<SavedResumePos>;
+    if (typeof p.uid === "string" && typeof p.videoId === "string" && typeof p.time === "number" && isFinite(p.time)) {
+      return { uid: p.uid, videoId: p.videoId, time: p.time, at: typeof p.at === "number" ? p.at : 0 };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function saveResumePos(force = false) {
+  const now = Date.now();
+  if (!force && now - lastResumeSaveAt < 5000) return;
+  const q = get().queue;
+  const cur = current();
+  if (!q || !cur || cur.uid !== loadedUid || pending || isSilent()) return;
+  const t = audio.currentTime;
+  if (!isFinite(t) || t < 1) return;
+  lastResumeSaveAt = now;
+  const payload: SavedResumePos = { uid: cur.uid, videoId: cur.track.videoId, time: t, at: now };
+  try {
+    localStorage.setItem(resumeKey(q.profile), JSON.stringify(payload));
+  } catch {
+    /* private mode or quota exceeded */
+  }
+}
+
+function clearSavedResumePos(profile?: string) {
+  try {
+    localStorage.removeItem(resumeKey(profile ?? get().queue?.profile));
+  } catch {
+    /* ignore */
+  }
+}
+
+function tryApplyPendingSeek(el: HTMLAudioElement) {
+  const ps = pendingSeek;
+  if (!ps || el !== audio || activeVideoId !== ps.videoId || isSilentEl(el)) return;
+  if (el.readyState < 1) return;
+  const dur = el.duration;
+  const target = isFinite(dur) && dur > 1 ? Math.min(ps.time, dur - 0.5) : ps.time;
+  if (target <= 0.5) {
+    pendingSeek = null;
+    return;
+  }
+  if (Math.abs(el.currentTime - target) <= 1.5) {
+    pendingSeek = null;
+    return;
+  }
+  const canSeekNow = seekableAt(el, target) || el.readyState >= 3;
+  if (!canSeekNow && ps.retries < 3) {
+    ps.retries++;
+    return;
+  }
+  pendingSeek = null;
+  quiet();
+  try {
+    el.currentTime = target;
+    seekTarget = { el, t: target };
+    set({ position: target });
+  } catch {
+    /* ignore unseekable stream */
+  }
 }
 
 let loadedUid: string | null = null;
@@ -200,6 +306,8 @@ const nativeHls = (() => {
 const hlsFailed = new Set<string>();
 /** Where the server last said each song plays from (`/source`). */
 const knownSource = new Map<string, AudioSource>();
+/** Measured track loudness (LUFS) returned by `/source`. */
+const knownLoudness = new Map<string, number | null>();
 
 /**
  * Safari plays YouTube songs from an HLS playlist of the file (`hlsUrl`): read as a plain file it
@@ -221,6 +329,8 @@ function sourceFirst(id: string): Promise<SourceInfo | null> {
   return api.source(id).then(
     (s) => {
       knownSource.set(id, s.source);
+      knownLoudness.set(id, s.loudnessDb ?? null);
+      if (activeVideoId === id) setTrackLoudnessDb(s.loudnessDb ?? null);
       return s;
     },
     () => null,
@@ -373,6 +483,7 @@ function switchQuality(): boolean {
       .source(videoId)
       .then((r) => {
         knownSource.set(videoId, r.source);
+        knownLoudness.set(videoId, r.loudnessDb ?? null);
         setKbps(el, videoId, r.kbps ?? typicalKbps(r.source));
         if (swap === s) s.source = r.source;
       })
@@ -564,6 +675,7 @@ let playerDevice: string | null = null;
 let claim: { state: "sent" | "ok" | "failed"; echoed: boolean } | null = null;
 
 function claimPlayer() {
+  if (isOfflineMode()) return;
   if (playerDevice === deviceId) return;
   playerDevice = deviceId;
   const c: NonNullable<typeof claim> = { state: "sent", echoed: false };
@@ -609,6 +721,7 @@ function otherDevicePlaying(id: string) {
 // ---- reporting -------------------------------------------------------------------------
 
 function report(event: "start" | "progress" | "end") {
+  if (isOfflineMode()) return;
   if (!sessionTrack || !sessionId) return;
   lastReportAt = Date.now();
   // The server's answer says who has the player; it only counts against this device's claim if
@@ -642,20 +755,88 @@ function beginSession(track: Track) {
 
 // ---- loading ---------------------------------------------------------------------------
 
-function setSrc(track: Track, autoplay: boolean, fadeSeconds = 0) {
+function setSrc(track: Track, autoplay: boolean, fadeSeconds = 0, startAt?: number) {
   recoveries = 0;
   // A quality switch being prepared in the spare element: that element is about to be reused.
   cancelSwap();
   const token = ++loadToken;
   pending = true;
+  pendingSeek =
+    startAt != null && isFinite(startAt) && startAt > 0.5
+      ? { videoId: track.videoId, time: startAt, retries: 0 }
+      : null;
+  setTrackLoudnessDb(knownLoudness.get(track.videoId) ?? null);
   // `playing`: what it will do once loaded, so the button shows that (with the loading ring).
-  set({ source: null, position: 0, duration: track.duration ?? 0, buffering: true, buffered: [], streamKbps: null, playing: autoplay });
+  set({
+    source: null,
+    position: pendingSeek ? pendingSeek.time : 0,
+    duration: track.duration ?? 0,
+    buffering: true,
+    buffered: [],
+    streamKbps: null,
+    playing: autoplay,
+  });
   updateMediaSession(track);
   scheduleWarmNext();
   quiet();
+  // Prefer a locally downloaded offline copy before hitting the server.
+  if (isDownloaded(track.videoId)) {
+    const el = spareEl();
+    if (
+      dual &&
+      spare &&
+      spare.el === el &&
+      spare.videoId === track.videoId &&
+      spare.key === `offline:${track.videoId}` &&
+      spare.ready &&
+      !el.error
+    ) {
+      spare = null;
+      if (!fadeSeconds) endFade();
+      set({ source: "cache", streamKbps: null });
+      activate(el, track.videoId, autoplay, fadeSeconds);
+      return;
+    }
+    if (autoplay && !unlocked) unlockAudio();
+    void getOfflineBlobUrl(track.videoId).then((blobUrl) => {
+      if (token !== loadToken) return;
+      if (blobUrl) {
+        loadOfflineBlob(track, blobUrl, autoplay, fadeSeconds);
+        return;
+      }
+      continueSetSrc(track, autoplay, fadeSeconds, token);
+    });
+    return;
+  }
+  continueSetSrc(track, autoplay, fadeSeconds, token);
+}
+
+function loadOfflineBlob(track: Track, blobUrl: string, autoplay: boolean, fadeSeconds: number) {
+  if (dual) {
+    if (!fadeSeconds) endFade();
+    const el = spareEl();
+    if (spare?.el === el) spare = null;
+    el.src = blobUrl;
+    assign(el, track.videoId, blobUrl);
+    set({ source: "cache", streamKbps: null });
+    activate(el, track.videoId, autoplay, fadeSeconds);
+    return;
+  }
+  audio.src = blobUrl;
+  assign(audio, track.videoId, blobUrl);
+  activeVideoId = track.videoId;
+  loaded();
+  set({ source: "cache", streamKbps: null });
+  const rate = getAudioEffectsState().playbackSpeed;
+  if (Math.abs(audio.playbackRate - rate) > 0.001) audio.playbackRate = rate;
+  if (autoplay) audio.play().catch(() => {});
+  else set({ buffering: false });
+}
+
+function continueSetSrc(track: Track, autoplay: boolean, fadeSeconds: number, token: number) {
   // Whether it plays from the music folder on this device is decided first (only when one is set
   // up and on; the server is asked about the sources ahead of it).
-  if (needsDecision(track.videoId)) {
+  if (!isOfflineMode() && needsDecision(track.videoId)) {
     void prepareLocal(track).then(() => token === loadToken && loadSrc(track, autoplay, fadeSeconds, token));
     return;
   }
@@ -663,9 +844,17 @@ function setSrc(track: Track, autoplay: boolean, fadeSeconds = 0) {
 }
 
 function loadSrc(track: Track, autoplay: boolean, fadeSeconds: number, token: number) {
+  const local = localUrl(track.videoId);
+  if (!local && isOfflineMode()) {
+    endFade();
+    audio.pause();
+    loaded();
+    set({ buffering: false, playing: false });
+    get().toastMsg("Offline mode: song not downloaded");
+    return;
+  }
   if (dual) return setSrcDual(track, autoplay, fadeSeconds, token);
 
-  const local = localUrl(track.videoId);
   if (!local && hlsWanted()) return loadAfterSource(track, autoplay, token);
   if (local || !isTailnet()) {
     const url = local ?? playUrl(track);
@@ -673,6 +862,8 @@ function loadSrc(track: Track, autoplay: boolean, fadeSeconds: number, token: nu
     assign(audio, track.videoId, url);
     activeVideoId = track.videoId;
     loaded();
+    const rate = getAudioEffectsState().playbackSpeed;
+    if (Math.abs(audio.playbackRate - rate) > 0.001) audio.playbackRate = rate;
     if (autoplay) audio.play().catch(() => {});
     if (local) set({ source: "local", streamKbps: null });
     else fetchSource(audio, track.videoId, token);
@@ -690,6 +881,8 @@ function loadSrc(track: Track, autoplay: boolean, fadeSeconds: number, token: nu
       activeVideoId = track.videoId;
       loaded();
       set({ source: l.source, streamKbps: l.kbps });
+      const rate = getAudioEffectsState().playbackSpeed;
+      if (Math.abs(audio.playbackRate - rate) > 0.001) audio.playbackRate = rate;
       if (autoplay) audio.play().catch(() => {});
       else set({ buffering: false });
     })
@@ -714,8 +907,11 @@ function loadAfterSource(track: Track, autoplay: boolean, token: number) {
       loaded();
       if (s) {
         setKbps(audio, id, s.kbps ?? typicalKbps(s.source));
+        setTrackLoudnessDb(s.loudnessDb ?? null);
         set({ source: s.source });
       }
+      const rate = getAudioEffectsState().playbackSpeed;
+      if (Math.abs(audio.playbackRate - rate) > 0.001) audio.playbackRate = rate;
       if (autoplay) audio.play().catch(() => {});
     });
 }
@@ -785,8 +981,12 @@ function fetchSource(el: HTMLAudioElement, videoId: string, token: number) {
     .source(videoId)
     .then((s) => {
       knownSource.set(videoId, s.source);
+      knownLoudness.set(videoId, s.loudnessDb ?? null);
       setKbps(el, videoId, s.kbps ?? typicalKbps(s.source));
-      if (token === loadToken) set({ source: s.source });
+      if (token === loadToken) {
+        setTrackLoudnessDb(s.loudnessDb ?? null);
+        set({ source: s.source });
+      }
     })
     .catch(() => {});
 }
@@ -799,13 +999,16 @@ function activate(el: HTMLAudioElement, videoId: string, autoplay: boolean, fade
   activeVideoId = videoId;
   lastReportAt = 0;
   quiet();
+  setTrackLoudnessDb(knownLoudness.get(videoId) ?? null);
+  const rate = getAudioEffectsState().playbackSpeed;
+  if (Math.abs(el.playbackRate - rate) > 0.001) el.playbackRate = rate;
   set({ streamKbps: info.get(el)?.kbps ?? null });
   publishBuffered();
   if (fadeSeconds > 0 && old !== el && !old.paused && !isSilentEl(old)) {
     el.volume = 0;
     startFade(old, el, fadeSeconds);
   } else {
-    el.volume = volume;
+    el.volume = effectiveVolume();
     if (old !== el) {
       old.pause();
       resetEl(old);
@@ -813,6 +1016,7 @@ function activate(el: HTMLAudioElement, videoId: string, autoplay: boolean, fade
   }
   if (autoplay) el.play().catch(() => {});
   else set({ playing: false, buffering: false });
+  if (el.readyState >= 1) tryApplyPendingSeek(el);
   if (el.readyState >= 3) set({ buffering: false });
   if (isFinite(el.duration)) set({ duration: el.duration });
 }
@@ -839,18 +1043,40 @@ function maybePreload() {
   // `swap`: the spare element is busy with the playing song at a lower quality.
   if (!dual || fade || swap) return;
   const q = get().queue;
+  if (q?.repeatMode === "one") return;
   const cur = current();
-  const n = q?.items[q.index + 1];
+  const n = q?.items[q.index + 1] ?? (q?.repeatMode === "all" && q.items.length > 1 ? q.items[0] : undefined);
   if (!cur || cur.uid !== loadedUid || cur.track.videoId !== activeVideoId || !audio.src || isSilent()) return;
   if (!n) return;
   const videoId = n.track.videoId;
   const el = spareEl();
-  if (needsDecision(videoId)) {
+  if (isDownloaded(videoId)) {
+    const key = `offline:${videoId}`;
+    if (spare && spare.el === el && spare.videoId === videoId && spare.key === key) return;
+    if (!currentLoaded()) return;
+    const entry: NonNullable<typeof spare> = { el, videoId, key, ready: false };
+    spare = entry;
+    void getOfflineBlobUrl(videoId).then((blobUrl) => {
+      if (spare !== entry || el === audio) return;
+      if (!blobUrl) {
+        spare = null;
+        return;
+      }
+      el.src = blobUrl;
+      assign(el, videoId, blobUrl);
+      el.load();
+      entry.source = "cache";
+      entry.ready = true;
+    });
+    return;
+  }
+  if (!isOfflineMode() && needsDecision(videoId)) {
     // Decide (music folder or server) once the current song has loaded, then preload.
     if (currentLoaded()) void prepareLocal(n.track).then(() => maybePreload());
     return;
   }
   const local = localUrl(videoId);
+  if (!local && isOfflineMode()) return;
   const key = local ?? playUrl(n.track); // includes the quality budget
   if (spare && spare.el === el && spare.videoId === videoId) {
     // Already preloaded. Redo it only if the quality budget changed and it isn't fully loaded yet.
@@ -881,6 +1107,8 @@ function maybePreload() {
     api
       .source(videoId)
       .then((s) => {
+        knownSource.set(videoId, s.source);
+        knownLoudness.set(videoId, s.loudnessDb ?? null);
         entry.source = s.source;
         setKbps(el, videoId, s.kbps ?? typicalKbps(s.source));
       })
@@ -914,9 +1142,10 @@ function startFade(old: HTMLAudioElement, neu: HTMLAudioElement, seconds: number
       start = performance.now();
     }
     const t = Math.min(1, (performance.now() - start) / ms);
+    const base = effectiveVolume();
     // Equal-power curve: the overall loudness stays even through the fade.
-    neu.volume = volume * Math.sin((t * Math.PI) / 2);
-    old.volume = volume * Math.cos((t * Math.PI) / 2);
+    neu.volume = base * Math.sin((t * Math.PI) / 2);
+    old.volume = base * Math.cos((t * Math.PI) / 2);
     if (t >= 1 || old.ended) endFade();
   };
   fade = { old, neu, timer: setInterval(step, 50) };
@@ -927,9 +1156,9 @@ function endFade() {
   const { old, neu, timer } = fade;
   fade = null;
   clearInterval(timer);
-  neu.volume = volume;
+  neu.volume = effectiveVolume();
   old.pause();
-  old.volume = volume;
+  old.volume = effectiveVolume();
   resetEl(old);
   maybePreload();
 }
@@ -937,23 +1166,28 @@ function endFade() {
 /** Start the next song early and fade across, `crossfade` seconds before the end. */
 function checkCrossfade() {
   if (!dual || crossfade <= 0 || fade || audio.paused || isSilent()) return;
+  if (getSleepTimerSnapshot().mode === "endOfTrack") return;
   const d = audio.duration;
   if (!isFinite(d) || d < crossfade * 2 + 5) return; // short tracks just play out
   const remaining = d - audio.currentTime;
   if (remaining > crossfade || remaining <= 0.2) return;
   const q = get().queue;
   const cur = current();
-  if (!q || !cur || cur.track.videoId !== activeVideoId || !q.items[q.index + 1]) return;
+  if (!q || !cur || cur.track.videoId !== activeVideoId) return;
+  if (q.repeatMode === "one") return;
+  const hasNext = !!q.items[q.index + 1] || (q.repeatMode === "all" && q.items.length > 1);
+  if (!hasNext) return;
   next(true, remaining);
 }
 
 /** Call inside a click handler so mobile browsers allow playback to start. `auto`: not the user's doing. */
-function prime(track: Track, fadeSeconds = 0, auto = false) {
+function prime(track: Track, fadeSeconds = 0, auto = false, startAt?: number) {
   if (!auto) failedInARow = 0;
   pendingVideoId = track.videoId;
-  if (isTailnet()) unlockAudio();
+  resumeAudioContext();
+  if (isTailnet() || isDownloaded(track.videoId)) unlockAudio();
   beginSession(track);
-  setSrc(track, true, fadeSeconds);
+  setSrc(track, true, fadeSeconds, startAt);
 }
 
 let followedProfile: string | undefined;
@@ -1009,8 +1243,11 @@ function scheduleWarmNext() {
   warmTimer = setTimeout(
     () => {
       const q = get().queue;
+      if (q?.repeatMode === "one") return;
       const next = q?.items[q.index + 1];
       if (!next) return;
+      if (isDownloaded(next.track.videoId)) return;
+      if (isOfflineMode()) return;
       if (needsDecision(next.track.videoId)) void prepareLocal(next.track);
       if (localUrl(next.track.videoId)) return;
       if (isTailnet()) {
@@ -1076,9 +1313,18 @@ on("playing", () => {
   claimPlayer();
   if (lastReportAt === 0) report("start");
 });
-on("pause", () => set({ playing: false }));
+on("pause", () => {
+  set({ playing: false });
+  saveResumePos(true);
+});
 on("waiting", () => set({ buffering: true }));
-on("canplay", () => set({ buffering: false }));
+on("loadedmetadata", (el) => {
+  tryApplyPendingSeek(el);
+});
+on("canplay", (el) => {
+  set({ buffering: false });
+  tryApplyPendingSeek(el);
+});
 on("seeked", () => set({ position: shownTime() }));
 on("durationchange", () => {
   if (isFinite(audio.duration)) set({ duration: audio.duration });
@@ -1092,7 +1338,10 @@ on("timeupdate", () => {
   set({ position: shownTime() });
   if (audio.currentTime >= 30) failedInARow = 0;
   publishBuffered();
-  if (!audio.paused && Date.now() - lastReportAt > 15000) report("progress");
+  if (!audio.paused) {
+    saveResumePos(false);
+    if (Date.now() - lastReportAt > 15000) report("progress");
+  }
   maybePreload();
   checkCrossfade();
   if ("mediaSession" in navigator && isFinite(audio.duration) && audio.duration > 0) {
@@ -1111,6 +1360,18 @@ on("ended", () => {
   failedInARow = 0;
   report("end");
   sessionTrack = null;
+  clearSavedResumePos();
+  if (onTrackEndedForSleepTimer()) {
+    return;
+  }
+  const q = get().queue;
+  const cur = current();
+  if (q?.repeatMode === "one" && cur) {
+    beginSession(cur.track);
+    seek(0);
+    audio.play().catch(() => {});
+    return;
+  }
   next(true);
 });
 on("error", () => {
@@ -1230,28 +1491,48 @@ async function apply(p: Promise<Queue>) {
 export function play() {
   const it = current();
   if (!it) return;
-  if (isTailnet()) unlockAudio();
+  resumeAudioContext();
+  if (isTailnet() || isDownloaded(it.track.videoId)) unlockAudio();
   failedInARow = 0;
   // `error`: it failed to load (e.g. while this device sat paused): load it afresh.
   if (it.uid !== loadedUid || isSilent() || !audio.src || audio.error) {
+    const resumeAt = pendingSeek?.videoId === it.track.videoId ? pendingSeek.time : undefined;
     loadedUid = it.uid;
     beginSession(it.track);
-    setSrc(it.track, true);
+    setSrc(it.track, true, 0, resumeAt);
     return;
   }
+  if (pendingSeek && audio.readyState >= 1) {
+    tryApplyPendingSeek(audio);
+  }
+  const rate = getAudioEffectsState().playbackSpeed;
+  if (Math.abs(audio.playbackRate - rate) > 0.001) audio.playbackRate = rate;
   audio.play().catch(() => {});
 }
 
 export function pause() {
+  saveResumePos(true);
   endFade();
   // Every element: pause means silence, whatever else may have started.
   for (const el of els) el.pause();
 }
 
 export function toggle() {
-  if (audio.paused) play();
-  else pause();
+  if (audio.paused) {
+    resumeAudioContext();
+    play();
+  } else {
+    pause();
+  }
 }
+
+configureSleepTimer({
+  onPause: () => {
+    pause();
+    setSleepFadeFactor(1);
+  },
+  onFadeFactor: (f) => setSleepFadeFactor(f),
+});
 
 /** Where the last seek went: shown while the element is still getting there. */
 let seekTarget: { el: HTMLAudioElement; t: number } | null = null;
@@ -1264,11 +1545,15 @@ function shownTime() {
   const s = seekTarget;
   if (s && s.el === audio && audio.seeking) return s.t;
   seekTarget = null;
+  if (pendingSeek && activeVideoId === pendingSeek.videoId && audio.currentTime < 0.5) {
+    return pendingSeek.time;
+  }
   return audio.currentTime;
 }
 
 export function seek(t: number) {
   if (!isFinite(t)) return;
+  pendingSeek = null;
   endFade();
   quiet();
   const to = Math.max(0, Math.min(t, isFinite(audio.duration) ? audio.duration - 0.5 : t));
@@ -1281,14 +1566,35 @@ export function seek(t: number) {
 export function next(auto = false, fadeSeconds = 0) {
   const q = get().queue;
   if (!q) return;
-  const n = q.items[q.index + 1];
+  let nextIdx = q.index + 1;
+  if (isOfflineMode() && auto) {
+    // In offline mode on natural track end, skip ahead to the next locally playable track.
+    while (nextIdx < q.items.length) {
+      const vid = q.items[nextIdx].track.videoId;
+      if (isDownloaded(vid) || localUrl(vid)) break;
+      nextIdx++;
+    }
+  }
+  const n = q.items[nextIdx];
   if (!n) {
+    if (q.repeatMode === "all" && q.items.length > 0) {
+      if (q.items.length === 1 && q.index === 0) {
+        beginSession(q.items[0].track);
+        seek(0);
+        audio.play().catch(() => {});
+        return;
+      }
+      const first = q.items[0];
+      prime(first.track, fadeSeconds, auto);
+      apply(api.queue.setIndex(0));
+      return;
+    }
     if (!auto) get().toastMsg("End of queue");
     audio.pause();
     return;
   }
   prime(n.track, fadeSeconds, auto);
-  apply(api.queue.setIndex(q.index + 1));
+  apply(api.queue.setIndex(nextIdx));
 }
 
 export function previous() {
@@ -1317,10 +1623,53 @@ export function playTracks(tracks: Track[], index = 0) {
   apply(api.queue.replace(tracks, index));
 }
 
+/** Load a transferred queue from another device, respecting `autoPlay` and seeking reliably once ready. */
+export function loadTransferredTracks(
+  tracks: Track[],
+  index = 0,
+  opts: { autoPlay?: boolean; position?: number } = {},
+) {
+  if (!tracks.length) return;
+  const idx = Math.max(0, Math.min(index, tracks.length - 1));
+  const track = tracks[idx];
+  const autoPlay = opts.autoPlay !== false;
+  const startAt =
+    typeof opts.position === "number" && isFinite(opts.position) && opts.position > 0.5 ? opts.position : undefined;
+  failedInARow = 0;
+  pendingVideoId = track.videoId;
+  if (autoPlay) {
+    resumeAudioContext();
+    if (isTailnet() || isDownloaded(track.videoId)) unlockAudio();
+  }
+  beginSession(track);
+  setSrc(track, autoPlay, 0, startAt);
+  apply(api.queue.replace(tracks, idx));
+}
+
 /** Play a single track followed by an automatic radio (YouTube Music + Last.fm). */
 export function playRadio(track: Track) {
+  const cur = current();
+  if (cur && cur.track.videoId === track.videoId) {
+    // Keep the current song playing uninterrupted while replacing upcoming tracks.
+    apply(api.queue.radio(track));
+    return;
+  }
   prime(track);
   apply(api.queue.radio(track));
+}
+
+export function setRepeat(mode: RepeatMode) {
+  apply(api.queue.repeat(mode));
+}
+
+export function cycleRepeat() {
+  const cur = get().queue?.repeatMode ?? "off";
+  const nextMode: RepeatMode = cur === "off" ? "all" : cur === "all" ? "one" : "off";
+  setRepeat(nextMode);
+}
+
+export function clearQueue(all = false) {
+  apply(api.queue.clear(all));
 }
 
 export function enqueue(tracks: Track[], at: InsertAt = "end") {
@@ -1395,14 +1744,19 @@ let started = false;
 export async function initPlayer() {
   if (started) return;
   started = true;
+  void refreshArtworkOverrides();
   try {
     const q = await api.queue.get();
     // Don't autoplay on load; just show where we left off.
     const it = q.items[q.index];
     if (it) {
+      followedProfile = q.profile;
+      const saved = readSavedResumePos(q.profile);
+      const resumeAt =
+        saved && saved.uid === it.uid && saved.videoId === it.track.videoId && saved.time > 5 ? saved.time : undefined;
       loadedUid = it.uid;
       beginSession(it.track);
-      setSrc(it.track, false);
+      setSrc(it.track, false, 0, resumeAt);
       set({ buffering: false });
     }
     get().setQueue(q);
@@ -1410,8 +1764,13 @@ export async function initPlayer() {
     /* unauthorized or offline; UI handles it */
   }
   eventLoop();
+  window.addEventListener("pagehide", () => saveResumePos(true));
   // Re-sync whenever the app comes back to the foreground (streams may have been suspended).
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") api.queue.get().then(get().setQueue).catch(() => {});
+    if (document.visibilityState === "hidden") {
+      saveResumePos(true);
+    } else if (document.visibilityState === "visible") {
+      api.queue.get().then(get().setQueue).catch(() => {});
+    }
   });
 }

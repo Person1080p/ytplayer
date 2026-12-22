@@ -59,12 +59,20 @@ final class PreparedItem {
             let old = item
             let renewed = AVPlayerItem(asset: old.asset)
             renewed.preferredForwardBufferDuration = old.preferredForwardBufferDuration
+            renewed.audioMix = old.audioMix
+            renewed.audioTimePitchAlgorithm = old.audioTimePitchAlgorithm
             if endClamped { renewed.forwardPlaybackEndTime = old.forwardPlaybackEndTime }
             item = renewed
             renewals += 1
         }
         everAttached = true
         return item
+    }
+
+    /// ReplayGain / Sound Check loudness metadata when resolved from YouTube.
+    var loudnessDb: Double? {
+        if case .youtube(let resolved) = source { return resolved.loudnessDb }
+        return nil
     }
 
     /// Played to the (checked) end.

@@ -245,6 +245,25 @@ impl AudioCache {
         Stats { available: self.ffmpeg.is_some(), hours: self.hours(), files, bytes }
     }
 
+    /// Delete every cached copy and partial file from disk and clear the in-memory index.
+    pub async fn clear(&self) -> anyhow::Result<usize> {
+        let mut removed = 0usize;
+        if let Ok(mut entries) = tokio::fs::read_dir(&self.dir).await {
+            while let Ok(Some(e)) = entries.next_entry().await {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".mp3") || name.ends_with(".part") || name.ends_with(".tmp") {
+                    if tokio::fs::remove_file(e.path()).await.is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        self.files.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.parts.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.started.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        Ok(removed)
+    }
+
     /// The finished copy of a track, if there is one.
     fn file(&self, video_id: &str) -> Option<PathBuf> {
         self.files.lock().unwrap_or_else(|p| p.into_inner()).get(video_id).cloned()

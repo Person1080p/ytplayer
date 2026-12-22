@@ -49,6 +49,26 @@ struct NowPlayingView: View {
                         Text(msg).font(.ytp(13)).foregroundStyle(Theme.muted).padding()
                     }
                 }
+                .overlay(alignment: .bottomTrailing) {
+                    if case .ready = player.videoSwitch.state {
+                        Button {
+                            Haptics.light()
+                            player.videoSwitch.aspectFill.toggle()
+                        } label: {
+                            Label(
+                                player.videoSwitch.aspectFill ? "Fit" : "Fill",
+                                systemImage: player.videoSwitch.aspectFill
+                                    ? "arrow.down.right.and.arrow.up.left"
+                                    : "arrow.up.left.and.arrow.down.right"
+                            )
+                            .font(.ytp(11, .semibold))
+                        }
+                        .buttonStyle(.glassCapsule(small: true, style: .clear))
+                        .padding(10)
+                        .accessibilityLabel(player.videoSwitch.aspectFill ? "Fit video" : "Fill video")
+                        .help(player.videoSwitch.aspectFill ? "Switch video to Fit" : "Switch video to Fill")
+                    }
+                }
                 .aspectRatio(16 / 9, contentMode: .fit)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .transition(.opacity)
@@ -61,12 +81,16 @@ struct NowPlayingView: View {
         .motion(Motion.fade, value: player.videoSwitch.isVideoMode)
     }
 
-    private func radioButton(_ track: Track) -> some View {
+    private func radioButton(_ track: Track, compact: Bool = false) -> some View {
         let dev = model.status.device
         let speedActive = abs(dev.playbackSpeed - 1.0) > 0.01
         let fxActive = dev.eqEnabled || speedActive || dev.monoAudio || abs(dev.stereoBalance) > 0.01
         let timerActive = player.sleepTimer.isActive
-        return HStack(spacing: 8) {
+        let repeatMode = player.queue.repeatMode
+        let repeatSymbol = repeatMode == .one ? "repeat.1" : "repeat"
+        let repeatLabel = repeatMode == .off ? "Repeat: Off" : repeatMode == .all ? "Repeat: All" : "Repeat: One"
+        let circleSize: CGFloat = compact ? 30 : 34
+        return HStack(spacing: compact ? 6 : 8) {
             Button { model.openAudioEffects() } label: {
                 Label(speedActive ? String(format: "%.2g×", dev.playbackSpeed) : "EQ", systemImage: "slider.vertical.3")
             }
@@ -81,22 +105,33 @@ struct NowPlayingView: View {
             .foregroundStyle(timerActive ? Theme.accent : Theme.text)
             .accessibilityLabel("Sleep timer")
 
+            Button {
+                Haptics.light()
+                player.cycleRepeat()
+            } label: {
+                Image(systemName: repeatSymbol)
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            .buttonStyle(.glassCircle(circleSize, style: .clear, foreground: repeatMode == .off ? Theme.muted : Theme.accent))
+            .accessibilityLabel(repeatLabel)
+            .help(repeatLabel)
+
             Button { model.openConnectDevices() } label: {
                 Image(systemName: "hifispeaker.2")
             }
-            .buttonStyle(.glassCircle(34, style: .clear))
+            .buttonStyle(.glassCircle(circleSize, style: .clear))
             .accessibilityLabel("Connected devices")
 
             Button { model.openLyricsShare(track) } label: {
                 Image(systemName: "square.and.arrow.up")
             }
-            .buttonStyle(.glassCircle(34, style: .clear))
+            .buttonStyle(.glassCircle(circleSize, style: .clear))
             .accessibilityLabel("Share lyrics card")
 
             Button { model.requestStartRadio(from: track) } label: {
                 Image(systemName: "dot.radiowaves.left.and.right")
             }
-            .buttonStyle(.glassCircle(34, style: .clear))
+            .buttonStyle(.glassCircle(circleSize, style: .clear))
             .accessibilityLabel("Start radio from this song")
         }
     }
@@ -145,6 +180,7 @@ struct NowPlayingView: View {
                 Spacer(minLength: 6)
                 SeekBar(position: snap.position, duration: snap.duration, buffered: snap.buffered, glass: true) { player.seek(to: $0) }
                 controls(track).padding(.top, 6)
+                radioButton(track, compact: true).padding(.top, 8)
                 Spacer(minLength: 4)
             }
             .frame(maxWidth: 440)
@@ -165,22 +201,25 @@ struct NowPlayingView: View {
             OutputRouteButton(diameter: 40)
             Spacer()
             if player.videoSwitch.canShowVideo(for: track) {
-                Button {
-                    if lyricsOpen { lyricsOpen = false }
-                    player.videoSwitch.toggle(
-                        videoId: track.videoId,
-                        position: player.snapshot.position,
-                        isPlaying: player.snapshot.playing,
-                        playbackRate: model.status.device.playbackSpeed
-                    )
-                } label: {
-                    Label(player.videoSwitch.isVideoMode ? "Video" : "Audio",
-                          systemImage: player.videoSwitch.isVideoMode ? "play.rectangle.fill" : "music.note")
-                        .font(.ytp(12, .semibold))
+                VStack(spacing: 2) {
+                    Button {
+                        if lyricsOpen { lyricsOpen = false }
+                        player.videoSwitch.toggle(
+                            videoId: track.videoId,
+                            position: player.snapshot.position,
+                            isPlaying: player.snapshot.playing,
+                            playbackRate: model.status.device.playbackSpeed
+                        )
+                    } label: {
+                        Label(player.videoSwitch.isVideoMode ? "Video" : "Audio",
+                              systemImage: player.videoSwitch.isVideoMode ? "play.rectangle.fill" : "music.note")
+                            .font(.ytp(12, .semibold))
+                    }
+                    .buttonStyle(.glassCapsule(small: true, style: .clear))
+                    .foregroundStyle(player.videoSwitch.isVideoMode ? Theme.accent : Theme.text)
+                    .accessibilityLabel(player.videoSwitch.isVideoMode ? "Switch to audio" : "Switch to video")
+                    NowPlayingRouteCaption(showTitle: false)
                 }
-                .buttonStyle(.glassCapsule(small: true, style: .clear))
-                .foregroundStyle(player.videoSwitch.isVideoMode ? Theme.accent : Theme.text)
-                .accessibilityLabel(player.videoSwitch.isVideoMode ? "Switch to audio" : "Switch to video")
             } else {
                 NowPlayingRouteCaption()
             }

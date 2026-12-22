@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api, isNotConnected, type ArtistPage, type ArtistShelf, type GridPage } from "../lib/api";
 import { enqueue, playTracks } from "../lib/player";
+import { artistShareUrl, shareItem } from "../lib/share";
 import { useStore } from "../lib/store";
 import { BackIcon, PlayIcon, QueueIcon, RadioIcon, ShuffleIcon } from "../components/Icons";
 import { Card, ShelfView } from "../components/Shelf";
@@ -64,17 +65,45 @@ export default function Artist() {
   const [page, setPage] = useState<ArtistPage | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [aboutOpen, setAboutOpen] = useState(false);
+  const [following, setFollowing] = useState(false);
+  const [followedChannelId, setFollowedChannelId] = useState<string | null>(null);
+  const [followBusy, setFollowBusy] = useState(false);
 
   useEffect(() => {
     setPage(null);
     setError(null);
     setAboutOpen(false);
+    setFollowing(false);
+    setFollowedChannelId(null);
     window.scrollTo(0, 0);
     api
       .artist(id)
       .then(setPage)
       .catch((e) => !isNotConnected(e) && setError((e as Error).message));
   }, [id]);
+
+  // Check whether this artist is currently followed
+  useEffect(() => {
+    if (!page) return;
+    let alive = true;
+    api
+      .followedArtists()
+      .then((res) => {
+        if (!alive) return;
+        const match = res.artists.find(
+          (a) =>
+            (page.id && a.channelId === page.id) ||
+            (id && a.channelId === id) ||
+            a.name.trim().toLowerCase() === page.name.trim().toLowerCase(),
+        );
+        setFollowing(Boolean(match));
+        setFollowedChannelId(match?.channelId ?? null);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [page, id]);
 
   /** All their songs (the "See all" playlist), falling back to the top songs. */
   const allSongs = async () => {
@@ -96,6 +125,42 @@ export default function Artist() {
     } catch (e) {
       toast((e as Error).message);
     }
+  };
+
+  const toggleFollow = async () => {
+    if (!page || followBusy) return;
+    setFollowBusy(true);
+    try {
+      if (following) {
+        await api.unfollowArtist(followedChannelId ?? page.id ?? id);
+        setFollowing(false);
+        setFollowedChannelId(null);
+        toast(`Unfollowed ${page.name}`);
+      } else {
+        const res = await api.followArtist({
+          channelId: page.id || id,
+          name: page.name,
+          thumbnail: page.thumbnail ?? null,
+        });
+        setFollowing(true);
+        setFollowedChannelId(res.artist.channelId);
+        toast(`Following ${page.name}`);
+      }
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setFollowBusy(false);
+    }
+  };
+
+  const handleShare = async () => {
+    if (!page) return;
+    const res = await shareItem({
+      title: page.name,
+      url: artistShareUrl(page.id || id, page.name),
+    });
+    if (res === "copied") toast("Artist link copied");
+    else if (res === "shared") toast("Shared artist");
   };
 
   return (
@@ -128,6 +193,31 @@ export default function Artist() {
                     <RadioIcon size={16} /> Radio
                   </button>
                 )}
+                <button
+                  className={`btn ghost ${following ? "on" : ""}`}
+                  disabled={followBusy}
+                  aria-pressed={following}
+                  onClick={toggleFollow}
+                  title={following ? "Unfollow artist" : "Follow artist to see new releases in What's New"}
+                >
+                  {following ? "✓ Following" : "+ Follow"}
+                </button>
+                <button className="btn ghost" onClick={handleShare} title="Share artist link">
+                  <svg
+                    width={16}
+                    height={16}
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth={2}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden
+                  >
+                    <path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8M16 6l-4-4-4 4M12 2v13" />
+                  </svg>
+                  Share
+                </button>
               </div>
             </div>
           </header>

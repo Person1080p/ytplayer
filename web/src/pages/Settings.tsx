@@ -1,11 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import QRCode from "qrcode";
 import {
   api,
   SOURCE_LABELS,
+  type BackupData,
+  type ContentFilter,
   type PlexServer,
   type Prefs,
+  type ScrobbleFeatures,
+  type ScrobbleTargetStatus,
   type SourceId,
   type SourcePref,
   type Status,
@@ -24,7 +28,7 @@ import {
   type FolderState,
 } from "../lib/localFolder";
 import { APP_BUILT_AT, APP_COMMIT, APP_DIRTY } from "../lib/buildInfo";
-import { ChevronDown, ChevronUp } from "../components/Icons";
+import { ChevronDown, ChevronUp, CloseIcon } from "../components/Icons";
 import { useStore } from "../lib/store";
 import { tailnetLogout, useTailnet } from "../lib/tailnet";
 import {
@@ -39,6 +43,21 @@ import ProfileToggle from "../components/ProfileToggle";
 import { resetFresh, useProfile } from "../lib/profile";
 import { CROSSFADE_MAX, crossfadeSupported, getCrossfade, playbackMode, setCrossfade } from "../lib/player";
 import { getQualityPref, setQualityPref, type QualityPref } from "../lib/quality";
+import {
+  ARTWORK_SOURCE_LABELS,
+  DEFAULT_ARTWORK_SOURCES,
+  setArtworkSources,
+  useArtworkSources,
+  type ArtworkSourceId,
+  type ArtworkSourcePref,
+} from "../lib/artworkOverrides";
+import { useConnect } from "../lib/connect";
+import {
+  clearAllDownloads,
+  isOfflineStorageSupported,
+  setOfflineMode,
+  useOfflineDownloads,
+} from "../lib/offlineDownloads";
 
 function Section({
   title,
@@ -85,6 +104,13 @@ function ago(ts?: number | null) {
   return m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`;
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(2)} GB`;
+  if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(1)} MB`;
+  if (bytes >= 1e3) return `${Math.round(bytes / 1e3)} KB`;
+  return `${bytes} B`;
+}
+
 function YouTubeMusic({ status, reload }: { status: Status; reload: () => void }) {
   const toast = useStore((s) => s.toastMsg);
   const yt = status.ytmusic;
@@ -95,7 +121,6 @@ function YouTubeMusic({ status, reload }: { status: Status; reload: () => void }
   const [error, setError] = useState<string | null>(null);
   const autoTried = useRef(false);
   const onServerComputer = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
-  // A server without a desktop (e.g. in Docker) can offer its own browser through a web page.
   const serverBrowser = yt.signinBrowserUrl || null;
 
   const importFromBrowser = async (quiet = false) => {
@@ -113,7 +138,6 @@ function YouTubeMusic({ status, reload }: { status: Status; reload: () => void }
     }
   };
 
-  // After the Google tab was opened, try importing as soon as the user comes back to this tab.
   useEffect(() => {
     if (!opened) return;
     const onVisible = () => {
@@ -304,7 +328,6 @@ function Plex({ status, reload }: { status: Status; reload: () => void }) {
   const [servers, setServers] = useState<PlexServer[] | null>(null);
   const [manual, setManual] = useState({ url: "", token: "" });
 
-  // Poll the PIN until the user approves it on plex.tv.
   useEffect(() => {
     if (!pin) return;
     const t = setInterval(async () => {
@@ -404,7 +427,6 @@ function Plex({ status, reload }: { status: Status; reload: () => void }) {
   );
 }
 
-/** Unix seconds from a timestamp in seconds or milliseconds. */
 const toSecs = (ts?: number | null) => (ts ? (ts > 1e12 ? Math.round(ts / 1000) : ts) : null);
 
 const SOURCE_DEFAULTS: SourcePref[] = [
@@ -414,7 +436,6 @@ const SOURCE_DEFAULTS: SourcePref[] = [
   { id: "youtube", on: true },
 ];
 
-/** All four sources once each, in the saved order (any missing ones at the end). */
 function normalizeSources(list?: SourcePref[] | null): SourcePref[] {
   const out = (list ?? []).filter(
     (p, i, all) => SOURCE_DEFAULTS.some((d) => d.id === p.id) && all.findIndex((q) => q.id === p.id) === i,
@@ -425,7 +446,6 @@ function normalizeSources(list?: SourcePref[] | null): SourcePref[] {
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 
-/** One line on whether a source is set up, for the Audio sources list. */
 function sourceState(id: SourceId, s: Status, folder: FolderState): { text: string; ready: boolean } {
   switch (id) {
     case "plex":
@@ -439,7 +459,6 @@ function sourceState(id: SourceId, s: Status, folder: FolderState): { text: stri
         : { text: "Not connected (see Jellyfin below)", ready: false };
     }
     case "local": {
-      // The folder is on this device, so this row is about this device only.
       if (folder.state === "none") return { text: "No folder on this device (see Music folder below)", ready: false };
       if (folder.state === "permission") return { text: "Needs a click to read the folder again (see Music folder below)", ready: false };
       if (folder.state === "repick") return { text: "Pick the folder again for this visit (see Music folder below)", ready: false };
@@ -456,16 +475,11 @@ function sourceState(id: SourceId, s: Status, folder: FolderState): { text: stri
   }
 }
 
-/**
- * Where songs play from, in order: the first source that has a song plays it. Each can be turned
- * off; with YouTube off the app runs on your libraries only.
- */
 function AudioSources({ status, reload }: { status: Status; reload: () => void }) {
   const toast = useStore((s) => s.toastMsg);
   const [list, setList] = useState(() => normalizeSources(status.prefs.sources));
   useEffect(() => setList(normalizeSources(status.prefs.sources)), [status.prefs.sources]);
   const listRef = useRef<HTMLOListElement>(null);
-  // After a move, keep keyboard focus on the moved row's button (or its other one at the ends).
   const focusAfter = useRef<{ id: SourceId; dir: "up" | "down" } | null>(null);
   useEffect(() => {
     const f = focusAfter.current;
@@ -658,8 +672,6 @@ function Jellyfin({ status, reload }: { status: Status; reload: () => void }) {
   );
 }
 
-/** Folders on the server computer whose music files (and subfolders') are indexed and played. */
-/** The music folder on this device: scanned and played by the web app itself. */
 function MusicFolder() {
   const toast = useStore((s) => s.toastMsg);
   const f = useMusicFolder();
@@ -742,7 +754,6 @@ function MusicFolder() {
   );
 }
 
-/** Link to a commit on GitHub. */
 const commitUrl = (hash: string) => `https://github.com/Person1080p/ytplayer/commit/${hash}`;
 
 function BuildLine({ label, commit, dirty, builtAt }: { label: string; commit: string | null; dirty: boolean; builtAt: number | null }) {
@@ -763,7 +774,6 @@ function BuildLine({ label, commit, dirty, builtAt }: { label: string; commit: s
   );
 }
 
-/** Which commit the server and this page were built from, and whether they match. */
 function Version({ status }: { status: Status }) {
   const v = status.version;
   const server = v?.commit ?? null;
@@ -772,8 +782,6 @@ function Version({ status }: { status: Status }) {
   const serverAt = toSecs(v?.builtAt);
   const appAt = toSecs(APP_BUILT_AT);
   const pageOlder = differ && serverAt != null && appAt != null ? appAt < serverAt : null;
-  // Through the in-page tailnet the new version can't be fetched (the page's own address doesn't
-  // answer), and reloading would only stop the tailnet connection and start it over.
   const away = useConnection((s) => s.conn?.mode === "tailnet");
   return (
     <Section title="Version" state={differ ? "warn" : server || app ? "ok" : undefined} id="version">
@@ -802,60 +810,800 @@ function Version({ status }: { status: Status }) {
   );
 }
 
-function LastFm({ status, reload }: { status: Status; reload: () => void }) {
+const FEATURE_LABELS: { key: keyof ScrobbleFeatures; label: string }[] = [
+  { key: "scrobble", label: "Send scrobbles" },
+  { key: "love", label: "♥ also loves" },
+  { key: "lovesSync", label: "Daily loves sync" },
+  { key: "playlists", label: "Playlists" },
+  { key: "recommendations", label: "Recommendations & Home" },
+];
+
+const DEFAULT_FEATURES: ScrobbleFeatures = {
+  scrobble: true,
+  love: true,
+  lovesSync: false,
+  playlists: true,
+  recommendations: true,
+};
+
+function ScrobblingHub({ status, reload }: { status: Status; reload: () => void }) {
   const toast = useStore((s) => s.toastMsg);
-  const [keys, setKeys] = useState({ apiKey: "", apiSecret: "" });
-  const lf = status.lastfm;
-  return (
-    <Section title="Last.fm" state={lf.connected ? "ok" : "off"}>
-      <p className="muted small">Scrobbles what you listen to and adds Last.fm's similar tracks to recommendations and autoplay.</p>
-      {!lf.configured && (
-        <>
-          <p className="small">
-            Create an API account at{" "}
-            <a href="https://www.last.fm/api/account/create" target="_blank" rel="noreferrer">
-              last.fm/api/account/create
-            </a>{" "}
-            (callback URL: <code>{location.origin}/oauth/lastfm</code>), then paste the key and secret.
-          </p>
-          <div className="row gap wrap">
-            <input className="input grow" placeholder="API key" value={keys.apiKey} onChange={(e) => setKeys({ ...keys, apiKey: e.target.value })} />
-            <input className="input grow" placeholder="Shared secret" value={keys.apiSecret} onChange={(e) => setKeys({ ...keys, apiSecret: e.target.value })} />
-            <button className="btn" disabled={!keys.apiKey || !keys.apiSecret} onClick={() => api.setLastfmKeys(keys.apiKey, keys.apiSecret).then(reload)}>
-              Save
-            </button>
-          </div>
-        </>
-      )}
-      {lf.configured && !lf.connected && (
-        <button
-          className="btn"
-          onClick={async () => {
-            try {
-              window.location.href = (await api.lastfmLogin(`${location.origin}/oauth/lastfm`)).url;
-            } catch (e) {
-              toast((e as Error).message);
-            }
-          }}
-        >
-          Connect Last.fm
+  const [targets, setTargets] = useState<ScrobbleTargetStatus[]>([]);
+  const [queuedCount, setQueuedCount] = useState(0);
+  const [flushing, setFlushing] = useState(false);
+
+  // Per-service credentials forms
+  const [lfmKeys, setLfmKeys] = useState({ apiKey: "", apiSecret: "" });
+  const [lbForm, setLbForm] = useState({ token: "", username: "" });
+  const [libreForm, setLibreForm] = useState({ username: "", password: "" });
+  const [customForm, setCustomForm] = useState({ endpoint: "", token: "", username: "" });
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const loadTargets = useCallback(() => {
+    api
+      .scrobbleTargets()
+      .then((res) => {
+        setTargets(res.targets ?? []);
+        setQueuedCount(res.queuedCount ?? 0);
+        const lb = res.targets?.find((t) => t.id === "listenbrainz");
+        if (lb?.username) setLbForm((f) => ({ ...f, username: f.username || lb.username || "" }));
+        const libre = res.targets?.find((t) => t.id === "librefm");
+        if (libre?.username) setLibreForm((f) => ({ ...f, username: f.username || libre.username || "" }));
+        const cust = res.targets?.find((t) => t.id === "custom");
+        if (cust) {
+          setCustomForm((f) => ({
+            ...f,
+            endpoint: f.endpoint || cust.endpoint || "",
+            username: f.username || cust.username || "",
+          }));
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    loadTargets();
+  }, [loadTargets, status.lastfm.connected]);
+
+  const byId = (id: string, fallbackName: string): ScrobbleTargetStatus =>
+    targets.find((t) => t.id === id) ?? {
+      id,
+      name: fallbackName,
+      connected: id === "lastfm" ? status.lastfm.connected : false,
+      username: id === "lastfm" ? status.lastfm.username : null,
+      endpoint: null,
+      features: { ...DEFAULT_FEATURES },
+    };
+
+  const toggleFeature = async (target: ScrobbleTargetStatus, key: keyof ScrobbleFeatures, val: boolean) => {
+    const nextFeatures = { ...target.features, [key]: val };
+    setTargets((cur) => cur.map((t) => (t.id === target.id ? { ...t, features: nextFeatures } : t)));
+    try {
+      await api.updateScrobbleTarget(target.id, { features: nextFeatures });
+      loadTargets();
+    } catch (e) {
+      toast((e as Error).message);
+      loadTargets();
+    }
+  };
+
+  const runImport = async (target: ScrobbleTargetStatus, kind: "loved" | "top" | "recent") => {
+    try {
+      await api.importScrobbleTarget(target.id, kind, status.prefs.importPace);
+      toast(`Started ${target.name} ${kind} import`);
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+
+  const disconnectTarget = async (id: string, name: string) => {
+    setBusyId(id);
+    try {
+      if (id === "lastfm") {
+        await api.lastfmDisconnect();
+        reload();
+      } else {
+        await api.disconnectScrobbleTarget(id);
+      }
+      toast(`Disconnected ${name}`);
+      loadTargets();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const saveTarget = async (
+    id: string,
+    name: string,
+    body: Parameters<typeof api.updateScrobbleTarget>[1],
+    onClear?: () => void,
+  ) => {
+    setBusyId(id);
+    try {
+      await api.updateScrobbleTarget(id, body);
+      onClear?.();
+      toast(`Connected ${name}`);
+      loadTargets();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const flushQueue = async () => {
+    setFlushing(true);
+    try {
+      const r = await api.flushScrobbleQueue();
+      toast(`Flushed ${r.flushed} scrobble${r.flushed === 1 ? "" : "s"}${r.remaining ? ` (${r.remaining} remaining)` : ""}`);
+      setQueuedCount(r.remaining);
+      loadTargets();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setFlushing(false);
+    }
+  };
+
+  const renderConnectedControls = (target: ScrobbleTargetStatus) => (
+    <div className="scrobble-controls">
+      <div className="scrobble-toggles">
+        {FEATURE_LABELS.map(({ key, label }) => (
+          <label key={key} className="switch">
+            <input
+              type="checkbox"
+              checked={!!target.features?.[key]}
+              onChange={(e) => toggleFeature(target, key, e.target.checked)}
+            />
+            <span>{label}</span>
+          </label>
+        ))}
+      </div>
+      <div className="row gap wrap" style={{ marginTop: 8 }}>
+        <span className="small muted">Import:</span>
+        <button className="btn ghost small" onClick={() => runImport(target, "loved")}>
+          Loved
         </button>
-      )}
-      {lf.connected && (
-        <div className="row gap">
-          <span>
-            Scrobbling as <strong>{lf.username}</strong>
-          </span>
-          <button className="btn ghost small" onClick={() => api.lastfmDisconnect().then(reload)}>
-            Disconnect
-          </button>
+        <button className="btn ghost small" onClick={() => runImport(target, "top")}>
+          Top tracks
+        </button>
+        <button className="btn ghost small" onClick={() => runImport(target, "recent")}>
+          Recent listens
+        </button>
+      </div>
+    </div>
+  );
+
+  const lfm = byId("lastfm", "Last.fm");
+  const lb = byId("listenbrainz", "ListenBrainz");
+  const libre = byId("librefm", "Libre.fm");
+  const custom = byId("custom", "Custom Server");
+  const anyConnected = [lfm, lb, libre, custom].some((t) => t.connected);
+
+  return (
+    <Section title="Scrobbling" state={anyConnected ? "ok" : "off"} id="scrobbling">
+      <p className="muted small">
+        Scrobble plays, sync loves, import history, and power recommendations across Last.fm, ListenBrainz, Libre.fm, or
+        a self-hosted Maloja / Koito / ListenBrainz-compatible server.
+      </p>
+
+      <div className="scrobble-grid">
+        {/* Last.fm */}
+        <div className="scrobble-card">
+          <div className="row between wrap">
+            <strong>
+              <span className={`dot ${status.lastfm.connected ? "ok" : "off"}`} /> Last.fm
+            </strong>
+            {status.lastfm.connected && (
+              <div className="row gap">
+                <span className="small muted">{status.lastfm.username}</span>
+                <button
+                  className="btn ghost small danger"
+                  disabled={busyId === "lastfm"}
+                  onClick={() => disconnectTarget("lastfm", "Last.fm")}
+                >
+                  Disconnect
+                </button>
+              </div>
+            )}
+          </div>
+          {!status.lastfm.configured && (
+            <>
+              <p className="small muted">
+                Create an API account at{" "}
+                <a href="https://www.last.fm/api/account/create" target="_blank" rel="noreferrer">
+                  last.fm/api/account/create
+                </a>{" "}
+                (callback URL: <code>{location.origin}/oauth/lastfm</code>).
+              </p>
+              <div className="row gap wrap">
+                <input
+                  className="input grow"
+                  placeholder="API key"
+                  value={lfmKeys.apiKey}
+                  onChange={(e) => setLfmKeys({ ...lfmKeys, apiKey: e.target.value })}
+                />
+                <input
+                  className="input grow"
+                  placeholder="Shared secret"
+                  value={lfmKeys.apiSecret}
+                  onChange={(e) => setLfmKeys({ ...lfmKeys, apiSecret: e.target.value })}
+                />
+                <button
+                  className="btn small"
+                  disabled={!lfmKeys.apiKey || !lfmKeys.apiSecret}
+                  onClick={() => api.setLastfmKeys(lfmKeys.apiKey, lfmKeys.apiSecret).then(reload)}
+                >
+                  Save
+                </button>
+              </div>
+            </>
+          )}
+          {status.lastfm.configured && !status.lastfm.connected && (
+            <button
+              className="btn small"
+              onClick={async () => {
+                try {
+                  window.location.href = (await api.lastfmLogin(`${location.origin}/oauth/lastfm`)).url;
+                } catch (e) {
+                  toast((e as Error).message);
+                }
+              }}
+            >
+              Connect Last.fm
+            </button>
+          )}
+          {status.lastfm.connected && renderConnectedControls(lfm)}
         </div>
+
+        {/* ListenBrainz */}
+        <div className="scrobble-card">
+          <div className="row between wrap">
+            <strong>
+              <span className={`dot ${lb.connected ? "ok" : "off"}`} /> ListenBrainz
+            </strong>
+            {lb.connected && (
+              <div className="row gap">
+                <span className="small muted">{lb.username}</span>
+                <button
+                  className="btn ghost small danger"
+                  disabled={busyId === "listenbrainz"}
+                  onClick={() => disconnectTarget("listenbrainz", "ListenBrainz")}
+                >
+                  Disconnect
+                </button>
+              </div>
+            )}
+          </div>
+          {!lb.connected ? (
+            <form
+              className="row gap wrap"
+              onSubmit={(e) => {
+                e.preventDefault();
+                saveTarget("listenbrainz", "ListenBrainz", {
+                  token: lbForm.token.trim(),
+                  username: lbForm.username.trim() || undefined,
+                }, () => setLbForm((f) => ({ ...f, token: "" })));
+              }}
+            >
+              <input
+                className="input grow"
+                placeholder="User token"
+                type="password"
+                value={lbForm.token}
+                onChange={(e) => setLbForm({ ...lbForm, token: e.target.value })}
+              />
+              <input
+                className="input grow"
+                placeholder="Username (optional)"
+                value={lbForm.username}
+                onChange={(e) => setLbForm({ ...lbForm, username: e.target.value })}
+              />
+              <button className="btn small" type="submit" disabled={busyId === "listenbrainz" || !lbForm.token.trim()}>
+                {busyId === "listenbrainz" ? "Saving…" : "Connect"}
+              </button>
+            </form>
+          ) : (
+            renderConnectedControls(lb)
+          )}
+        </div>
+
+        {/* Libre.fm */}
+        <div className="scrobble-card">
+          <div className="row between wrap">
+            <strong>
+              <span className={`dot ${libre.connected ? "ok" : "off"}`} /> Libre.fm
+            </strong>
+            {libre.connected && (
+              <div className="row gap">
+                <span className="small muted">{libre.username}</span>
+                <button
+                  className="btn ghost small danger"
+                  disabled={busyId === "librefm"}
+                  onClick={() => disconnectTarget("librefm", "Libre.fm")}
+                >
+                  Disconnect
+                </button>
+              </div>
+            )}
+          </div>
+          {!libre.connected ? (
+            <form
+              className="row gap wrap"
+              onSubmit={(e) => {
+                e.preventDefault();
+                saveTarget("librefm", "Libre.fm", {
+                  username: libreForm.username.trim(),
+                  password: libreForm.password,
+                }, () => setLibreForm((f) => ({ ...f, password: "" })));
+              }}
+            >
+              <input
+                className="input grow"
+                placeholder="Username"
+                value={libreForm.username}
+                onChange={(e) => setLibreForm({ ...libreForm, username: e.target.value })}
+              />
+              <input
+                className="input grow"
+                type="password"
+                placeholder="Password"
+                value={libreForm.password}
+                onChange={(e) => setLibreForm({ ...libreForm, password: e.target.value })}
+              />
+              <button
+                className="btn small"
+                type="submit"
+                disabled={busyId === "librefm" || !libreForm.username.trim() || !libreForm.password}
+              >
+                {busyId === "librefm" ? "Connecting…" : "Connect"}
+              </button>
+            </form>
+          ) : (
+            renderConnectedControls(libre)
+          )}
+        </div>
+
+        {/* Custom Server */}
+        <div className="scrobble-card">
+          <div className="row between wrap">
+            <strong>
+              <span className={`dot ${custom.connected ? "ok" : "off"}`} /> Custom Server (Maloja / Koito / LB-compatible)
+            </strong>
+            {custom.connected && (
+              <div className="row gap">
+                <span className="small muted">
+                  {custom.username ? `${custom.username} · ` : ""}
+                  {custom.endpoint}
+                </span>
+                <button
+                  className="btn ghost small danger"
+                  disabled={busyId === "custom"}
+                  onClick={() => disconnectTarget("custom", "Custom Server")}
+                >
+                  Disconnect
+                </button>
+              </div>
+            )}
+          </div>
+          {!custom.connected ? (
+            <form
+              className="row gap wrap"
+              onSubmit={(e) => {
+                e.preventDefault();
+                saveTarget("custom", "Custom Server", {
+                  endpoint: customForm.endpoint.trim(),
+                  token: customForm.token.trim(),
+                  username: customForm.username.trim() || undefined,
+                }, () => setCustomForm((f) => ({ ...f, token: "" })));
+              }}
+            >
+              <input
+                className="input grow"
+                placeholder="Endpoint URL (e.g. http://192.168.1.10:42010)"
+                value={customForm.endpoint}
+                onChange={(e) => setCustomForm({ ...customForm, endpoint: e.target.value })}
+              />
+              <input
+                className="input grow"
+                type="password"
+                placeholder="API token"
+                value={customForm.token}
+                onChange={(e) => setCustomForm({ ...customForm, token: e.target.value })}
+              />
+              <input
+                className="input grow"
+                placeholder="Username (optional)"
+                value={customForm.username}
+                onChange={(e) => setCustomForm({ ...customForm, username: e.target.value })}
+              />
+              <button
+                className="btn small"
+                type="submit"
+                disabled={busyId === "custom" || !customForm.endpoint.trim() || !customForm.token.trim()}
+              >
+                {busyId === "custom" ? "Saving…" : "Connect"}
+              </button>
+            </form>
+          ) : (
+            renderConnectedControls(custom)
+          )}
+        </div>
+      </div>
+
+      {/* Retry queue footer */}
+      <div className="row between wrap" style={{ marginTop: 12 }}>
+        <span className="small muted">
+          Queued scrobbles waiting for retry: <strong>{queuedCount}</strong>
+        </span>
+        <button className="btn ghost small" disabled={flushing || queuedCount === 0} onClick={flushQueue}>
+          {flushing ? "Flushing…" : "Flush scrobble queue"}
+        </button>
+      </div>
+    </Section>
+  );
+}
+
+function ArtworkSourcesSection({ status, reload }: { status: Status; reload: () => void }) {
+  const toast = useStore((s) => s.toastMsg);
+  const localSources = useArtworkSources();
+  const [clearing, setClearing] = useState(false);
+
+  // Sync server prefs into local artwork sources store if server has an explicit list.
+  const syncedRef = useRef(false);
+  useEffect(() => {
+    if (syncedRef.current || !status.prefs.artworkSources?.length) return;
+    syncedRef.current = true;
+    const enabled = new Set(status.prefs.artworkSources);
+    const ordered: ArtworkSourcePref[] = [];
+    for (const id of status.prefs.artworkSources) {
+      if ((DEFAULT_ARTWORK_SOURCES as readonly string[]).includes(id)) {
+        ordered.push({ id: id as ArtworkSourceId, on: true });
+      }
+    }
+    for (const id of DEFAULT_ARTWORK_SOURCES) {
+      if (!ordered.some((o) => o.id === id)) {
+        ordered.push({ id, on: id === "youtube" ? true : enabled.has(id) });
+      }
+    }
+    setArtworkSources(ordered);
+  }, [status.prefs.artworkSources]);
+
+  const persist = async (next: ArtworkSourcePref[]) => {
+    setArtworkSources(next);
+    try {
+      await api.setPrefs({
+        ...status.prefs,
+        artworkSources: next.filter((s) => s.on).map((s) => s.id),
+      });
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+
+  const move = (i: number, d: -1 | 1) => {
+    const j = i + d;
+    if (j < 0 || j >= localSources.length) return;
+    const next = [...localSources];
+    [next[i], next[j]] = [next[j], next[i]];
+    persist(next);
+  };
+
+  const clearCache = async () => {
+    setClearing(true);
+    try {
+      const r = await api.clearArtworkCache();
+      toast(`Cleared artwork cache (${r.cleared} cached file${r.cleared === 1 ? "" : "s"})`);
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setClearing(false);
+    }
+  };
+
+  return (
+    <Section title="Artwork sources" id="artwork">
+      <p className="muted small">
+        Choose and order the providers used when searching for higher-resolution album artwork. YouTube thumbnails always
+        remain available as a fallback.
+      </p>
+      <ol className="source-list">
+        {localSources.map((s, i) => {
+          const meta = ARTWORK_SOURCE_LABELS[s.id];
+          const isYoutube = s.id === "youtube";
+          return (
+            <li key={s.id} className={`source-row ${s.on ? "" : "off"}`}>
+              <span className="source-rank" aria-hidden>
+                {i + 1}
+              </span>
+              <div className="source-text">
+                <div className="source-name">{meta.title}</div>
+                <div className="source-state">{meta.detail}</div>
+              </div>
+              <div className="source-move">
+                <button
+                  className="icon-btn"
+                  disabled={i === 0 || isYoutube}
+                  onClick={() => move(i, -1)}
+                  aria-label={`Move ${meta.title} up`}
+                  title="Move up"
+                >
+                  <ChevronUp size={20} />
+                </button>
+                <button
+                  className="icon-btn"
+                  disabled={i === localSources.length - 1 || isYoutube || localSources[i + 1]?.id === "youtube"}
+                  onClick={() => move(i, 1)}
+                  aria-label={`Move ${meta.title} down`}
+                  title="Move down"
+                >
+                  <ChevronDown size={20} />
+                </button>
+              </div>
+              <label className="switch">
+                <input
+                  type="checkbox"
+                  checked={isYoutube ? true : s.on}
+                  disabled={isYoutube}
+                  aria-label={`Use ${meta.title}`}
+                  onChange={(e) =>
+                    persist(localSources.map((q) => (q.id === s.id ? { ...q, on: e.target.checked } : q)))
+                  }
+                />
+              </label>
+            </li>
+          );
+        })}
+      </ol>
+      <div className="row gap wrap">
+        <button className="btn ghost small" disabled={clearing} onClick={clearCache}>
+          {clearing ? "Clearing…" : "Clear artwork cache"}
+        </button>
+      </div>
+    </Section>
+  );
+}
+
+function ContentFiltersSection() {
+  const toast = useStore((s) => s.toastMsg);
+  const [filters, setFilters] = useState<ContentFilter[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const load = useCallback(() => {
+    api
+      .filters()
+      .then((r) => setFilters(r.filters ?? []))
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const remove = async (f: ContentFilter) => {
+    try {
+      await api.removeFilter(f.kind, f.target);
+      setFilters((cur) => cur.filter((x) => !(x.kind === f.kind && x.target === f.target)));
+      toast(`Restored “${f.label || f.target}”`);
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+
+  const clearAll = async () => {
+    if (!confirm(`Clear all ${filters.length} content filters?`)) return;
+    try {
+      const r = await api.clearFilters();
+      setFilters([]);
+      toast(`Cleared ${r.deleted} filter${r.deleted === 1 ? "" : "s"}`);
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+
+  const blocked = filters.filter((f) => f.kind === "block_artist");
+  const disliked = filters.filter((f) => f.kind === "dislike");
+  const hidden = filters.filter((f) => f.kind === "hide");
+
+  const renderGroup = (title: string, items: ContentFilter[], actionLabel: string) => (
+    <div className="filter-group">
+      <div className="small muted" style={{ marginBottom: 4 }}>
+        <strong>{title}</strong> ({items.length})
+      </div>
+      {items.length === 0 ? (
+        <p className="small muted" style={{ margin: "2px 0 8px" }}>
+          None
+        </p>
+      ) : (
+        <ul className="filter-list">
+          {items.map((f) => (
+            <li key={`${f.kind}:${f.target}`} className="filter-row">
+              <span className="ellipsis small">{f.label || f.target}</span>
+              <button className="btn ghost small" onClick={() => remove(f)}>
+                <CloseIcon size={13} /> {actionLabel}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+
+  return (
+    <Section title="Hidden & Blocked" state={filters.length ? "warn" : "off"} id="filters">
+      <p className="muted small">
+        Blocked artists, disliked songs, and hidden tracks are skipped automatically in radio, autoplay, and recommendations.
+      </p>
+      {loading ? (
+        <div className="spinner" />
+      ) : (
+        <>
+          {renderGroup("Blocked Artists", blocked, "Unblock")}
+          {renderGroup("Disliked Songs", disliked, "Restore")}
+          {renderGroup("Hidden Songs", hidden, "Unhide")}
+          {filters.length > 0 && (
+            <button className="btn ghost small danger" onClick={clearAll} style={{ marginTop: 8 }}>
+              Clear all filters
+            </button>
+          )}
+        </>
       )}
     </Section>
   );
 }
 
-/** Where the server picks up playlist exports (the Downloads folder it found, or one set here). */
+function OfflineDownloadsSection() {
+  const toast = useStore((s) => s.toastMsg);
+  const offline = useOfflineDownloads();
+  const [clearing, setClearing] = useState(false);
+
+  return (
+    <Section title="Offline & Downloads" state={offline.offlineMode ? "ok" : "off"} id="offline">
+      <label className="switch block">
+        <input
+          type="checkbox"
+          checked={offline.offlineMode}
+          onChange={(e) => {
+            setOfflineMode(e.target.checked);
+            toast(e.target.checked ? "Offline mode enabled" : "Offline mode disabled");
+          }}
+        />
+        <span>Offline Mode (play only locally downloaded tracks & local music folder)</span>
+      </label>
+      <p className="small muted">
+        {isOfflineStorageSupported() ? (
+          <>
+            Downloaded on this device: <strong>{offline.downloadedCount}</strong> track
+            {offline.downloadedCount === 1 ? "" : "s"} ({formatBytes(offline.totalBytes)}).
+          </>
+        ) : (
+          "Offline audio downloads require HTTPS or localhost (Cache Storage is unavailable on this origin)."
+        )}
+      </p>
+      {offline.downloadedCount > 0 && (
+        <button
+          className="btn ghost small danger"
+          disabled={clearing}
+          onClick={async () => {
+            if (!confirm(`Remove all ${offline.downloadedCount} downloaded tracks from this device?`)) return;
+            setClearing(true);
+            try {
+              await clearAllDownloads();
+              toast("Cleared all offline downloads");
+            } finally {
+              setClearing(false);
+            }
+          }}
+        >
+          {clearing ? "Clearing…" : "Clear all downloads"}
+        </button>
+      )}
+    </Section>
+  );
+}
+
+function BackupRestoreSection({ reload }: { reload: () => void }) {
+  const toast = useStore((s) => s.toastMsg);
+  const [exporting, setExporting] = useState(false);
+  const [restoring, setRestoring] = useState(false);
+  const [mode, setMode] = useState<"merge" | "replace">("merge");
+  const [result, setResult] = useState<Record<string, number> | null>(null);
+
+  const exportJson = async () => {
+    setExporting(true);
+    try {
+      const data = await api.exportBackup();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `ytp-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
+      toast("Backup exported");
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleRestore = async (file: File | undefined) => {
+    if (!file) return;
+    if (
+      mode === "replace" &&
+      !confirm("Replace mode overwrites existing playlists, library, pins, folders, and filters with the backup file. Continue?")
+    ) {
+      return;
+    }
+    setRestoring(true);
+    setResult(null);
+    try {
+      const parsed = JSON.parse(await file.text()) as BackupData;
+      const res = await api.restoreBackup(mode, parsed);
+      setResult(res.counts ?? {});
+      toast(`Backup restored (${res.mode})`);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setRestoring(false);
+    }
+  };
+
+  return (
+    <Section title="Backup & Restore" id="backup">
+      <p className="muted small">
+        Export your playlists, library, folders, pins, content filters, followed artists, and preferences as JSON — or
+        restore a previous backup.
+      </p>
+      <div className="row gap wrap" style={{ marginBottom: 12 }}>
+        <button className="btn" disabled={exporting} onClick={exportJson}>
+          {exporting ? "Exporting…" : "Export Backup (.json)"}
+        </button>
+      </div>
+      <div className="subsection">
+        <strong className="small">Restore from backup file</strong>
+        <div className="row gap wrap">
+          <select
+            className="input"
+            value={mode}
+            onChange={(e) => setMode(e.target.value as "merge" | "replace")}
+            aria-label="Restore mode"
+          >
+            <option value="merge">Merge (keep existing + add backup)</option>
+            <option value="replace">Replace (overwrite existing data)</option>
+          </select>
+          <label className={`btn ghost ${restoring ? "disabled" : ""}`}>
+            {restoring ? "Restoring…" : "Restore Backup…"}
+            <input
+              type="file"
+              accept=".json,application/json"
+              hidden
+              disabled={restoring}
+              onChange={(e) => {
+                handleRestore(e.target.files?.[0]);
+                e.target.value = "";
+              }}
+            />
+          </label>
+        </div>
+        {result && (
+          <div className="notice small" style={{ marginTop: 8 }}>
+            <strong>Restored:</strong>{" "}
+            {Object.entries(result)
+              .map(([k, v]) => `${k}: ${v}`)
+              .join(" · ")}
+          </div>
+        )}
+      </div>
+    </Section>
+  );
+}
+
 function ExportFolder({ status, reload }: { status: Status; reload: () => void }) {
   const toast = useStore((s) => s.toastMsg);
   const [editing, setEditing] = useState(false);
@@ -912,7 +1660,6 @@ function ExportFolder({ status, reload }: { status: Status; reload: () => void }
   );
 }
 
-/** Spotify playlists (Playlists page): where their full lists (exports from Chosic) are picked up. */
 function Spotify({ status, reload }: { status: Status; reload: () => void }) {
   return (
     <Section title="Spotify playlists" id="spotify">
@@ -926,7 +1673,6 @@ function Spotify({ status, reload }: { status: Status; reload: () => void }) {
   );
 }
 
-/** Deezer favourites import (Library → Import), hidden unless turned on here. */
 function Deezer({ status, reload }: { status: Status; reload: () => void }) {
   const on = status.prefs.deezer;
   return (
@@ -974,8 +1720,20 @@ function ListeningProfile() {
 }
 
 function Preferences({ status, reload }: { status: Status; reload: () => void }) {
+  const toast = useStore((s) => s.toastMsg);
+  const openAudioEffects = useStore((s) => s.openAudioEffects);
+  const openSleepTimer = useStore((s) => s.openSleepTimer);
+  const openConnect = useStore((s) => s.openConnect);
+  const lyricsPrefs = useStore((s) => s.lyricsPrefs);
+  const setLyricsPrefs = useStore((s) => s.setLyricsPrefs);
+
+  const deviceName = useConnect((s) => s.deviceName);
+  const setDeviceName = useConnect((s) => s.setDeviceName);
+  const devicesCount = useConnect((s) => s.devices.length);
+  const [nameDraft, setNameDraft] = useState(deviceName);
+  useEffect(() => setNameDraft(deviceName), [deviceName]);
+
   const [p, setP] = useState<Prefs>(status.prefs);
-  // Prefs changed elsewhere on the page (Deezer, request log): don't send old values back.
   useEffect(() => setP(status.prefs), [status.prefs]);
   const update = async (patch: Partial<Prefs>) => {
     const np = { ...p, ...patch };
@@ -983,8 +1741,77 @@ function Preferences({ status, reload }: { status: Status; reload: () => void })
     await api.setPrefs(np);
     reload();
   };
+
   return (
-    <Section title="Playback">
+    <Section title="Playback" id="playback">
+      {/* Quick-open Audio Effects, Sleep Timer & Connected Devices */}
+      <div className="quick-actions-grid">
+        <button className="quick-action-btn" onClick={openAudioEffects}>
+          <strong>Audio Effects</strong>
+          <span className="small muted">EQ, playback speed & loudness</span>
+        </button>
+        <button className="quick-action-btn" onClick={openSleepTimer}>
+          <strong>Sleep Timer</strong>
+          <span className="small muted">Pause after countdown or track</span>
+        </button>
+        <button className="quick-action-btn" onClick={openConnect}>
+          <strong>Connected Devices</strong>
+          <span className="small muted">
+            {devicesCount > 0 ? `${devicesCount} active device${devicesCount === 1 ? "" : "s"}` : "Handoff & remote control"}
+          </span>
+        </button>
+      </div>
+
+      {/* Editable device name for Connect */}
+      <form
+        className="row gap wrap"
+        style={{ margin: "10px 0 12px" }}
+        onSubmit={(e) => {
+          e.preventDefault();
+          setDeviceName(nameDraft);
+          toast(`Device name set to “${nameDraft.trim()}”`);
+        }}
+      >
+        <label className="field grow">
+          <span>This device's name (for Connected Devices)</span>
+          <input
+            className="input"
+            value={nameDraft}
+            onChange={(e) => setNameDraft(e.target.value)}
+            placeholder="e.g. Living Room Browser"
+          />
+        </label>
+        <button
+          className="btn ghost small"
+          type="submit"
+          style={{ alignSelf: "flex-end" }}
+          disabled={!nameDraft.trim() || nameDraft.trim() === deviceName}
+        >
+          Save name
+        </button>
+      </form>
+
+      {/* Lyrics Preferences */}
+      <div className="subsection">
+        <strong className="small">Lyrics</strong>
+        <label className="switch">
+          <input
+            type="checkbox"
+            checked={lyricsPrefs.showButton}
+            onChange={(e) => setLyricsPrefs({ showButton: e.target.checked })}
+          />
+          <span>Show lyrics button in Now Playing</span>
+        </label>
+        <label className="switch">
+          <input
+            type="checkbox"
+            checked={lyricsPrefs.preferSynced}
+            onChange={(e) => setLyricsPrefs({ preferSynced: e.target.checked })}
+          />
+          <span>Prefer time-synced lyrics when available</span>
+        </label>
+      </div>
+
       <label className="switch block">
         <input type="checkbox" checked={p.scrobble} onChange={(e) => update({ scrobble: e.target.checked })} />
         <span>Scrobble to Last.fm</span>
@@ -1011,14 +1838,13 @@ function Preferences({ status, reload }: { status: Status; reload: () => void })
           <option value="both">Two-way: library ↔ loved tracks</option>
         </select>
       </label>
-      <AudioCache status={status} hours={p.audioCacheHours} onChange={(h) => update({ audioCacheHours: h })} />
+      <AudioCache status={status} hours={p.audioCacheHours} onChange={(h) => update({ audioCacheHours: h })} reload={reload} />
       <AudioQuality />
       <Crossfade />
     </Section>
   );
 }
 
-/** `audioCacheHours` value for copies that never expire. */
 const CACHE_FOREVER = -1;
 
 const CACHE_HOURS = [
@@ -1034,43 +1860,76 @@ const CACHE_HOURS = [
   [CACHE_FOREVER, "Forever"],
 ] as const;
 
-/** Server-wide: MP3 copies of fully loaded YouTube tracks, kept in the server's data folder. */
-function AudioCache({ status, hours, onChange }: { status: Status; hours: number; onChange: (h: number) => void }) {
+function AudioCache({
+  status,
+  hours,
+  onChange,
+  reload,
+}: {
+  status: Status;
+  hours: number;
+  onChange: (h: number) => void;
+  reload: () => void;
+}) {
+  const toast = useStore((s) => s.toastMsg);
+  const [clearing, setClearing] = useState(false);
   const c = status.audioCache;
   const options: [number, string][] = CACHE_HOURS.map(([h, l]) => [h, l]);
-  // A value set some other way (e.g. directly in the database) still shows up.
   if (!options.some(([h]) => h === hours)) options.push([hours, `${hours} hours`]);
   const size = c.bytes >= 1e9 ? `${(c.bytes / 1e9).toFixed(1)} GB` : `${Math.round(c.bytes / 1e6)} MB`;
+
+  const clearServerCache = async () => {
+    if (!confirm(`Delete all ${c.files} cached MP3 file${c.files === 1 ? "" : "s"} (${size}) from the server?`)) return;
+    setClearing(true);
+    try {
+      const r = await api.clearAudioCache();
+      toast(`Cleared server audio cache (${r.removed} file${r.removed === 1 ? "" : "s"} removed)`);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setClearing(false);
+    }
+  };
+
   return (
-    <label className="field">
-      <span className="small">Keep MP3 copies of YouTube plays</span>
-      <select className="input" value={hours} disabled={!c.available} onChange={(e) => onChange(Number(e.target.value))}>
-        {options.map(([h, l]) => (
-          <option key={h} value={h}>
-            {l}
-          </option>
-        ))}
-      </select>
-      <span className="small muted">
-        {c.available
-          ? `Once a song from YouTube has fully loaded at high quality, the server saves it as a tagged MP3 (title, artist, album, cover) and plays that copy instead, shown as “Cached”. ${c.files} saved now (${size}).` +
-            (hours === CACHE_FOREVER
-              ? " Copies are never deleted automatically; remove files from the server's data/audio-cache folder to free space."
-              : "")
-          : "Needs ffmpeg on the server (install it, or set YTP_FFMPEG), then restart the server."}
-      </span>
-    </label>
+    <div className="field" style={{ marginTop: 12 }}>
+      <label className="field">
+        <span className="small">Keep MP3 copies of YouTube plays</span>
+        <select className="input" value={hours} disabled={!c.available} onChange={(e) => onChange(Number(e.target.value))}>
+          {options.map(([h, l]) => (
+            <option key={h} value={h}>
+              {l}
+            </option>
+          ))}
+        </select>
+        <span className="small muted">
+          {c.available
+            ? `Once a song from YouTube has fully loaded at high quality, the server saves it as a tagged MP3 (title, artist, album, cover) and plays that copy instead, shown as “Cached”. ${c.files} saved now (${size}).` +
+              (hours === CACHE_FOREVER
+                ? " Copies are never deleted automatically."
+                : "")
+            : "Needs ffmpeg on the server (install it, or set YTP_FFMPEG), then restart the server."}
+        </span>
+      </label>
+      {c.available && c.files > 0 && (
+        <div className="row" style={{ marginTop: 6 }}>
+          <button type="button" className="btn ghost small danger" disabled={clearing} onClick={clearServerCache}>
+            {clearing ? "Clearing…" : "Clear server audio cache"}
+          </button>
+        </div>
+      )}
+    </div>
   );
 }
 
-/** Per-device: it's about this browser's connection to the server. */
 function AudioQuality() {
   const [pref, setPref] = useState<QualityPref>(getQualityPref);
   const net = useStore((s) => s.netKbps);
   const budget = useStore((s) => s.qualityBudget);
   const speed = net == null ? null : net >= 1000 ? `${(net / 1000).toFixed(1)} Mbps` : `${net} kbps`;
   return (
-    <label className="field">
+    <label className="field" style={{ marginTop: 12 }}>
       <span className="small">
         Audio quality <span className="muted">· this device only</span>
       </span>
@@ -1097,7 +1956,6 @@ function AudioQuality() {
   );
 }
 
-/** Per-device: it's this browser's audio that fades. */
 function Crossfade() {
   const [secs, setSecs] = useState(getCrossfade);
   if (!crossfadeSupported) {
@@ -1109,7 +1967,7 @@ function Crossfade() {
     );
   }
   return (
-    <label className="field">
+    <label className="field" style={{ marginTop: 12 }}>
       <span className="small">
         Crossfade between songs: <strong>{secs === 0 ? "off" : `${secs} s`}</strong>
         <span className="muted"> · this device only</span>
@@ -1135,14 +1993,9 @@ function Crossfade() {
   );
 }
 
-/**
- * The ytp server's own presence on your tailnet. This is about the *server*, not this browser:
- * it's what makes the server reachable from your devices when you're away from home.
- */
 function ServerSection({ status, reload }: { status: Status; reload: () => void }) {
   const ts = status.tailscale;
   const joining = ts.mode !== "none" && !ts.online;
-  // While the server is still joining, refresh so its sign-in link / state update live.
   useEffect(() => {
     if (!joining) return;
     const t = setInterval(reload, 3000);
@@ -1178,10 +2031,6 @@ function ServerSection({ status, reload }: { status: Status; reload: () => void 
   );
 }
 
-/**
- * How *this browser* reaches the server: directly at the page's address whenever that works,
- * otherwise (optionally) through its own in-page Tailscale connection — "away-from-home access".
- */
 function DeviceSection({ status }: { status: Status | null }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const conn = useConnection((s) => s.conn);
@@ -1200,7 +2049,6 @@ function DeviceSection({ status }: { status: Status | null }) {
     if (canvas.current) QRCode.toCanvas(canvas.current, appUrl, { width: 160, margin: 1 }).catch(() => {});
   }, [appUrl, ready]);
 
-  // Setup is shown when the user turns it on, or when this device has no working route at all.
   const needsSetup = conn?.mode === "tailnet" ? tn.phase !== "running" : !ready && !fallback && directAvailable === false;
   const showSetup = enabling || needsSetup;
   const state = ready ? "ok" : conn ? "warn" : "off";
@@ -1400,7 +2248,6 @@ function CountList({ title, rows }: { title: string; rows: [string, number][] })
   );
 }
 
-/** Diagnostics: log every request the server makes to YouTube, to spot what's calling it too often. */
 function YouTubeLog({ status, reload }: { status: Status; reload: () => void }) {
   const toast = useStore((s) => s.toastMsg);
   const [log, setLog] = useState<YtLog | null>(null);
@@ -1537,11 +2384,9 @@ export default function Settings() {
     if (params.get("lastfm") === "error") toast("Last.fm connection failed");
   }, [params, toast]);
 
-  // Deep link from the "Set up connection" banner.
   useEffect(() => {
     if (location.hash === "#connection") document.getElementById("connection")?.scrollIntoView({ block: "start" });
   }, []);
-  // Links to an account section (e.g. #spotify from Playlists), which appear once status loads.
   const loaded = !!status;
   useEffect(() => {
     const id = location.hash.slice(1);
@@ -1556,16 +2401,20 @@ export default function Settings() {
       {ready && error && <p className="error">{error}</p>}
       {ready && status && (
         <>
+          <Preferences status={status} reload={reload} />
+          <OfflineDownloadsSection />
           <AudioSources status={status} reload={reload} />
+          <ArtworkSourcesSection status={status} reload={reload} />
+          <ScrobblingHub status={status} reload={reload} />
+          <ContentFiltersSection />
           <YouTubeMusic status={status} reload={reload} />
           <Plex status={status} reload={reload} />
           <Jellyfin status={status} reload={reload} />
           <MusicFolder />
-          <LastFm status={status} reload={reload} />
           <Spotify status={status} reload={reload} />
           <Deezer status={status} reload={reload} />
           <ListeningProfile />
-          <Preferences status={status} reload={reload} />
+          <BackupRestoreSection reload={reload} />
           <ServerSection status={status} reload={reload} />
           <DeviceSection status={status} />
           <System status={status} reload={reload} />

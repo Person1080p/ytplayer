@@ -109,13 +109,19 @@ pub struct RadioBody {
 }
 
 /// Start a radio: play this track now, followed by blended recommendations.
+/// If the seed track is already the currently playing track, only replace the upcoming queue so
+/// playback continues uninterrupted.
 pub async fn radio(State(st): State<SharedState>, Json(b): Json<RadioBody>) -> ApiResult<Queue> {
     st.db.upsert_tracks(vec![b.track.clone()]).await?;
     let exclude: HashSet<String> = st.db.recent_video_ids(20).await?.into_iter().collect();
     let mut tracks = vec![b.track.clone()];
     tracks.extend(recommend::for_track(&st, &b.track, 30, &exclude).await?);
     mutate(&st, |q| {
-        q.replace(tracks, 0);
+        if q.current().is_some_and(|cur| cur.track.video_id == b.track.video_id) {
+            q.replace_upcoming(tracks);
+        } else {
+            q.replace(tracks, 0);
+        }
         q.autoplay = true;
         Ok(())
     })
@@ -230,4 +236,13 @@ pub async fn autoplay(State(st): State<SharedState>, Json(b): Json<AutoplayBody>
         Ok(())
     })
     .await
+}
+
+#[derive(Deserialize)]
+pub struct RepeatBody {
+    mode: String,
+}
+
+pub async fn repeat(State(st): State<SharedState>, Json(b): Json<RepeatBody>) -> ApiResult<Queue> {
+    mutate(&st, |q| q.set_repeat_mode(&b.mode).map_err(AppError::bad)).await
 }

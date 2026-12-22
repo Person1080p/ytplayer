@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { api, SOURCE_LABELS, type AudioSource, type HistoryEntry } from "../lib/api";
-import { jumpTo, playRadio, queueOp } from "../lib/player";
+import { clearQueue, cycleRepeat, jumpTo, playRadio, queueOp } from "../lib/player";
 import { useStore } from "../lib/store";
-import { CloseIcon, DragIcon, ListIcon, ShuffleIcon, TrashIcon } from "../components/Icons";
+import { CloseIcon, DragIcon, ListIcon, RepeatIcon, RepeatOneIcon, ShuffleIcon, TrashIcon } from "../components/Icons";
 import { TrackRow } from "../components/TrackRow";
 
 /** Pointer-based drag reordering that works with touch and mouse. */
@@ -45,6 +45,8 @@ export default function QueuePage() {
 
   const items = queue?.items ?? [];
   const idx = queue?.index ?? 0;
+  const repeatMode = queue?.repeatMode ?? "off";
+  const repeatLabel = repeatMode === "all" ? "Repeat: All" : repeatMode === "one" ? "Repeat: One" : "Repeat: Off";
 
   return (
     <div className="page">
@@ -71,14 +73,30 @@ export default function QueuePage() {
               />
               <span>Autoplay recommendations</span>
             </label>
+            <button
+              className={`btn small ghost ${repeatMode !== "off" ? "on" : ""}`}
+              onClick={cycleRepeat}
+              aria-label={repeatLabel}
+              title={repeatLabel}
+              style={
+                repeatMode !== "off"
+                  ? { color: "var(--accent)", border: "1px solid var(--accent)" }
+                  : undefined
+              }
+            >
+              {repeatMode === "one" ? <RepeatOneIcon size={14} /> : <RepeatIcon size={14} />} {repeatLabel}
+            </button>
             <button className="btn small ghost" onClick={() => queueOp(api.queue.shuffle())} disabled={items.length - idx < 3}>
               <ShuffleIcon size={14} /> Shuffle
             </button>
             <button className="btn small ghost" onClick={() => pick(items.map((i) => i.track))} disabled={!items.length}>
               <ListIcon size={14} /> Save as playlist
             </button>
-            <button className="btn small ghost" onClick={() => queueOp(api.queue.clear(false))} disabled={items.length <= idx + 1}>
+            <button className="btn small ghost" onClick={() => clearQueue(false)} disabled={items.length <= idx + 1}>
               <TrashIcon size={14} /> Clear upcoming
+            </button>
+            <button className="btn small ghost danger" onClick={() => clearQueue(true)} disabled={items.length === 0}>
+              <TrashIcon size={14} /> Clear all
             </button>
           </div>
 
@@ -107,11 +125,9 @@ export default function QueuePage() {
                       </span>
                     }
                     trailing={
-                      i !== idx && (
-                        <button className="icon-btn" aria-label="Remove" onClick={() => queueOp(api.queue.remove(it.uid))}>
-                          <CloseIcon size={18} />
-                        </button>
-                      )
+                      <button className="icon-btn" aria-label="Remove" onClick={() => queueOp(api.queue.remove(it.uid))}>
+                        <CloseIcon size={18} />
+                      </button>
                     }
                   />
                 </div>

@@ -200,6 +200,7 @@ struct SettingsView: View {
 
     var body: some View {
         let st = model.status
+        ScrollViewReader { proxy in
         List {
             SettingsGroup("Accounts & sources") {
                 SettingsNavRow(icon: "arrow.up.arrow.down", tint: .gray, title: "Audio sources", value: sourcesValue, page: .sources)
@@ -209,6 +210,14 @@ struct SettingsView: View {
                 SettingsNavRow(icon: "server.rack", tint: Theme.jellyfinBadge, title: "Jellyfin", value: st.jellyfin.connected ? (st.jellyfin.user ?? "Connected") : "Not connected", page: .jellyfin)
                 SettingsNavRow(icon: "dot.radiowaves.left.and.right", tint: Color(hex: 0xd51007), title: "Scrobbling", value: ScrobblingPage.summary(model), page: .scrobbling)
                 SettingsNavRow(icon: "folder.fill", tint: Theme.folderBadge, title: "Music folder", value: folderValue, page: .folder)
+                Toggle(isOn: Binding(get: { model.prefs.deezer }, set: { v in model.updatePrefs { $0.deezer = v } })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Deezer").foregroundStyle(Theme.text)
+                        Text("Show the Deezer favourites import in Library → Import")
+                            .font(.footnote).foregroundStyle(Theme.muted)
+                    }
+                }
+                .tint(Theme.accent)
             }
             SettingsGroup("Playback") {
                 SettingsNavRow(icon: "slider.horizontal.3", tint: Theme.accent2, title: "Playback & quality", value: qualityValue, page: .playback)
@@ -228,17 +237,18 @@ struct SettingsView: View {
                 }
                 .tint(Theme.accent)
                 .accessibilityHint("Listen as a brand-new user: no listening history, not signed in to YouTube, no scrobbling")
+                if st.profile.freshPlays > 0 || st.profile.active == .fresh {
+                    SettingsNote(freshHistorySummary(st.profile))
+                    Button(role: .destructive) { confirmReset = true } label: {
+                        Text("Reset Fresh start history")
+                    }
+                }
                 SettingsNavRow(icon: "terminal.fill", tint: .gray, title: "yt-dlp", value: ytdlp, page: .ytdlp)
                 SettingsNavRow(icon: "list.bullet.rectangle", tint: .gray, title: "YouTube request log", value: model.prefs.logYoutube ? "On" : "Off", page: .requestLog)
                 SettingsNavRow(icon: "waveform.path.ecg", tint: .gray, title: "Playback diagnostics", value: "", page: .playbackDiagnostics)
-                if st.profile.freshPlays > 0 || st.profile.active == .fresh {
-                    Button(role: .destructive) { confirmReset = true } label: {
-                        Text("Reset Fresh start history (\(st.profile.freshPlays) play\(st.profile.freshPlays == 1 ? "" : "s"))")
-                    }
-                }
             }
             SettingsGroup("About") {
-                VersionRow()
+                VersionRow().id("version")
             }
         }
         .listStyle(.insetGrouped)
@@ -250,9 +260,16 @@ struct SettingsView: View {
             case "sources": model.paths[.settings, default: []].append(.settings(.sources))
             case "jellyfin": model.paths[.settings, default: []].append(.settings(.jellyfin))
             case "music-folder": model.paths[.settings, default: []].append(.settings(.folder))
+            case "spotify": model.tab = .playlists
+            case "version":
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(150))
+                    withAnimation { proxy.scrollTo("version", anchor: .bottom) }
+                }
             default: break
             }
             model.settingsAnchor = nil
+        }
         }
         .task {
             await model.refreshStatus()
@@ -301,13 +318,28 @@ struct SettingsView: View {
         }
     }
 
-    private var qualityValue: String {
-        switch model.status.device.quality {
+    private func freshHistorySummary(_ profile: ProfileInfo) -> String {
+        var text = "Fresh start history: \(profile.freshPlays) play\(profile.freshPlays == 1 ? "" : "s")"
+        if let since = profile.freshStartedAt {
+            let formatted = Date(timeIntervalSince1970: TimeInterval(since)).formatted(date: .abbreviated, time: .omitted)
+            text += " since \(formatted)"
+        }
+        return text + "."
+    }
+
+    private func qualityLabel(_ q: QualityPref) -> String {
+        switch q {
         case .auto: return "Automatic"
         case .high: return "High"
         case .normal: return "Normal"
         case .low: return "Low"
         }
+    }
+
+    private var qualityValue: String {
+        let d = model.status.device
+        if d.wifiQuality == d.cellularQuality { return qualityLabel(d.wifiQuality) }
+        return "\(qualityLabel(d.wifiQuality)) / \(qualityLabel(d.cellularQuality))"
     }
 
     private var syncValue: (text: String, tone: SettingsNote.Tone) {
@@ -450,23 +482,80 @@ struct VersionRow: View {
 struct RequestLogPanel: View {
     @Environment(AppModel.self) private var model
     @State private var entries: [Line] = []
+    @State private var summary = YouTubeRequestLog.Summary()
+    @State private var exportURL: URL?
 
-    struct Line: Identifiable { let id: String; let text: String }
+    struct Line: Identifiable {
+        let id: String
+        let time: String
+        let headline: String
+        let meta: String
+        let error: String?
+        let isProblem: Bool
+    }
 
     var body: some View {
         let prefs = model.prefs
+        let showData = prefs.logYoutube || !entries.isEmpty
         List {
-            SettingsGroup(footer: "Kept in memory only. No cookies or headers.") {
-                Toggle("Record YouTube requests", isOn: Binding(get: { prefs.logYoutube }, set: { v in model.updatePrefs { $0.logYoutube = v } }))
-                    .tint(Theme.accent)
+            SettingsGroup(footer: "Records YouTube requests, duration, and caller in memory only. No cookies or headers.") {
+                Toggle("Record YouTube requests", isOn: Binding(get: { prefs.logYoutube }, set: { v in
+                    model.updatePrefs { $0.logYoutube = v }
+                    reload()
+                }))
+                .tint(Theme.accent)
+                if showData, let url = exportURL {
+                    ShareLink(item: url, preview: SharePreview("YTP YouTube request log", image: Image(systemName: "doc.text"))) {
+                        Label("Export .log file", systemImage: "square.and.arrow.up")
+                    }
+                }
             }
-            if prefs.logYoutube {
-                SettingsGroup("Recent requests") {
+            if showData {
+                SettingsGroup("Overview") {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                        windowStatCard("Last minute", summary.lastMinute)
+                        windowStatCard("Last 10 min", summary.last10Minutes)
+                        windowStatCard("Last hour", summary.lastHour)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Busiest minute").font(.caption).foregroundStyle(Theme.muted)
+                            Text("\(summary.peakPerMinute)").font(.title2.weight(.bold)).foregroundStyle(Theme.text).monospacedDigit()
+                            Text("requests").font(.caption2).foregroundStyle(Theme.muted)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .padding(10)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.bg3.opacity(0.6)))
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                if !summary.byOrigin.isEmpty {
+                    countSection("By caller (last hour)", rows: summary.byOrigin)
+                }
+                if !summary.byEndpoint.isEmpty {
+                    countSection("By request (last hour)", rows: summary.byEndpoint)
+                }
+                if !summary.repeated.isEmpty {
+                    countSection("Repeated 3+ times (last hour)", rows: summary.repeated)
+                }
+
+                SettingsGroup("Recent requests (\(entries.count))") {
                     if entries.isEmpty {
                         SettingsNote("No requests recorded yet.")
                     } else {
                         ForEach(entries) { e in
-                            Text(e.text).font(.caption).foregroundStyle(Theme.text)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                    Text(e.time).font(.caption2.monospacedDigit()).foregroundStyle(Theme.muted)
+                                    Text(e.headline).font(.caption.weight(.medium))
+                                        .foregroundStyle(e.isProblem ? Theme.danger : Theme.text)
+                                        .lineLimit(2)
+                                }
+                                Text(e.meta).font(.caption2).foregroundStyle(Theme.muted)
+                                if let err = e.error, !err.isEmpty {
+                                    Text(err).font(.caption2).foregroundStyle(Theme.danger)
+                                }
+                            }
+                            .padding(.vertical, 2)
                         }
                     }
                 }
@@ -474,11 +563,19 @@ struct RequestLogPanel: View {
         }
         .settingsPage("YouTube request log")
         .toolbar {
-            if prefs.logYoutube {
+            if showData {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
-                        Button("Refresh") { reload() }
-                        Button("Clear", role: .destructive) { AppEnvironment.shared.youtube.requestLog.clear(); reload() }
+                        Button { reload() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
+                        if let url = exportURL {
+                            ShareLink(item: url, preview: SharePreview("YTP YouTube request log", image: Image(systemName: "doc.text"))) {
+                                Label("Export .log", systemImage: "square.and.arrow.up")
+                            }
+                        }
+                        Button(role: .destructive) {
+                            AppEnvironment.shared.youtube.requestLog.clear()
+                            reload()
+                        } label: { Label("Clear", systemImage: "trash") }
                     } label: { Image(systemName: "ellipsis.circle") }
                 }
             }
@@ -486,15 +583,74 @@ struct RequestLogPanel: View {
         .onAppear { reload() }
     }
 
+    private func windowStatCard(_ title: String, _ w: YouTubeRequestLog.Stats) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption).foregroundStyle(Theme.muted)
+            Text("\(w.requests)").font(.title2.weight(.bold)).foregroundStyle(Theme.text).monospacedDigit()
+            if w.requests > 0 {
+                Text("avg \(w.avgMs) ms · max \(String(format: "%.1f", Double(w.maxMs) / 1000)) s")
+                    .font(.caption2).foregroundStyle(Theme.muted)
+            }
+            if w.cached > 0 {
+                Text("\(w.cached) cached").font(.caption2).foregroundStyle(Theme.muted)
+            }
+            let issues = [
+                w.timedOut > 0 ? "\(w.timedOut) timed out" : nil,
+                w.rateLimited > 0 ? "\(w.rateLimited) rate-limited" : nil,
+                w.failed > 0 ? "\(w.failed) failed" : nil,
+            ].compactMap { $0 }
+            if !issues.isEmpty {
+                Text(issues.joined(separator: " · "))
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(Theme.danger)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.bg3.opacity(0.6)))
+    }
+
+    private func countSection(_ title: String, rows: [YouTubeRequestLog.CountRow]) -> some View {
+        SettingsGroup(title) {
+            ForEach(rows) { row in
+                HStack(spacing: 8) {
+                    Text(row.key).font(.caption).foregroundStyle(Theme.text).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 8)
+                    Text("\(row.count)").font(.caption.weight(.semibold)).foregroundStyle(Theme.accent).monospacedDigit()
+                }
+            }
+        }
+    }
+
     private func reload() {
+        let log = AppEnvironment.shared.youtube.requestLog
+        summary = log.summary()
         var seen: [String: Int] = [:]
-        entries = AppEnvironment.shared.youtube.requestLog.recent(40).reversed().map { e in
+        entries = log.recent(100).reversed().map { e in
             let status = e.status.map { " \($0)" } ?? ""
             let key = "\(e.ts)|\(e.kind)|\(e.endpoint)|\(e.detail)|\(e.attempt)"
             let n = seen[key, default: 0]
             seen[key] = n + 1
-            return Line(id: "\(key)|\(n)",
-                        text: "\(e.kind)/\(e.endpoint) \(e.detail) · \(e.outcome)\(status) · \(e.ms) ms" + (e.error.map { " · \($0)" } ?? ""))
+            let time = Date(timeIntervalSince1970: TimeInterval(e.ts)).formatted(date: .omitted, time: .standard)
+            let headline = "\(e.kind)/\(e.endpoint)" + (e.detail.isEmpty ? "" : " \(e.detail)")
+            var meta = "\(e.outcome)\(status) · \(e.ms) ms"
+            if e.attempt > 1 { meta += " · try \(e.attempt)" }
+            if !e.origin.isEmpty { meta += " · \(e.origin)" }
+            let okOutcomes: Set<String> = ["ok", "hit", "stale", "waited"]
+            return Line(id: "\(key)|\(n)", time: time, headline: headline, meta: meta, error: e.error,
+                        isProblem: !okOutcomes.contains(e.outcome))
+        }
+        exportURL = writeExport(log.formattedLogText())
+    }
+
+    private func writeExport(_ text: String) -> URL? {
+        let stamp = Int(Date().timeIntervalSince1970)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("youtube-\(stamp).log")
+        do {
+            try Data(text.utf8).write(to: url, options: .atomic)
+            return url
+        } catch {
+            return nil
         }
     }
 }

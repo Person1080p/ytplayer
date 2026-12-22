@@ -575,12 +575,54 @@ impl YtMusic {
             let v = self.post("browse", body, true).await?;
             let mut items = Vec::new();
             find_all(&v, "musicTwoRowItemRenderer", &mut items);
+            let title = header_info(&v)
+                .title
+                .or_else(|| {
+                    find_first(&v, "musicHeaderRenderer")
+                        .map(|h| text(&h["title"]))
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_default();
             Ok(GridPage {
-                title: header_info(&v).title.unwrap_or_default(),
+                title,
                 items: items.into_iter().filter_map(parse_two_row).collect(),
             })
         })
         .await
+    }
+
+    /// Plain lyrics for a YouTube video from YouTube Music's watch/Lyrics tab, if available.
+    pub async fn lyrics(&self, video_id: &str) -> anyhow::Result<Option<String>> {
+        let next = self
+            .post(
+                "next",
+                json!({
+                    "videoId": video_id,
+                    "isAudioOnly": true,
+                }),
+                true,
+            )
+            .await?;
+        let mut tabs = Vec::new();
+        find_all(&next, "tabRenderer", &mut tabs);
+        let browse_id = tabs.into_iter().find_map(|tab| {
+            let title = tab["title"].as_str().unwrap_or_default();
+            let bid = tab["endpoint"]["browseEndpoint"]["browseId"].as_str()?;
+            if title.eq_ignore_ascii_case("lyrics") || bid.starts_with("MPLYt") {
+                Some(bid.to_string())
+            } else {
+                None
+            }
+        });
+        let Some(browse_id) = browse_id else {
+            return Ok(None);
+        };
+        let v = self.post("browse", json!({ "browseId": browse_id }), true).await?;
+        let desc = find_first(&v, "musicDescriptionShelfRenderer")
+            .map(|s| text(&s["description"]))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Ok(desc)
     }
 
     /// The artist page id for a name (for "Go to artist" from a song, which only has the name).
@@ -1220,6 +1262,7 @@ fn parse_shelves(v: &Value) -> Vec<Shelf> {
         .filter_map(|s| {
             let header = &s["header"]["musicCarouselShelfBasicHeaderRenderer"];
             let title = text(&header["title"]);
+            let mut has_responsive = false;
             let items: Vec<HomeItem> = s["contents"]
                 .as_array()?
                 .iter()
@@ -1227,6 +1270,7 @@ fn parse_shelves(v: &Value) -> Vec<Shelf> {
                     if let Some(two) = c.get("musicTwoRowItemRenderer") {
                         parse_two_row(two)
                     } else if let Some(r) = c.get("musicResponsiveListItemRenderer") {
+                        has_responsive = true;
                         let t = parse_responsive(r)?;
                         Some(HomeItem {
                             kind: "song".into(),
@@ -1243,7 +1287,20 @@ fn parse_shelves(v: &Value) -> Vec<Shelf> {
                     }
                 })
                 .collect();
-            (!items.is_empty()).then_some(Shelf { title: if title.is_empty() { "For you".into() } else { title }, items })
+            let rows = if has_responsive {
+                s["numItemsPerColumn"]
+                    .as_u64()
+                    .or_else(|| s["numItemsPerColumn"].as_str().and_then(|n| n.parse().ok()))
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0)
+            } else {
+                None
+            };
+            (!items.is_empty()).then_some(Shelf {
+                title: if title.is_empty() { "For you".into() } else { title },
+                items,
+                rows,
+            })
         })
         .collect()
 }

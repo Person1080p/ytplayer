@@ -18,13 +18,29 @@ import {
   type YoutubeMatch,
 } from "../lib/api";
 import { setLiked, useLibrary } from "../lib/library";
+import { localUrl, prepareLocal } from "../lib/localFolder";
+import {
+  cancelDownload,
+  downloadTrack,
+  isDownloaded,
+  removeDownload,
+  useOfflineDownloads,
+} from "../lib/offlineDownloads";
 import { enqueue, playRadio, reloadSource } from "../lib/player";
 import { sourceConnected, sourceOn, useStatus, youtubeOn } from "../lib/serverStatus";
-import { localUrl, prepareLocal } from "../lib/localFolder";
+import { shareItem, trackShareUrl } from "../lib/share";
 import { currentTrack, useStore } from "../lib/store";
 import {
+  AlbumIcon,
+  BanIcon,
+  CardQuoteIcon,
+  DownloadIcon,
+  DownloadedIcon,
+  EyeOffIcon,
   HeartFilledIcon,
   HeartIcon,
+  ImageIcon,
+  InfoIcon,
   ListIcon,
   MatchIcon,
   PlayIcon,
@@ -33,9 +49,12 @@ import {
   QueueIcon,
   RadioIcon,
   SearchIcon,
+  ShareIcon,
+  ThumbDownIcon,
 } from "./Icons";
-import { Cover } from "./TrackRow";
+import { PlayerSheets } from "./PlayerSheets";
 import { artistLink } from "./Shelf";
+import { Cover } from "./TrackRow";
 
 /** Where a song plays from now: the music folder on this device, else what the server says. */
 async function sourceNow(track: Track): Promise<SourceInfo> {
@@ -62,15 +81,24 @@ export function Sheet({ onClose, children }: { onClose: () => void; children: Re
   );
 }
 
-/** Actions for a single track: play now/next, queue, radio, playlist, love. */
+/** Actions for a single track: play now/next, queue, radio, playlist, love, offline, share, filters, artwork & info. */
 export function TrackMenu() {
   const track = useStore((s) => s.menuTrack);
   const close = () => useStore.getState().openMenu(null);
   const pick = useStore((s) => s.pickPlaylist);
+  const toast = useStore((s) => s.toastMsg);
+  const openTrackInfo = useStore((s) => s.openTrackInfo);
+  const openLyricsShare = useStore((s) => s.openLyricsShare);
+  const openArtworkPicker = useStore((s) => s.openArtworkPicker);
   const nav = useNavigate();
   const inLibrary = useLibrary((s) => (track ? s.ids.has(track.videoId) : false));
   const status = useStatus();
+  const offline = useOfflineDownloads();
   if (!track) return null;
+
+  const downloaded = isDownloaded(track.videoId);
+  const dlTask = offline.tasks[track.videoId];
+  const downloading = dlTask?.status === "downloading" || dlTask?.status === "queued";
 
   const act = (fn: () => void) => () => {
     fn();
@@ -115,6 +143,33 @@ export function TrackMenu() {
         {inLibrary ? <HeartFilledIcon size={20} /> : <HeartIcon size={20} />}
         {inLibrary ? "Remove from library" : "Add to library"}
       </button>
+      <button
+        className="sheet-item"
+        onClick={act(() => {
+          if (downloading) {
+            cancelDownload(track.videoId);
+            toast("Download cancelled");
+          } else if (downloaded) {
+            void removeDownload(track.videoId).then(() => toast("Removed offline download"));
+          } else {
+            toast("Downloading for offline…");
+            void downloadTrack(track, `/api/stream/${encodeURIComponent(track.videoId)}`)
+              .then(() => toast(`Downloaded “${track.title}”`))
+              .catch((e) => {
+                if ((e as { name?: string })?.name !== "AbortError") {
+                  toast((e as Error).message || "Download failed");
+                }
+              });
+          }
+        })}
+      >
+        {downloaded ? <DownloadedIcon size={20} /> : <DownloadIcon size={20} />}
+        {downloading
+          ? `Downloading… ${Math.round((dlTask?.progress ?? 0) * 100)}% (Cancel)`
+          : downloaded
+            ? "Remove offline download"
+            : "Download for offline"}
+      </button>
       {/* Artist pages come from YouTube Music. */}
       {youtubeOn(status) && (
         <button
@@ -127,11 +182,80 @@ export function TrackMenu() {
           <SearchIcon size={20} /> Go to {track.artist.split(",")[0]}
         </button>
       )}
+      {track.album && (
+        <button
+          className="sheet-item"
+          onClick={act(() => {
+            useStore.getState().setNowPlaying(false);
+            nav(`/search?q=${encodeURIComponent(`${track.album} ${track.artist}`)}&tab=albums`);
+          })}
+        >
+          <AlbumIcon size={20} /> Go to album
+        </button>
+      )}
+      <button className="sheet-item" onClick={() => openTrackInfo(track)}>
+        <InfoIcon size={20} /> Song credits &amp; info
+      </button>
+      <button
+        className="sheet-item"
+        onClick={act(() => {
+          void shareItem({
+            title: track.title,
+            text: `${track.title} — ${track.artist}`,
+            url: trackShareUrl(track),
+          }).then((res) => {
+            if (res === "copied") toast("Link copied to clipboard");
+            else if (res === "shared") toast("Shared");
+          });
+        })}
+      >
+        <ShareIcon size={20} /> Share song
+      </button>
+      <button className="sheet-item" onClick={() => openLyricsShare(track)}>
+        <CardQuoteIcon size={20} /> Share lyrics card…
+      </button>
+      <button className="sheet-item" onClick={() => openArtworkPicker(track)}>
+        <ImageIcon size={20} /> Change artwork…
+      </button>
       {sourceTabs(track, status).length > 0 && (
         <button className="sheet-item" onClick={() => useStore.getState().choosePlexVersion(track)}>
           <MatchIcon size={20} /> Change audio source…
         </button>
       )}
+      <div style={{ borderTop: "1px solid var(--line)", margin: "6px 8px" }} />
+      <button
+        className="sheet-item"
+        onClick={act(() => {
+          void api
+            .addFilter("dislike", track.videoId, `${track.title} — ${track.artist}`)
+            .then(() => toast(`Disliked “${track.title}”`))
+            .catch((e) => toast((e as Error).message));
+        })}
+      >
+        <ThumbDownIcon size={20} /> Dislike song
+      </button>
+      <button
+        className="sheet-item"
+        onClick={act(() => {
+          void api
+            .addFilter("hide", track.videoId, `${track.title} — ${track.artist}`)
+            .then(() => toast(`Hidden “${track.title}”`))
+            .catch((e) => toast((e as Error).message));
+        })}
+      >
+        <EyeOffIcon size={20} /> Hide this song
+      </button>
+      <button
+        className="sheet-item"
+        onClick={act(() => {
+          void api
+            .addFilter("block_artist", track.artist.toLowerCase(), track.artist)
+            .then(() => toast(`Won't play ${track.artist}`))
+            .catch((e) => toast((e as Error).message));
+        })}
+      >
+        <BanIcon size={20} /> Don&apos;t play {track.artist}
+      </button>
     </Sheet>
   );
 }
@@ -597,30 +721,79 @@ function LibraryPane({
   );
 }
 
-/** Choose (or create) a saved playlist to add tracks to. */
+type DuplicateCheck = {
+  playlistId: number;
+  playlistName: string;
+  duplicateCount: number;
+  freshTracks: Track[];
+};
+
+/** Choose (or create) a saved playlist to add tracks to, with inline duplicate detection. */
 export function PlaylistPicker() {
   const tracks = useStore((s) => s.playlistPickerTracks);
   const close = () => useStore.getState().pickPlaylist(null);
   const toast = useStore((s) => s.toastMsg);
   const [lists, setLists] = useState<PlaylistSummary[]>([]);
   const [name, setName] = useState("");
+  const [checkingId, setCheckingId] = useState<number | null>(null);
+  const [dupPrompt, setDupPrompt] = useState<DuplicateCheck | null>(null);
+  const [busy, setBusy] = useState(false);
 
   useEffect(() => {
+    setDupPrompt(null);
+    setCheckingId(null);
     if (tracks) api.playlists.list().then(setLists).catch(() => {});
   }, [tracks]);
   if (!tracks) return null;
 
-  const add = async (id: number, label: string) => {
+  const commitAdd = async (id: number, label: string, toAppend: Track[]) => {
+    if (toAppend.length === 0) {
+      close();
+      return;
+    }
+    setBusy(true);
     try {
-      await api.playlists.update(id, { append: tracks });
-      toast(`Added to ${label}`);
+      await api.playlists.update(id, { append: toAppend });
+      toast(
+        toAppend.length === 1
+          ? `Added to ${label}`
+          : `Added ${toAppend.length} tracks to ${label}`,
+      );
       close();
     } catch (e) {
       toast((e as Error).message);
+    } finally {
+      setBusy(false);
     }
   };
+
+  const add = async (id: number, label: string) => {
+    setCheckingId(id);
+    try {
+      const detail = await api.playlists.get(id);
+      const existingIds = new Set(detail.tracks.map((t) => t.videoId));
+      const dupCount = tracks.filter((t) => existingIds.has(t.videoId)).length;
+      if (dupCount > 0) {
+        const fresh = tracks.filter((t) => !existingIds.has(t.videoId));
+        setDupPrompt({
+          playlistId: id,
+          playlistName: label,
+          duplicateCount: dupCount,
+          freshTracks: fresh,
+        });
+        return;
+      }
+      await commitAdd(id, label, tracks);
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setCheckingId(null);
+    }
+  };
+
   const create = async () => {
     if (!name.trim()) return;
+    setBusy(true);
     try {
       await api.playlists.create(name.trim(), tracks);
       toast(`Created ${name.trim()}`);
@@ -628,37 +801,111 @@ export function PlaylistPicker() {
       close();
     } catch (e) {
       toast((e as Error).message);
+    } finally {
+      setBusy(false);
     }
   };
 
   return (
     <Sheet onClose={close}>
       <h3 className="sheet-title">Add {tracks.length > 1 ? `${tracks.length} tracks` : "to playlist"}</h3>
-      <form
-        className="row"
-        onSubmit={(e) => {
-          e.preventDefault();
-          create();
-        }}
-      >
-        <input className="input" placeholder="New playlist name" value={name} onChange={(e) => setName(e.target.value)} />
-        <button className="btn" type="submit" disabled={!name.trim()}>
-          <PlusIcon size={18} /> Create
-        </button>
-      </form>
-      <div className="sheet-list">
-        {lists.map((p) => (
-          <button key={p.id} className="sheet-item" onClick={() => add(p.id, p.name)}>
-            <Cover src={p.thumbnail} size={36} /> {p.name} <span className="muted">· {p.count}</span>
-          </button>
-        ))}
-      </div>
+      {dupPrompt ? (
+        <div
+          className="playlist-dup-confirm"
+          style={{
+            background: "var(--bg-3)",
+            border: "1px solid var(--line)",
+            borderRadius: "var(--radius)",
+            padding: 14,
+            margin: "4px 4px 8px",
+          }}
+        >
+          <p style={{ margin: "0 0 12px", fontWeight: 600 }}>
+            {dupPrompt.duplicateCount} already in “{dupPrompt.playlistName}”
+          </p>
+          <div className="row gap wrap">
+            {dupPrompt.freshTracks.length > 0 && (
+              <button
+                type="button"
+                className="btn small"
+                disabled={busy}
+                onClick={() => commitAdd(dupPrompt.playlistId, dupPrompt.playlistName, dupPrompt.freshTracks)}
+              >
+                Skip duplicates ({dupPrompt.freshTracks.length} new)
+              </button>
+            )}
+            <button
+              type="button"
+              className={`btn small ${dupPrompt.freshTracks.length > 0 ? "ghost" : ""}`}
+              disabled={busy}
+              onClick={() => commitAdd(dupPrompt.playlistId, dupPrompt.playlistName, tracks)}
+            >
+              Add anyway
+            </button>
+            <button
+              type="button"
+              className="btn small ghost"
+              disabled={busy}
+              onClick={() => setDupPrompt(null)}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <form
+            className="row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              create();
+            }}
+          >
+            <input className="input" placeholder="New playlist name" value={name} onChange={(e) => setName(e.target.value)} />
+            <button className="btn" type="submit" disabled={busy || !name.trim()}>
+              <PlusIcon size={18} /> Create
+            </button>
+          </form>
+          <div className="sheet-list">
+            {lists.map((p) => (
+              <button
+                key={p.id}
+                className="sheet-item"
+                disabled={busy || checkingId !== null}
+                onClick={() => add(p.id, p.name)}
+              >
+                <Cover src={p.thumbnail} size={36} /> {p.name}{" "}
+                <span className="muted">· {checkingId === p.id ? "Checking…" : p.count}</span>
+              </button>
+            ))}
+          </div>
+        </>
+      )}
     </Sheet>
   );
 }
 
+/** Global toast + all 6 global player parity sheets (mounted app-wide via `App.tsx`). */
 export function Toast() {
   const toast = useStore((s) => s.toast);
-  if (!toast) return null;
-  return <div className="toast">{toast.text}</div>;
+  return (
+    <>
+      <PlayerSheets />
+      {toast && <div className="toast">{toast.text}</div>}
+    </>
+  );
 }
+
+/** Combined global sheets wrapper for callers that mount a single `<Sheets />`. */
+export function Sheets() {
+  return (
+    <>
+      <TrackMenu />
+      <PlaylistPicker />
+      <AudioSourceSheet />
+      <Toast />
+    </>
+  );
+}
+
+export { PlayerSheets };

@@ -355,16 +355,10 @@ pub async fn set_liked(
     } else {
         remove_from_library(&st, &video_id).await?;
     }
-    let lastfm = st.lastfm.session().await.is_some()
-        && st.db.get_bool("prefs.love_on_lastfm", true).await
-        && st.db.active_profile().await == crate::services::profile::MAIN;
+    let main_profile = st.db.active_profile().await == crate::services::profile::MAIN;
     let mut state = liked_state(&st, &video_id, false).await?;
-    if lastfm {
-        let r = if b.liked { st.lastfm.love(&b.track).await } else { st.lastfm.unlove(&b.track).await };
-        match r {
-            Ok(()) => state.lastfm_loved = Some(b.liked),
-            Err(e) => tracing::warn!("Last.fm love/unlove failed: {e:#}"),
-        }
+    if main_profile {
+        state.lastfm_loved = crate::services::scrobble::love(&st, &b.track.artist, &b.track.title, b.liked).await;
     }
     state.liked = state.in_library || state.lastfm_loved == Some(true);
     Ok(Json(state))

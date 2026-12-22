@@ -104,5 +104,14 @@ import YTPCore
         #expect(saved.wifiQuality == .high)
         #expect(saved.cellularQuality == .low)
         #expect(manager.devicePrefs() == saved)
+
+        // Updating `quality` independently must persist without being clobbered by `wifiQuality`.
+        var d2 = manager.devicePrefs()
+        d2.quality = .low
+        let saved2 = manager.update(d2)
+        #expect(saved2.quality == .low)
+        #expect(saved2.wifiQuality == .high)
+        #expect(saved2.cellularQuality == .low)
+        #expect(manager.devicePrefs() == saved2)
     }
 }

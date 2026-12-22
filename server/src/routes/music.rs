@@ -96,6 +96,7 @@ pub async fn search(State(st): State<SharedState>, Query(q): Query<SearchQuery>)
 }
 
 pub async fn radio(State(st): State<SharedState>, Path(video_id): Path<String>) -> ApiResult<Vec<Track>> {
+    let (blocked_ids, blocked_artists) = recommend::load_content_filters(&st.db).await;
     if !sources::youtube_enabled(&st.db).await {
         // From the library sources, led by the song itself.
         let seed = track_or_fetch(&st, &video_id).await?;
@@ -104,8 +105,9 @@ pub async fn radio(State(st): State<SharedState>, Path(video_id): Path<String>) 
         return Ok(Json(tracks));
     }
     if !sources::is_library_id(&video_id) && !resolver::is_deferred_id(&video_id) {
-        let tracks = st.yt.watch_playlist(Some(&video_id), None, 50).await?;
+        let mut tracks = st.yt.watch_playlist(Some(&video_id), None, 50).await?;
         st.db.upsert_tracks(tracks.clone()).await?;
+        tracks.retain(|t| t.video_id == video_id || !recommend::is_filtered(t, &blocked_ids, &blocked_artists));
         return Ok(Json(tracks));
     }
     // A library-only, Spotify or imported song: radio from its YouTube equivalent, led by the song itself.
@@ -113,7 +115,7 @@ pub async fn radio(State(st): State<SharedState>, Path(video_id): Path<String>) 
     let Some(id) = recommend::youtube_seed(&st, &seed).await else { return Ok(Json(vec![seed])) };
     let mut tracks = st.yt.watch_playlist(Some(&id), None, 50).await?;
     st.db.upsert_tracks(tracks.clone()).await?;
-    tracks.retain(|t| t.video_id != id);
+    tracks.retain(|t| t.video_id != id && !recommend::is_filtered(t, &blocked_ids, &blocked_artists));
     tracks.insert(0, seed);
     Ok(Json(tracks))
 }
@@ -211,8 +213,18 @@ pub struct HistoryEntry {
     track: Track,
 }
 
-pub async fn history(State(st): State<SharedState>) -> ApiResult<Vec<HistoryEntry>> {
+#[derive(Deserialize)]
+pub struct HistoryQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+pub async fn history(State(st): State<SharedState>, Query(q): Query<HistoryQuery>) -> ApiResult<Vec<HistoryEntry>> {
     let profile = st.db.active_profile().await;
+    let limit = q.limit.unwrap_or(200).clamp(1, 500) as i64;
+    let filter = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| format!("%{}%", s.to_lowercase()));
     let rows = st
         .db
         .call(move |c| {
@@ -220,9 +232,13 @@ pub async fn history(State(st): State<SharedState>) -> ApiResult<Vec<HistoryEntr
                 "SELECT h.played_at, h.source, h.scrobbled, t.video_id, t.title, t.artist, t.album, t.duration, t.thumbnail
                  FROM history h JOIN tracks t ON t.video_id = h.video_id
                  WHERE h.profile = ?1
-                 ORDER BY h.played_at DESC LIMIT 200",
+                   AND (?2 IS NULL
+                        OR LOWER(t.title) LIKE ?2
+                        OR LOWER(t.artist) LIKE ?2
+                        OR LOWER(COALESCE(t.album, '')) LIKE ?2)
+                 ORDER BY h.played_at DESC LIMIT ?3",
             )?;
-            let rows = stmt.query_map([profile], |r| {
+            let rows = stmt.query_map(rusqlite::params![profile, filter, limit], |r| {
                 Ok(HistoryEntry {
                     played_at: r.get(0)?,
                     source: r.get(1)?,
@@ -241,6 +257,581 @@ pub async fn history(State(st): State<SharedState>) -> ApiResult<Vec<HistoryEntr
         })
         .await?;
     Ok(Json(rows))
+}
+
+// ---- listening stats -------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct StatsQuery {
+    #[serde(default)]
+    period: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyStat {
+    date: String,
+    label: String,
+    plays: u64,
+    seconds: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopArtistStat {
+    artist: String,
+    plays: u64,
+    seconds: u64,
+    thumbnail: Option<String>,
+    sample_video_id: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopTrackStat {
+    track: Track,
+    plays: u64,
+    seconds: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListeningStats {
+    period: String,
+    profile: String,
+    total_plays: u64,
+    total_seconds: u64,
+    streak_days: u64,
+    unique_artists: usize,
+    unique_tracks: usize,
+    peak_hour: Option<u32>,
+    active_days: usize,
+    avg_plays_per_day: f64,
+    daily: Vec<DailyStat>,
+    top_artists: Vec<TopArtistStat>,
+    top_tracks: Vec<TopTrackStat>,
+}
+
+fn month_short(m: u32) -> &'static str {
+    match m {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => "",
+    }
+}
+
+fn format_day(day_num: i64) -> (String, String) {
+    let (y, m, d) = crate::services::ytmusic::civil_from_days(day_num);
+    (format!("{y:04}-{m:02}-{d:02}"), format!("{} {d}", month_short(m)))
+}
+
+pub async fn stats(State(st): State<SharedState>, Query(q): Query<StatsQuery>) -> ApiResult<ListeningStats> {
+    let profile = st.db.active_profile().await;
+    let period = match q.period.as_deref() {
+        Some("week") => "week",
+        Some("month") => "month",
+        Some("year") => "year",
+        _ => "all",
+    }
+    .to_string();
+    let now_ts = crate::models::now();
+    let cutoff = match period.as_str() {
+        "week" => now_ts - 7 * 86400,
+        "month" => now_ts - 30 * 86400,
+        "year" => now_ts - 365 * 86400,
+        _ => 0,
+    };
+
+    let prof = profile.clone();
+    let (rows, all_days): (Vec<(i64, Track)>, Vec<i64>) = st
+        .db
+        .call(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT h.played_at, t.video_id, t.title, t.artist, t.album, t.duration, t.thumbnail
+                 FROM history h JOIN tracks t ON t.video_id = h.video_id
+                 WHERE h.profile = ?1 AND h.played_at >= ?2
+                 ORDER BY h.played_at ASC",
+            )?;
+            let rows = stmt
+                .query_map(rusqlite::params![prof, cutoff], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        Track {
+                            video_id: r.get(1)?,
+                            title: r.get(2)?,
+                            artist: r.get(3)?,
+                            album: r.get(4)?,
+                            duration: r.get(5)?,
+                            thumbnail: r.get(6)?,
+                        },
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+
+            let mut dstmt = c.prepare("SELECT DISTINCT played_at / 86400 AS d FROM history WHERE profile = ?1 ORDER BY d DESC")?;
+            let all_days = dstmt.query_map([prof], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((rows, all_days))
+        })
+        .await?;
+
+    // Compute streak (consecutive UTC days ending today or yesterday).
+    let today = now_ts.div_euclid(86400);
+    let mut streak_days = 0u64;
+    if let Some(&first) = all_days.first() {
+        if first == today || first == today - 1 {
+            let mut expect = first;
+            for d in &all_days {
+                if *d == expect {
+                    streak_days += 1;
+                    expect -= 1;
+                } else if *d < expect {
+                    break;
+                }
+            }
+        }
+    }
+
+    use std::collections::{BTreeMap, HashMap};
+    let mut total_plays = 0u64;
+    let mut total_seconds = 0u64;
+    let mut hours = [0u64; 24];
+    let mut by_day: BTreeMap<i64, (u64, u64)> = BTreeMap::new();
+    let mut by_artist: HashMap<String, (String, u64, u64, Option<String>, String)> = HashMap::new();
+    let mut by_track: HashMap<String, (Track, u64, u64)> = HashMap::new();
+
+    for (played_at, track) in rows {
+        let dur = track.duration.unwrap_or(210) as u64;
+        total_plays += 1;
+        total_seconds += dur;
+        let hour = (played_at.rem_euclid(86400) / 3600) as usize;
+        hours[hour.min(23)] += 1;
+        let day = played_at.div_euclid(86400);
+        let de = by_day.entry(day).or_insert((0, 0));
+        de.0 += 1;
+        de.1 += dur;
+
+        let primary = track
+            .artist
+            .split([',', ';', '/'])
+            .next()
+            .unwrap_or(&track.artist)
+            .split(" & ")
+            .next()
+            .unwrap_or(&track.artist)
+            .trim();
+        let artist_display = if primary.is_empty() { "Unknown Artist" } else { primary };
+        let akey = artist_display.to_lowercase();
+        let ae = by_artist.entry(akey).or_insert_with(|| {
+            (artist_display.to_string(), 0, 0, track.thumbnail.clone(), track.video_id.clone())
+        });
+        ae.1 += 1;
+        ae.2 += dur;
+        if ae.3.is_none() && track.thumbnail.is_some() {
+            ae.3 = track.thumbnail.clone();
+        }
+
+        let te = by_track.entry(track.video_id.clone()).or_insert_with(|| (track.clone(), 0, 0));
+        te.1 += 1;
+        te.2 += dur;
+    }
+
+    let active_days = by_day.len();
+    let avg_plays_per_day = if active_days > 0 {
+        ((total_plays as f64 / active_days as f64) * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let peak_hour = if total_plays > 0 {
+        hours.iter().enumerate().max_by_key(|(_, &c)| c).map(|(h, _)| h as u32)
+    } else {
+        None
+    };
+
+    let daily: Vec<DailyStat> = match period.as_str() {
+        "week" | "month" => {
+            let span = if period == "week" { 7 } else { 30 };
+            ((today - span + 1)..=today)
+                .map(|d| {
+                    let (plays, seconds) = by_day.get(&d).copied().unwrap_or((0, 0));
+                    let (date, label) = format_day(d);
+                    DailyStat { date, label, plays, seconds }
+                })
+                .collect()
+        }
+        _ => by_day
+            .into_iter()
+            .map(|(d, (plays, seconds))| {
+                let (date, label) = format_day(d);
+                DailyStat { date, label, plays, seconds }
+            })
+            .collect(),
+    };
+
+    let mut top_artists: Vec<TopArtistStat> = by_artist
+        .into_values()
+        .map(|(artist, plays, seconds, thumbnail, sample_video_id)| TopArtistStat {
+            artist,
+            plays,
+            seconds,
+            thumbnail,
+            sample_video_id,
+        })
+        .collect();
+    top_artists.sort_by(|a, b| b.plays.cmp(&a.plays).then_with(|| b.seconds.cmp(&a.seconds)));
+    let unique_artists = top_artists.len();
+    top_artists.truncate(20);
+
+    let mut top_tracks: Vec<TopTrackStat> = by_track
+        .into_values()
+        .map(|(track, plays, seconds)| TopTrackStat { track, plays, seconds })
+        .collect();
+    top_tracks.sort_by(|a, b| b.plays.cmp(&a.plays).then_with(|| b.seconds.cmp(&a.seconds)));
+    let unique_tracks = top_tracks.len();
+    top_tracks.truncate(20);
+
+    Ok(Json(ListeningStats {
+        period,
+        profile,
+        total_plays,
+        total_seconds,
+        streak_days,
+        unique_artists,
+        unique_tracks,
+        peak_hour,
+        active_days,
+        avg_plays_per_day,
+        daily,
+        top_artists,
+        top_tracks,
+    }))
+}
+
+// ---- track info & lyrics ---------------------------------------------------------------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackInfoResponse {
+    track: Track,
+    liked: bool,
+    play_count: i64,
+    last_played: Option<i64>,
+    source: String,
+    codec: Option<String>,
+    bitrate_kbps: Option<u32>,
+    loudness_db: Option<f64>,
+    file_size_bytes: Option<u64>,
+    cached: bool,
+}
+
+pub async fn track_info(State(st): State<SharedState>, Path(video_id): Path<String>) -> ApiResult<TrackInfoResponse> {
+    let track = track_or_fetch(&st, &video_id).await?;
+    let profile = st.db.active_profile().await;
+    let vid = video_id.clone();
+    let (liked, play_count, last_played): (bool, i64, Option<i64>) = st
+        .db
+        .call(move |c| {
+            let liked: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM liked WHERE video_id=?1)", [&vid], |r| r.get(0))?;
+            let (cnt, last): (i64, Option<i64>) = c.query_row(
+                "SELECT COUNT(*), MAX(played_at) FROM history WHERE video_id=?1 AND profile=?2",
+                rusqlite::params![vid, profile],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok((liked, cnt, last))
+        })
+        .await?;
+
+    // Resolve underlying YouTube ID (if any) for audio cache & yt-dlp metadata.
+    let yt_id: Option<String> = if sources::is_library_id(&video_id) {
+        None
+    } else if resolver::is_deferred_id(&video_id) {
+        resolver::remembered(&st.db, &track.artist, &track.title).await.ok().flatten().flatten()
+    } else {
+        Some(resolver::video_override(&st.db, &video_id).await.ok().flatten().unwrap_or_else(|| video_id.clone()))
+    };
+
+    let cached_path = yt_id.as_deref().and_then(|id| st.audio_cache.fresh_file(id));
+    let cached = cached_path.is_some();
+    let mut source = "youtube".to_string();
+    let mut codec: Option<String> = None;
+    let mut bitrate_kbps: Option<u32> = None;
+    let mut loudness_db: Option<f64> = None;
+    let mut file_size_bytes: Option<u64> = None;
+
+    if let Some(id) = yt_id.as_deref() {
+        if let Some(r) = st.ytdlp.peek_cached(id).await {
+            loudness_db = r.loudness_db;
+            codec = r.acodec;
+            bitrate_kbps = r.kbps;
+            file_size_bytes = r.content_length;
+        }
+    }
+
+    let plan = sources::play_plan(&st, &video_id).await;
+    for s in plan {
+        match s {
+            sources::Source::Youtube => {
+                if let Some(path) = &cached_path {
+                    source = "cache".to_string();
+                    codec = Some("mp3".to_string());
+                    bitrate_kbps = Some(crate::services::audiocache::KBPS);
+                    file_size_bytes = std::fs::metadata(path).ok().map(|m| m.len());
+                } else {
+                    source = "youtube".to_string();
+                }
+                break;
+            }
+            lib => {
+                if let Ok(Some(item)) = sources::find_item(&st, lib, &video_id, Some(&track)).await {
+                    source = item.source().as_str().to_string();
+                    match &item {
+                        sources::LibraryItem::Plex(pt) => {
+                            codec = pt.codec.clone();
+                            bitrate_kbps = st.plex.stream_url(pt, None).await.ok().map(|(_, k)| k);
+                        }
+                        sources::LibraryItem::Jellyfin(jt) => {
+                            codec = jt.codec.clone();
+                            bitrate_kbps = st.jellyfin.stream_url(jt, None).await.ok().map(|(_, k)| k);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(Json(TrackInfoResponse {
+        track,
+        liked,
+        play_count,
+        last_played,
+        source,
+        codec,
+        bitrate_kbps,
+        loudness_db,
+        file_size_bytes,
+        cached,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct LyricsQuery {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    artist: Option<String>,
+    #[serde(default)]
+    album: Option<String>,
+    #[serde(default)]
+    duration: Option<u32>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricsResponse {
+    synced: Option<String>,
+    plain: Option<String>,
+    source: String,
+}
+
+const LYRICS_TTL_SECS: i64 = 30 * 86400;
+
+pub async fn lyrics(
+    State(st): State<SharedState>,
+    Path(video_id): Path<String>,
+    Query(q): Query<LyricsQuery>,
+) -> ApiResult<LyricsResponse> {
+    let vid = video_id.clone();
+    let now_ts = crate::models::now();
+    let cached: Option<(Option<String>, Option<String>, String, i64)> = st
+        .db
+        .call(move |c| {
+            use rusqlite::OptionalExtension;
+            c.query_row(
+                "SELECT synced, plain, source, fetched_at FROM lyrics_cache WHERE video_id=?1",
+                [vid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+        })
+        .await?;
+    if let Some((synced, plain, source, fetched_at)) = cached {
+        if now_ts - fetched_at < LYRICS_TTL_SECS {
+            return Ok(Json(LyricsResponse { synced, plain, source }));
+        }
+    }
+
+    let db_track = st.db.get_track(&video_id).await.ok().flatten();
+    let title = q
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| db_track.as_ref().map(|t| t.title.clone()))
+        .unwrap_or_default();
+    let artist = q
+        .artist
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| db_track.as_ref().map(|t| t.artist.clone()))
+        .unwrap_or_default();
+    let album = q
+        .album
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| db_track.as_ref().and_then(|t| t.album.clone()));
+    let duration = q.duration.or_else(|| db_track.as_ref().and_then(|t| t.duration));
+
+    let mut synced: Option<String> = None;
+    let mut plain: Option<String> = None;
+    let mut source = "none".to_string();
+
+    if !title.is_empty() && !artist.is_empty() {
+        if let Some((s, p)) = fetch_lrclib(&st.http, &title, &artist, album.as_deref(), duration).await {
+            synced = s;
+            plain = p;
+            source = "lrclib".to_string();
+        }
+    }
+
+    if synced.is_none() && plain.is_none() && sources::youtube_enabled(&st.db).await {
+        let yt_id = if !sources::is_library_id(&video_id) && !resolver::is_deferred_id(&video_id) {
+            Some(video_id.clone())
+        } else if let Some(t) = &db_track {
+            resolver::remembered(&st.db, &t.artist, &t.title).await.ok().flatten().flatten()
+        } else {
+            None
+        };
+        if let Some(id) = yt_id {
+            if let Ok(Some(text)) = st.yt.lyrics(&id).await {
+                plain = Some(text);
+                source = "ytmusic".to_string();
+            }
+        }
+    }
+
+    // Cache hits for 30 days; cache misses for 1 day so retries happen sooner.
+    let cache_ts = if source == "none" { now_ts - (LYRICS_TTL_SECS - 86400) } else { now_ts };
+    let (v, s_c, p_c, src_c) = (video_id, synced.clone(), plain.clone(), source.clone());
+    let _ = st
+        .db
+        .call(move |c| {
+            c.execute(
+                "INSERT INTO lyrics_cache(video_id, synced, plain, source, fetched_at) VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(video_id) DO UPDATE SET synced=excluded.synced, plain=excluded.plain, source=excluded.source, fetched_at=excluded.fetched_at",
+                rusqlite::params![v, s_c, p_c, src_c, cache_ts],
+            )
+        })
+        .await;
+
+    Ok(Json(LyricsResponse { synced, plain, source }))
+}
+
+async fn fetch_lrclib(
+    http: &reqwest::Client,
+    title: &str,
+    artist: &str,
+    album: Option<&str>,
+    duration: Option<u32>,
+) -> Option<(Option<String>, Option<String>)> {
+    const UA: &str = "ytp/0.1 (https://github.com/Person1080p/ytplayer)";
+    let clean_artist = artist
+        .split([',', ';'])
+        .next()
+        .unwrap_or(artist)
+        .trim();
+
+    let mut params: Vec<(&str, String)> = vec![
+        ("track_name", title.to_string()),
+        ("artist_name", clean_artist.to_string()),
+    ];
+    if let Some(a) = album {
+        params.push(("album_name", a.to_string()));
+    }
+    if let Some(d) = duration {
+        params.push(("duration", d.to_string()));
+    }
+
+    if let Ok(resp) = http
+        .get("https://lrclib.net/api/get")
+        .header("user-agent", UA)
+        .query(&params)
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<serde_json::Value>().await {
+                let s = v["syncedLyrics"].as_str().map(str::trim).filter(|x| !x.is_empty()).map(String::from);
+                let p = v["plainLyrics"].as_str().map(str::trim).filter(|x| !x.is_empty()).map(String::from);
+                if s.is_some() || p.is_some() {
+                    return Some((s, p));
+                }
+            }
+        }
+    }
+
+    // Fallback to /api/search
+    let q = format!("{clean_artist} {title}");
+    let resp = http
+        .get("https://lrclib.net/api/search")
+        .header("user-agent", UA)
+        .query(&[("q", q)])
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let arr = resp.json::<serde_json::Value>().await.ok()?;
+    let items = arr.as_array()?;
+    let norm_title = matching::normalize(title);
+    let norm_artist = matching::primary_artist(artist);
+
+    let mut best: Option<(f32, Option<String>, Option<String>)> = None;
+    for item in items {
+        let s = item["syncedLyrics"].as_str().map(str::trim).filter(|x| !x.is_empty()).map(String::from);
+        let p = item["plainLyrics"].as_str().map(str::trim).filter(|x| !x.is_empty()).map(String::from);
+        if s.is_none() && p.is_none() {
+            continue;
+        }
+        let it_title = item["trackName"].as_str().unwrap_or_default();
+        let it_artist = item["artistName"].as_str().unwrap_or_default();
+        let it_dur = item["duration"].as_f64().map(|d| d.round() as u32);
+        let ts = matching::similarity(&norm_title, &matching::normalize(it_title));
+        let as_ = matching::similarity(&norm_artist, &matching::primary_artist(it_artist));
+        let mut score = ts * 0.6 + as_ * 0.4;
+        if let (Some(d1), Some(d2)) = (duration, it_dur) {
+            let diff = d1.abs_diff(d2);
+            if diff <= 3 {
+                score += 0.15;
+            } else if diff > 25 {
+                score -= 0.2;
+            }
+        }
+        if s.is_some() {
+            score += 0.1; // prefer synced lyrics
+        }
+        if score >= 0.65 && best.as_ref().is_none_or(|b| score > b.0) {
+            best = Some((score, s, p));
+        }
+    }
+    best.map(|(_, s, p)| (s, p))
 }
 
 #[derive(Deserialize)]

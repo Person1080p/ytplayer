@@ -12,6 +12,7 @@ pub mod profile;
 pub mod queue;
 pub mod recommend;
 pub mod resolver;
+pub mod scrobble;
 pub mod sources;
 pub mod spotify;
 pub mod sync;

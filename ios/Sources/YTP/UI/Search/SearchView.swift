@@ -322,7 +322,10 @@ struct SearchView: View {
 
     private var notice: String? {
         if !model.youtubeOn { return "YouTube is off (Settings → Audio sources), so these are songs from your libraries." }
-        if results?.fallback != nil { return "YouTube search isn't working right now, so these are songs from your libraries and your downloaded copies." }
+        if let fb = results?.fallback {
+            let detail = fb.isEmpty ? "" : " (\(fb))"
+            return "YouTube search isn't working right now\(detail), so these are songs from your libraries and your downloaded copies."
+        }
         return nil
     }
 
@@ -413,7 +416,7 @@ struct SearchView: View {
                 Button("Add all to queue") {
                     Task { await player.enqueue(songs, at: .end) }
                 }.buttonStyle(.pill(small: true)).disabled(songs.isEmpty)
-            } else if let limit, songs.count > limit {
+            } else if limit != nil, !songs.isEmpty {
                 Button("See all") { tab = .songs }.buttonStyle(.pill(small: true))
             }
         }
@@ -467,7 +470,7 @@ struct SearchView: View {
         let local = tab == .all || tab == .songs
         let folder: [Track] = local ? ((try? await data.folder.search(q, limit: 20)) ?? []) : []
         do {
-            let r = try await data.music.searchAll(q, filter: tab.filter)
+            let r = try await data.music.searchAll(q, filter: tab.filter, allowShortQuery: isImmediate)
             guard !Task.isCancelled else { return }
             folderSongs = folder
             results = r

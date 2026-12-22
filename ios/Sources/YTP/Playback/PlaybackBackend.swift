@@ -143,8 +143,9 @@ final class ItemWatcher {
 
     static func start(_ player: AVPlayer, item: AVPlayerItem?) {
         let isFile = (item?.asset as? AVURLAsset)?.url.isFileURL ?? false
+        let targetRate = player.defaultRate > 0 ? player.defaultRate : 1
         if let item, isFile || (item.status == .readyToPlay && item.isPlaybackLikelyToKeepUp) {
-            player.playImmediately(atRate: 1)
+            player.playImmediately(atRate: targetRate)
         } else {
             player.play()
         }

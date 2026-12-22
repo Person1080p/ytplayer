@@ -67,12 +67,25 @@ struct QueueView: View {
                 get: { queue.autoplay },
                 set: { v in Task { _ = await AppEnvironment.shared.data.queue.setAutoplay(v) } }))
             FlowRow {
+                let rep = queue.repeatMode
+                let repLabel = rep == .off ? "Repeat" : rep == .all ? "Repeat all" : "Repeat one"
+                Button {
+                    Haptics.light()
+                    player.cycleRepeat()
+                } label: {
+                    Label(repLabel, systemImage: rep == .one ? "repeat.1" : "repeat")
+                }
+                .buttonStyle(.pill(rep == .off ? .ghost : .primary, small: true))
+                .accessibilityLabel("Repeat: \(rep == .off ? "Off" : rep == .all ? "All" : "One")")
+                .help("Cycle repeat mode")
                 Button("Shuffle") { Task { _ = await AppEnvironment.shared.data.queue.shuffleUpcoming() } }
                     .buttonStyle(.pill(small: true)).disabled(queue.remaining < 2)
                 Button("Save as playlist") { model.openPicker(queue.items.map(\.track)) }
                     .buttonStyle(.pill(small: true)).disabled(queue.items.isEmpty)
                 Button("Clear upcoming") { Task { _ = await AppEnvironment.shared.data.queue.clear(all: false) } }
                     .buttonStyle(.pill(small: true)).disabled(queue.remaining == 0)
+                Button("Clear all") { Task { _ = await AppEnvironment.shared.data.queue.clear(all: true) } }
+                    .buttonStyle(.pill(small: true)).disabled(queue.items.isEmpty)
             }
         }
         .plainRow(bottom: 8)
@@ -93,7 +106,7 @@ struct QueueView: View {
             if i == queue.index + 1 { separator("Up next") }
             else if item.auto, i > queue.index, !(items[i - 1].auto && i - 1 > queue.index) { separator("Autoplay · recommended") }
             TrackRow(track: item.track, active: current, dim: i < queue.index,
-                     trailing: current ? nil : AnyView(
+                     trailing: AnyView(
                         IconButton(symbol: "xmark", label: "Remove", size: 14, tint: Theme.muted) {
                             Task { _ = await AppEnvironment.shared.data.queue.remove(uid: item.uid) }
                         })) {

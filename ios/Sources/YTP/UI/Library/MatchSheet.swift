@@ -41,7 +41,12 @@ struct MatchSheet: View {
                 if tabs.isEmpty {
                     MutedText("Turn on YouTube or connect a library (Plex, Jellyfin or a music folder) in Settings → Audio sources to find a match.", size: 14)
                 } else {
-                    if tabs.count > 1, let a = active { SegmentedTabs(items: tabs.map { ($0, $0.label) }, selection: Binding(get: { a }, set: { tab = $0; reset() })) }
+                    if tabs.count > 1, let a = active {
+                        SegmentedTabs(items: tabs.map { ($0, $0.label) }, selection: Binding(
+                            get: { a },
+                            set: { switchTab(to: $0) }
+                        ))
+                    }
                     if case .library(let lib) = active { Text(libraryExplain(lib)).font(.ytp(13)).foregroundStyle(Theme.muted) }
                     HStack(spacing: 8) {
                         TextField("", text: $query).ytpField().submitLabel(.search).onSubmit { Task { await search() } }
@@ -74,24 +79,41 @@ struct MatchSheet: View {
             }
             .padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 20)
         }
-        .task(id: active) { reset(); await search() }
+        .task(id: active) {
+            if query.isEmpty {
+                query = isLibrary ? entry.title : defaultYouTubeQuery
+            }
+            results = []
+            searched = false
+            error = nil
+            await search()
+        }
     }
 
+    private var defaultYouTubeQuery: String { "\(entry.artist) \(entry.title)" }
+    /// A match to keep when a library track is chosen (YouTube or deferred song, not library-only).
+    private var keepTrack: Track? {
+        guard let t = entry.track, !MediaID.isLibraryOnlyId(t.videoId) else { return nil }
+        return t
+    }
     private var isLibrary: Bool { if case .library = active { return true } else { return false } }
     private var libName: String { if case .library(let l) = active { return l.name } else { return "" } }
 
     private func libraryExplain(_ lib: LibrarySourceId) -> String {
         let n = lib.name
-        return entry.track != nil
+        return keepTrack != nil
             ? "Plays the \(n) file you pick, in the order set in Settings → Audio sources. The current match stays for radio and as a fallback."
             : "Adds the song from \(n). It only plays while \(n) is reachable."
     }
 
-    private func reset() {
-        results = []
-        searched = false
-        error = nil
-        query = isLibrary ? entry.title : "\(entry.artist) \(entry.title)"
+    private func switchTab(to next: AudioSourceTabs.Tab) {
+        // Preserve user-edited query when switching tabs; only swap between defaults.
+        if case .library = next, query == defaultYouTubeQuery {
+            query = entry.title
+        } else if case .youtube = next, query == entry.title {
+            query = defaultYouTubeQuery
+        }
+        tab = next
     }
 
     private func search() async {
@@ -119,7 +141,7 @@ struct MatchSheet: View {
         let data = AppEnvironment.shared.data
         do {
             if case .library(let lib) = active, let itemId = MediaID.libraryItem(t.videoId)?.itemId,
-               let own = entry.track, MediaID.isYouTubeId(own.videoId), let src = data.librarySources.first(where: { $0.id == lib }) {
+               let own = keepTrack, let src = data.librarySources.first(where: { $0.id == lib }) {
                 _ = try await src.setMatch(videoId: own.videoId, itemId: itemId)
                 model.showToast("“\(entry.title)” will play from \(lib.name)")
             } else {

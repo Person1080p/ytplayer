@@ -33,6 +33,7 @@ struct RootView: View {
             }
         }
         .background(Theme.bg.ignoresSafeArea())
+        .modifier(HardwareKeyboardShortcuts())
         .overlay { NowPlayingHost() }
         .environment(nowPlayingPanel)
         .overlay(alignment: .bottom) { ToastView() }
@@ -106,6 +107,51 @@ struct RootView: View {
         }
         .animation(Motion.resolved(Motion.smooth, reduceMotion: reduceMotion), value: player.queue.current == nil)
         .id(model.profileGeneration)
+    }
+}
+
+/// Hardware keyboard shortcuts for iPadOS (and external keyboards on iPhone).
+/// Shortcuts without a Command modifier (`Space`, `Escape`) are only active while Now Playing is open
+/// so they never interfere with text fields in Search or Settings.
+private struct HardwareKeyboardShortcuts: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @Environment(PlayerEngine.self) private var player
+    @AppStorage(LyricsPrefs.openKey) private var lyricsOpen = false
+
+    func body(content: Content) -> some View {
+        content.background {
+            Group {
+                Button("") { player.next() }
+                    .keyboardShortcut(.rightArrow, modifiers: .command)
+                Button("") { player.previous() }
+                    .keyboardShortcut(.leftArrow, modifiers: .command)
+                Button("") {
+                    withAnimation(NowPlayingPanel.toggleAnimation) { model.nowPlayingOpen = false }
+                    model.tab = .search
+                }
+                .keyboardShortcut("f", modifiers: .command)
+
+                if model.nowPlayingOpen {
+                    Button("") {
+                        withAnimation(NowPlayingPanel.toggleAnimation) { model.nowPlayingOpen = false }
+                    }
+                    .keyboardShortcut(".", modifiers: .command)
+                    Button("") {
+                        withAnimation(NowPlayingPanel.toggleAnimation) { model.nowPlayingOpen = false }
+                    }
+                    .keyboardShortcut(.escape, modifiers: [])
+                    Button("") { lyricsOpen.toggle() }
+                        .keyboardShortcut("l", modifiers: .command)
+                    Button("") { lyricsOpen.toggle() }
+                        .keyboardShortcut("l", modifiers: [.command, .shift])
+                    Button("") { player.toggle() }
+                        .keyboardShortcut(.space, modifiers: [])
+                }
+            }
+            .frame(width: 0, height: 0)
+            .opacity(0)
+            .accessibilityHidden(true)
+        }
     }
 }
 

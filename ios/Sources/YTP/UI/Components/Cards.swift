@@ -27,9 +27,11 @@ struct HomeCard: View {
         if let route = itemRoute(item) {
             NavigationLink(value: route) { card(isArtist) }.buttonStyle(.pressScale)
         } else {
-            card(isArtist).pressMenu(track: item.track, pressScale: Motion.pressScale) {
-                if let onPlay { onPlay() } else if let t = item.track { Task { await player.playRadio(from: t) } }
-            }
+            card(isArtist)
+                .pressMenu(track: item.track, pressScale: Motion.pressScale) {
+                    if let onPlay { onPlay() } else if let t = item.track { Task { await player.playRadio(from: t) } }
+                }
+                .trackContextMenu(item.track)
         }
     }
 
@@ -122,6 +124,7 @@ struct ShelfView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .pressMenu(track: t) { playHandler(i)?() }
+                                .trackContextMenu(t)
                             }
                         }
                     }

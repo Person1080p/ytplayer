@@ -71,9 +71,6 @@ struct AdaptiveNavigationShell: View {
     @Environment(PlayerEngine.self) private var player
     @State private var selection: SidebarDestination? = .home
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
-    @State private var nowPlayingPanel = NowPlayingPanel()
-    @State private var showConnectSheet = false
-    @State private var shareLyricsTrack: Track?
 
     init(whatsNewView: (() -> AnyView)? = nil,
          historyView: (() -> AnyView)? = nil,
@@ -84,7 +81,6 @@ struct AdaptiveNavigationShell: View {
     }
 
     var body: some View {
-        @Bindable var model = model
         NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebar
         } detail: {
@@ -93,24 +89,6 @@ struct AdaptiveNavigationShell: View {
         .navigationSplitViewStyle(.balanced)
         .tint(Theme.accent)
         .background(Theme.bg.ignoresSafeArea())
-        .overlay { NowPlayingHost() }
-        .environment(nowPlayingPanel)
-        .overlay(alignment: .bottom) { ToastView() }
-        .fullScreenCover(isPresented: $model.showSignIn) { GoogleSignInSheet() }
-        .appSheets()
-        .sheet(item: $model.safariURL) { url in SafariView(url: url).ignoresSafeArea() }
-        .sheet(isPresented: $showConnectSheet) {
-            ConnectDevicesSheet()
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-                .ytpSheetBackground(Theme.bg2)
-        }
-        .sheet(item: $shareLyricsTrack) { track in
-            LyricsShareSheet(track: track)
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
-                .ytpSheetBackground(Theme.bg)
-        }
         .onChange(of: selection) { _, newValue in
             guard let newValue else { return }
             model.tab = newValue.appTab
@@ -145,7 +123,7 @@ struct AdaptiveNavigationShell: View {
             Section("Social & Devices") {
                 sidebarRow(.social)
                 Button {
-                    showConnectSheet = true
+                    model.openConnectDevices()
                 } label: {
                     Label("Connected Devices", systemImage: "hifispeaker.2")
                         .foregroundStyle(Theme.text)
@@ -159,6 +137,18 @@ struct AdaptiveNavigationShell: View {
         .scrollContentBackground(.hidden)
         .background(Theme.tabBar)
         .navigationTitle("YTP Music")
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                Divider().overlay(Theme.line)
+                HStack {
+                    ProfileToggle(compact: true)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+            }
+            .background(Theme.tabBar)
+        }
     }
 
     private func sidebarRow(_ dest: SidebarDestination) -> some View {
@@ -180,8 +170,8 @@ struct AdaptiveNavigationShell: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if player.queue.current != nil {
                 IPadNowPlayingBar(
-                    onOpenConnect: { showConnectSheet = true },
-                    onShareLyrics: { track in shareLyricsTrack = track }
+                    onOpenConnect: { model.openConnectDevices() },
+                    onShareLyrics: { track in model.openLyricsShare(track) }
                 )
             }
         }
@@ -281,6 +271,8 @@ private struct IPadNowPlayingBar: View {
                 // Transport + progress bar
                 VStack(spacing: 4) {
                     HStack(spacing: 16) {
+                        let repeatMode = player.queue.repeatMode
+                        let repeatLabel = repeatMode == .off ? "Repeat: Off" : repeatMode == .all ? "Repeat: All" : "Repeat: One"
                         IconButton(symbol: "backward.fill", label: "Previous", size: 16) { player.previous() }
                         Button {
                             Haptics.light()
@@ -293,6 +285,16 @@ private struct IPadNowPlayingBar: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel(snap.playing ? "Pause" : "Play")
                         IconButton(symbol: "forward.fill", label: "Next", size: 16) { player.next() }
+                        IconButton(
+                            symbol: repeatMode == .one ? "repeat.1" : "repeat",
+                            label: repeatLabel,
+                            size: 15,
+                            tint: repeatMode == .off ? Theme.muted : Theme.accent
+                        ) {
+                            Haptics.light()
+                            player.cycleRepeat()
+                        }
+                        .help(repeatLabel)
                     }
 
                     HStack(spacing: 8) {

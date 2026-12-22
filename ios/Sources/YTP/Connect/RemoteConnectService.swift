@@ -129,6 +129,20 @@ final class RemoteConnectService {
         throw lastErr
     }
 
+    // MARK: - Queue Windowing
+
+    /// Slices at most `limit` tracks centered around `index` and returns the adjusted index within the slice,
+    /// so transferring or syncing a queue with >100 tracks never clamps `index >= 100` to 99.
+    static func windowTracks(_ tracks: [Track], around index: Int, limit: Int = 100) -> (tracks: [Track], index: Int) {
+        guard !tracks.isEmpty else { return ([], 0) }
+        let clamped = max(0, min(index, tracks.count - 1))
+        guard tracks.count > limit else { return (tracks, clamped) }
+        let half = limit / 2
+        let start = max(0, min(clamped - half, tracks.count - limit))
+        let end = min(tracks.count, start + limit)
+        return (Array(tracks[start..<end]), clamped - start)
+    }
+
     // MARK: - Heartbeat & Discovery
 
     func pushStateNow() async {
@@ -136,6 +150,7 @@ final class RemoteConnectService {
         let player = AppEnvironment.shared.player
         let snap = player.snapshot
         let tracks = player.queue.items.map(\.track)
+        let windowed = Self.windowTracks(tracks, around: player.queue.index)
         let payload = DeviceStatePayload(
             deviceId: localDeviceId,
             name: localDeviceName,
@@ -146,8 +161,8 @@ final class RemoteConnectService {
             duration: snap.duration,
             queueCount: tracks.count,
             isActive: snap.playing,
-            tracks: Array(tracks.prefix(100)),
-            index: player.queue.index
+            tracks: windowed.tracks,
+            index: windowed.index
         )
         guard let body = try? JSONEncoder().encode(payload) else { return }
         _ = try? await perform(path: "/connect/state", method: "POST", body: body, timeout: 6)
@@ -273,12 +288,13 @@ final class RemoteConnectService {
             env.model.showToast("Nothing playing to hand off")
             return
         }
+        let windowed = Self.windowTracks(tracks, around: player.queue.index)
         let ok = await sendCommand(
             to: device.deviceId,
             command: "transfer",
             position: player.snapshot.position,
-            tracks: Array(tracks.prefix(100)),
-            index: player.queue.index,
+            tracks: windowed.tracks,
+            index: windowed.index,
             autoPlay: true
         )
         if ok {
@@ -353,12 +369,13 @@ final class RemoteConnectService {
             if let from = cmd.fromDeviceId {
                 let tracks = player.queue.items.map(\.track)
                 if !tracks.isEmpty {
+                    let windowed = Self.windowTracks(tracks, around: player.queue.index)
                     let ok = await sendCommand(
                         to: from,
                         command: "transfer",
                         position: player.snapshot.position,
-                        tracks: Array(tracks.prefix(100)),
-                        index: player.queue.index,
+                        tracks: windowed.tracks,
+                        index: windowed.index,
                         autoPlay: true
                     )
                     if ok { player.pause(from: "connect") }

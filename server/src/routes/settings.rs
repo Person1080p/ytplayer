@@ -177,6 +177,9 @@ pub struct Prefs {
     /// Deezer favourites import shown in Library → Import.
     #[serde(default)]
     deezer: bool,
+    /// Enabled artwork search providers in priority order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    artwork_sources: Option<Vec<String>>,
 }
 
 fn default_cache_hours() -> i32 {
@@ -213,6 +216,7 @@ async fn load_prefs(st: &SharedState) -> Prefs {
         audio_cache_hours: st.audio_cache.hours(),
         // On by default for whoever has imported from Deezer before.
         deezer: st.db.get_bool(DEEZER_PREF, matches!(st.db.get_setting("deezer.user_id").await, Ok(Some(_)))).await,
+        artwork_sources: Some(crate::routes::art::enabled_sources(&st.db).await),
     }
 }
 
@@ -249,7 +253,25 @@ pub async fn set_prefs(State(st): State<SharedState>, Json(p): Json<Prefs>) -> A
     st.yt.set_pace(&p.import_pace);
     st.audio_cache.set_hours(p.audio_cache_hours).await?;
     st.db.set_setting(DEEZER_PREF, if p.deezer { "1" } else { "0" }).await?;
+    if let Some(srcs) = &p.artwork_sources {
+        let clean: Vec<String> = srcs
+            .iter()
+            .filter(|s| matches!(s.as_str(), "plex" | "itunes" | "deezer" | "musicbrainz" | "lastfm"))
+            .cloned()
+            .collect();
+        let raw = serde_json::to_string(&clean).map_err(|e| AppError::Other(e.into()))?;
+        st.db.set_setting("prefs.artworkSources", &raw).await?;
+    }
     Ok(Json(load_prefs(&st).await))
+}
+
+pub async fn clear_audio_cache(State(st): State<SharedState>) -> ApiResult<Value> {
+    let removed = st.audio_cache.clear().await?;
+    Ok(Json(json!({
+        "ok": true,
+        "removed": removed,
+        "audioCache": st.audio_cache.stats().await,
+    })))
 }
 
 // ---- YouTube Music ----------------------------------------------------------------

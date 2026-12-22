@@ -31,6 +31,64 @@ extension View {
     func pressMenu(track: Track?, pressScale: CGFloat = Motion.rowPressScale, onTap: @escaping () -> Void) -> some View {
         modifier(PressMenu(track: track, pressScale: pressScale, onTap: onTap))
     }
+
+    /// Trackpad / mouse right-click and long-press context menu for a track (iPadOS & iOS).
+    func trackContextMenu(_ track: Track?) -> some View {
+        modifier(TrackContextMenuModifier(track: track))
+    }
+}
+
+private struct TrackContextMenuModifier: ViewModifier {
+    let track: Track?
+    @Environment(AppModel.self) private var model
+    @Environment(PlayerEngine.self) private var player
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let track {
+            let liked = model.likedIDs.contains(track.videoId)
+            content.contextMenu {
+                Button {
+                    Task { await player.enqueue([track], at: .now) }
+                } label: {
+                    Label("Play now", systemImage: "play.fill")
+                }
+                Button {
+                    Task { await player.enqueue([track], at: .next) }
+                } label: {
+                    Label("Play next", systemImage: "text.insert")
+                }
+                Button {
+                    Task { await player.enqueue([track], at: .end) }
+                } label: {
+                    Label("Add to queue", systemImage: "list.bullet")
+                }
+                Button {
+                    model.requestStartRadio(from: track)
+                } label: {
+                    Label("Start radio", systemImage: "dot.radiowaves.left.and.right")
+                }
+                Button {
+                    model.openPicker([track])
+                } label: {
+                    Label("Add to playlist…", systemImage: "music.note.list")
+                }
+                Button {
+                    Task { await model.setLiked(track, liked: !liked) }
+                } label: {
+                    Label(liked ? "Remove from library" : "Add to library", systemImage: liked ? "heart.slash" : "heart")
+                }
+                Divider()
+                Button {
+                    model.openMenu(track)
+                } label: {
+                    Label("More options…", systemImage: "ellipsis.circle")
+                }
+            }
+        } else {
+            content
+        }
+    }
 }
 
 struct MoreButton: View {
@@ -95,6 +153,7 @@ struct TrackRow: View {
         .padding(4)
         .frame(minHeight: 60)
         .opacity(dim ? 0.5 : 1)
+        .trackContextMenu(track)
     }
 
     private var subtitle: String {

@@ -62,10 +62,8 @@ pub async fn handle(state: &SharedState, ev: PlaybackEvent) -> anyhow::Result<()
         let track = ev.track.clone();
         tokio::spawn(async move {
             let main = st.db.active_profile().await == crate::services::profile::MAIN;
-            if main && st.lastfm.session().await.is_some() && st.db.get_bool("prefs.scrobble", true).await {
-                if let Err(e) = st.lastfm.now_playing(&track).await {
-                    tracing::warn!("last.fm now playing: {e:#}");
-                }
+            if main {
+                crate::services::scrobble::now_playing(&st, &track).await;
             }
         });
     }
@@ -107,8 +105,13 @@ async fn record_play(state: SharedState, s: PlaySession) {
     // The fresh profile never touches your Last.fm or YouTube history; its plays only feed its own
     // local history (which drives its recommendations). YouTube doesn't accept play reports from
     // anonymous visitors.
-    let want_scrobble =
-        !fresh && state.lastfm.session().await.is_some() && state.db.get_bool("prefs.scrobble", true).await;
+    let global_scrobble = !fresh && state.db.get_bool("prefs.scrobble", true).await;
+    let has_any_scrobble_target = global_scrobble
+        && crate::services::scrobble::target_statuses(&state)
+            .await
+            .into_iter()
+            .any(|t| t.connected && t.features.scrobble);
+    let want_scrobble = has_any_scrobble_target;
     // A library-only, Spotify or imported-unmatched song isn't a YouTube video, so there's nothing
     // to report there; nor with YouTube turned off.
     let want_yt = !fresh
@@ -139,12 +142,9 @@ async fn record_play(state: SharedState, s: PlaySession) {
     };
 
     if want_scrobble {
-        match state.lastfm.scrobble(&s.track, s.started_at).await {
-            Ok(()) => {
-                let _ = state.db.call(move |c| c.execute("UPDATE history SET scrobbled=1 WHERE id=?1", [id])).await;
-                tracing::info!("scrobbled {} - {}", s.track.artist, s.track.title);
-            }
-            Err(e) => tracing::warn!("scrobble failed (will retry): {e:#}"),
+        let (any_ok, _lastfm_ok) = crate::services::scrobble::scrobble(&state, &s.track, s.started_at).await;
+        if any_ok {
+            let _ = state.db.call(move |c| c.execute("UPDATE history SET scrobbled=1 WHERE id=?1", [id])).await;
         }
     }
     if want_yt {
@@ -206,6 +206,9 @@ pub fn spawn_retry_loop(state: SharedState) {
 async fn retry_once(state: &Arc<AppState>) -> anyhow::Result<()> {
     if let Err(e) = retry_youtube(state).await {
         tracing::debug!("youtube history retry: {e:#}");
+    }
+    if let Err(e) = crate::services::scrobble::flush_queue(state).await {
+        tracing::debug!("scrobble queue flush: {e:#}");
     }
     if state.lastfm.session().await.is_none() {
         return Ok(());

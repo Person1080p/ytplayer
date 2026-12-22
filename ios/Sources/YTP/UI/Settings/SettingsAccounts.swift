@@ -146,7 +146,7 @@ struct PlexPage: View {
                           info: "When a track also exists in your Plex music library, it can play from Plex (lossless if your files are), in the order set in Audio sources.") {
                 if info.connected {
                     LabeledContent("Connected", value: info.url ?? "")
-                    if info.loggedIn { Button("Change server") { Task { await loadServers() } } }
+                    Button("Change server") { Task { await loadServers() } }
                 } else if !waiting && servers.isEmpty {
                     Button("Sign in with Plex") { Task { await signIn() } }
                 }

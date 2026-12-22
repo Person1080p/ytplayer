@@ -28,7 +28,7 @@ struct ImportPanel: View {
             Section {
                 if yt { ytRow }
                 scrobbleServiceRows
-                deezerRows
+                if model.prefs.deezer { deezerRows }
             } header: {
                 Text("Services")
             } footer: {
@@ -38,6 +38,22 @@ struct ImportPanel: View {
             Section {
                 linkRow("doc.text", "Import a file", "CSV, JSON, M3U, plist, zip backup") { picking = true }
                 linkRow("music.note.list", "Spotify playlist CSV", "Exportify or Chosic export") { picking = true }
+                HStack(spacing: 12) {
+                    if let exportifyURL = URL(string: "https://exportify.net") {
+                        Link(destination: exportifyURL) {
+                            Label("Exportify", systemImage: "arrow.up.right.square")
+                                .font(.ytp(13, .medium))
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    if let chosicURL = URL(string: "https://www.chosic.com/spotify-playlist-exporter/") {
+                        Link(destination: chosicURL) {
+                            Label("Chosic exporter", systemImage: "arrow.up.right.square")
+                                .font(.ytp(13, .medium))
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
                 if let file {
                     HStack {
                         Label("\(file.name) · \(max(1, file.size / 1024)) KB", systemImage: "paperclip").font(.ytp(14)).lineLimit(1)
@@ -58,7 +74,11 @@ struct ImportPanel: View {
             } header: {
                 Text("Files and lists")
             } footer: {
-                Text(yt ? "Import adds songs now and matches each on first play. Complete import looks them all up now." : "Songs are added right away.")
+                if yt {
+                    Text("For a Spotify playlist, export it as CSV from [Exportify](https://exportify.net) or [Chosic's playlist exporter](https://www.chosic.com/spotify-playlist-exporter/). Import adds songs now and matches each on first play. Complete import looks them all up now.")
+                } else {
+                    Text("For a Spotify playlist, export it as CSV from [Exportify](https://exportify.net) or [Chosic's playlist exporter](https://www.chosic.com/spotify-playlist-exporter/). Songs are added right away.")
+                }
             }
             if yt {
                 Section {

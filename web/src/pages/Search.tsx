@@ -1,10 +1,19 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { api, isNotConnected, type HomeItem, type SearchFilter, type SearchResults, type Track } from "../lib/api";
+import {
+  api,
+  isNotConnected,
+  type HomeItem,
+  type SearchFilter,
+  type SearchHistoryItem,
+  type SearchResults,
+  type SearchSuggestion,
+  type Track,
+} from "../lib/api";
 import { linkPath, parseYouTubeLink } from "../lib/links";
 import { enqueue, playRadio } from "../lib/player";
 import { TrackList, Cover } from "../components/TrackRow";
-import { SearchIcon } from "../components/Icons";
+import { CloseIcon, SearchIcon } from "../components/Icons";
 import { Card, itemLink, ShelfView } from "../components/Shelf";
 import { useYoutubeOn } from "../lib/serverStatus";
 import { folderActive, localApi } from "../lib/localFolder";
@@ -17,6 +26,34 @@ const TABS: { id: Tab; label: string }[] = [
   { id: "artists", label: "Artists" },
   { id: "albums", label: "Albums" },
 ];
+
+type SpeechRecognitionEventLike = {
+  results: {
+    [index: number]: { [index: number]: { transcript: string } };
+  };
+};
+
+type SpeechRecognitionLike = {
+  lang: string;
+  interimResults: boolean;
+  maxAlternatives: number;
+  start: () => void;
+  stop: () => void;
+  onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
+  onerror: (() => void) | null;
+  onend: (() => void) | null;
+};
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === "undefined") return null;
+  const w = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
+}
 
 /** The best match, shown big: an artist, album or song. */
 function TopResult({ item, label: heading }: { item: HomeItem; label?: string }) {
@@ -77,14 +114,82 @@ export default function Search() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
+
+  // Recent search history
+  const [history, setHistory] = useState<SearchHistoryItem[]>([]);
+  const lastRecordedRef = useRef<string>("");
+
+  // Instant autocomplete suggestions
+  const [focused, setFocused] = useState(false);
+  const [suggestions, setSuggestions] = useState<SearchSuggestion[]>([]);
+  const [activeIdx, setActiveIdx] = useState(-1);
+  const immediateRef = useRef(false);
+
+  // Voice search
+  const speechCtor = useMemo(() => getSpeechRecognitionCtor(), []);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const [listening, setListening] = useState(false);
+
   // A YouTube link in the box: playlists, albums and channels open directly; a video is shown
   // as the one result (playing needs a tap, which iOS requires anyway).
   const link = useMemo(() => (youtube ? parseYouTubeLink(q) : null), [q, youtube]);
   const [linkTrack, setLinkTrack] = useState<Track | null>(null);
 
+  const loadHistory = useCallback(() => {
+    api
+      .searchHistory()
+      .then((res) => setHistory(res.items ?? []))
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
     if (!params.get("q")) input.current?.focus();
+    loadHistory();
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (!q.trim()) {
+      loadHistory();
+    }
+  }, [q, loadHistory]);
+
+  // Instant autocomplete suggestions (120ms debounce while focused and non-empty)
+  useEffect(() => {
+    const query = q.trim();
+    if (!focused || query.length < 1 || link) {
+      setSuggestions([]);
+      setActiveIdx(-1);
+      return;
+    }
+    let alive = true;
+    const t = setTimeout(() => {
+      api
+        .searchSuggestions(query)
+        .then((res) => {
+          if (!alive) return;
+          setSuggestions(res.suggestions ?? []);
+          setActiveIdx(-1);
+        })
+        .catch(() => {
+          if (alive) setSuggestions([]);
+        });
+    }, 120);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+  }, [q, focused, link]);
+
+  // Cleanup voice recognition on unmount
+  useEffect(() => {
+    return () => {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        /* ignore */
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -120,11 +225,17 @@ export default function Search() {
       return;
     }
     const ctrl = new AbortController();
+    const delay = immediateRef.current ? 0 : 350;
+    immediateRef.current = false;
     // One request per (debounced) query and tab; the server caches each for hours.
     const t = setTimeout(() => {
       setLoading(true);
       setError(null);
       setParams(tab === "all" ? { q: query } : { q: query, tab }, { replace: true });
+      if (lastRecordedRef.current.toLowerCase() !== query.toLowerCase()) {
+        lastRecordedRef.current = query;
+        api.addSearchHistory(query).catch(() => {});
+      }
       const local = tab === "all" || tab === "songs" ? folderSongs(query) : Promise.resolve([]);
       api
         .searchAll(query, tab === "all" ? undefined : tab, ctrl.signal)
@@ -137,35 +248,226 @@ export default function Search() {
           if (!isNotConnected(e)) setError(e.message);
         })
         .finally(() => setLoading(false));
-    }, 350);
+    }, delay);
     return () => {
       clearTimeout(t);
       ctrl.abort();
     };
   }, [q, tab, setParams, link]);
 
+  const runQueryNow = (text: string) => {
+    const clean = text.trim();
+    if (!clean) return;
+    immediateRef.current = true;
+    setSuggestions([]);
+    setFocused(false);
+    setQ(clean);
+    input.current?.blur();
+  };
+
+  const handleRemoveHistoryItem = async (queryText: string) => {
+    setHistory((prev) => prev.filter((item) => item.query !== queryText));
+    try {
+      await api.removeSearchHistory(queryText);
+    } catch {
+      loadHistory();
+    }
+  };
+
+  const handleClearHistory = async () => {
+    setHistory([]);
+    try {
+      await api.removeSearchHistory();
+    } catch {
+      loadHistory();
+    }
+  };
+
+  const toggleVoiceSearch = () => {
+    if (!speechCtor) return;
+    if (listening) {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        /* ignore */
+      }
+      setListening(false);
+      return;
+    }
+    try {
+      const rec = new speechCtor();
+      rec.lang = navigator.language || "en-US";
+      rec.interimResults = false;
+      rec.maxAlternatives = 1;
+      rec.onresult = (ev) => {
+        const transcript = ev.results?.[0]?.[0]?.transcript?.trim();
+        if (transcript) {
+          runQueryNow(transcript);
+        }
+      };
+      rec.onerror = () => setListening(false);
+      rec.onend = () => setListening(false);
+      recognitionRef.current = rec;
+      setListening(true);
+      rec.start();
+    } catch {
+      setListening(false);
+    }
+  };
+
   const r = results;
   const empty =
     r && !r.top && !r.songs.length && !r.artists.length && !r.albums.length && !r.playlists.length && !r.videos.length;
   const artists = r ? [...(r.top?.kind === "artist" && tab === "artists" ? [r.top] : []), ...r.artists] : [];
   const albums = r ? [...(r.top?.kind === "album" && tab === "albums" ? [r.top] : []), ...r.albums] : [];
+  const showDropdown = focused && suggestions.length > 0 && q.trim().length >= 1 && !link;
 
   return (
     <div className="page">
-      <div className="search-box">
-        <SearchIcon size={20} />
-        <input
-          ref={input}
-          className="input"
-          type="search"
-          placeholder={youtube ? "Songs, artists, albums, or a YouTube link" : "Songs in your libraries"}
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && linkTrack) playRadio(linkTrack);
-          }}
-        />
+      <div style={{ position: "relative" }}>
+        <div className="search-box">
+          <SearchIcon size={20} />
+          <input
+            ref={input}
+            data-search-input="true"
+            className="input"
+            type="search"
+            placeholder={youtube ? "Songs, artists, albums, or a YouTube link" : "Songs in your libraries"}
+            value={q}
+            onFocus={() => setFocused(true)}
+            onBlur={() => setTimeout(() => setFocused(false), 120)}
+            onChange={(e) => {
+              setQ(e.target.value);
+              setFocused(true);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                setFocused(false);
+                setSuggestions([]);
+                return;
+              }
+              if (showDropdown && e.key === "ArrowDown") {
+                e.preventDefault();
+                setActiveIdx((i) => (i + 1) % suggestions.length);
+                return;
+              }
+              if (showDropdown && e.key === "ArrowUp") {
+                e.preventDefault();
+                setActiveIdx((i) => (i <= 0 ? suggestions.length - 1 : i - 1));
+                return;
+              }
+              if (e.key === "Enter") {
+                if (showDropdown && activeIdx >= 0 && suggestions[activeIdx]) {
+                  e.preventDefault();
+                  runQueryNow(suggestions[activeIdx].text);
+                  return;
+                }
+                if (linkTrack) {
+                  playRadio(linkTrack);
+                  return;
+                }
+                if (q.trim()) {
+                  setFocused(false);
+                  setSuggestions([]);
+                }
+              }
+            }}
+          />
+          {speechCtor && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={toggleVoiceSearch}
+              aria-label={listening ? "Stop voice search" : "Voice search"}
+              title={listening ? "Listening… click to stop" : "Voice search"}
+              style={{
+                width: 34,
+                height: 34,
+                color: listening ? "var(--accent)" : "var(--muted)",
+                background: listening ? "color-mix(in srgb, var(--accent) 18%, transparent)" : undefined,
+              }}
+            >
+              <svg
+                width={18}
+                height={18}
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={2}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden
+              >
+                <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z" />
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                <path d="M12 19v3M8 22h8" />
+              </svg>
+            </button>
+          )}
+        </div>
+
+        {/* Autocomplete Suggestions Dropdown */}
+        {showDropdown && (
+          <div
+            role="listbox"
+            style={{
+              position: "absolute",
+              left: 0,
+              right: 0,
+              top: "calc(100% - 8px)",
+              zIndex: 30,
+              background: "var(--surface, var(--bg-2))",
+              border: "1px solid var(--border, var(--line))",
+              borderRadius: 14,
+              padding: 6,
+              boxShadow: "0 12px 32px rgba(0, 0, 0, 0.45)",
+            }}
+          >
+            {suggestions.map((s, idx) => (
+              <button
+                key={`${s.kind}-${s.text}-${idx}`}
+                type="button"
+                role="option"
+                aria-selected={idx === activeIdx}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => runQueryNow(s.text)}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  width: "100%",
+                  padding: "9px 12px",
+                  borderRadius: 10,
+                  textAlign: "left",
+                  background: idx === activeIdx ? "var(--surface-2, var(--bg-3))" : "transparent",
+                }}
+              >
+                <span className="ellipsis" style={{ fontSize: 14 }}>
+                  {s.text}
+                </span>
+                <span
+                  className="pill"
+                  style={{
+                    fontSize: 11,
+                    textTransform: "capitalize",
+                    flexShrink: 0,
+                    background:
+                      s.kind === "history"
+                        ? "var(--surface-2, var(--bg-3))"
+                        : s.kind === "artist"
+                          ? "color-mix(in srgb, var(--accent) 18%, var(--surface-2, var(--bg-3)))"
+                          : "color-mix(in srgb, var(--accent-2, #7c3aed) 18%, var(--surface-2, var(--bg-3)))",
+                  }}
+                >
+                  {s.kind}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
+
       {link?.kind === "video" && (
         <>
           {linkTrack && (
@@ -210,7 +512,7 @@ export default function Search() {
       )}
       {r?.fallback && youtube && (
         <p className="notice small" title={r.fallback}>
-          YouTube search isn't working right now, so these are songs from your libraries and the server's audio cache.
+          YouTube search isn&apos;t working right now, so these are songs from your libraries and the server&apos;s audio cache.
         </p>
       )}
 
@@ -255,12 +557,73 @@ export default function Search() {
       {r && tab === "artists" && <Grid items={artists} />}
       {r && tab === "albums" && <Grid items={albums} />}
 
-      {!loading && empty && !error && <p className="muted">{!youtube ? "Nothing matching in your libraries." : r?.fallback ? "Nothing matching in your libraries or the audio cache." : "No results."}</p>}
-      {!q && (
+      {!loading && empty && !error && (
         <p className="muted">
-          {youtube ? "Find songs, artists and albums." : "Find songs in your libraries."} Tapping a song plays it with an automatic
-          radio; use ⋯ to queue it instead.
+          {!youtube
+            ? "Nothing matching in your libraries."
+            : r?.fallback
+              ? "Nothing matching in your libraries or the audio cache."
+              : "No results."}
         </p>
+      )}
+
+      {/* Recent Search History when query is empty */}
+      {!q.trim() && (
+        <>
+          {history.length > 0 && (
+            <section className="panel" style={{ marginTop: 8 }}>
+              <div className="row between" style={{ marginBottom: 10 }}>
+                <h2 style={{ margin: 0, fontSize: 16 }}>Recent searches</h2>
+                <button type="button" className="btn small ghost" onClick={handleClearHistory}>
+                  Clear history
+                </button>
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                {history.map((item) => (
+                  <div
+                    key={`${item.query}-${item.searchedAt}`}
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                      background: "var(--surface-2, var(--bg-3))",
+                      border: "1px solid var(--border, var(--line))",
+                      borderRadius: 999,
+                      padding: "4px 6px 4px 12px",
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => runQueryNow(item.query)}
+                      style={{ fontSize: 13, fontWeight: 500, color: "var(--text)" }}
+                    >
+                      {item.query}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${item.query} from search history`}
+                      onClick={() => void handleRemoveHistoryItem(item.query)}
+                      style={{
+                        display: "inline-grid",
+                        placeItems: "center",
+                        width: 22,
+                        height: 22,
+                        borderRadius: "50%",
+                        color: "var(--muted)",
+                      }}
+                    >
+                      <CloseIcon size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+          <p className="muted">
+            {youtube ? "Find songs, artists and albums." : "Find songs in your libraries."} Tapping a song plays it with an
+            automatic radio; use ⋯ to queue it instead.
+          </p>
+        </>
       )}
     </div>
   );

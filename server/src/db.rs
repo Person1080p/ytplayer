@@ -164,6 +164,103 @@ CREATE TABLE IF NOT EXISTS lookup_cache (
     video_id   TEXT,
     created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS content_filters (
+    kind       TEXT NOT NULL,
+    target     TEXT NOT NULL,
+    label      TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (kind, target)
+);
+
+CREATE TABLE IF NOT EXISTS followed_artists (
+    channel_id   TEXT PRIMARY KEY,
+    name         TEXT NOT NULL,
+    thumbnail    TEXT,
+    followed_at  INTEGER NOT NULL,
+    last_checked INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS new_releases (
+    id            TEXT PRIMARY KEY,
+    artist_id     TEXT NOT NULL,
+    artist_name   TEXT NOT NULL,
+    title         TEXT NOT NULL,
+    kind          TEXT NOT NULL,
+    year          TEXT,
+    thumbnail     TEXT,
+    browse_id     TEXT,
+    discovered_at INTEGER NOT NULL,
+    seen          INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS search_history (
+    query       TEXT PRIMARY KEY,
+    searched_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS playlist_folders (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL,
+    position   INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS playlist_meta (
+    playlist_id INTEGER PRIMARY KEY REFERENCES playlists(id) ON DELETE CASCADE,
+    folder_id   INTEGER REFERENCES playlist_folders(id) ON DELETE SET NULL,
+    description TEXT,
+    cover_data  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS pinned_items (
+    kind      TEXT NOT NULL,
+    item_id   TEXT NOT NULL,
+    title     TEXT NOT NULL,
+    subtitle  TEXT,
+    thumbnail TEXT,
+    pinned_at INTEGER NOT NULL,
+    PRIMARY KEY (kind, item_id)
+);
+
+CREATE TABLE IF NOT EXISTS artwork_overrides (
+    video_id   TEXT PRIMARY KEY,
+    mode       TEXT NOT NULL,
+    url        TEXT,
+    source     TEXT,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS lyrics_cache (
+    video_id   TEXT PRIMARY KEY,
+    synced     TEXT,
+    plain      TEXT,
+    source     TEXT NOT NULL,
+    fetched_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scrobble_queue (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_id   TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    artist      TEXT NOT NULL,
+    album       TEXT,
+    duration    INTEGER,
+    timestamp   INTEGER NOT NULL,
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    next_try_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS scrobble_playlists (
+    id          TEXT PRIMARY KEY,
+    target_id   TEXT NOT NULL,
+    source_id   TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    subtitle    TEXT,
+    tracks_json TEXT NOT NULL,
+    synced_at   INTEGER NOT NULL,
+    added_at    INTEGER NOT NULL
+);
 "#;
 
 #[derive(Clone)]

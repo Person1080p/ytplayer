@@ -436,6 +436,17 @@ import YTPCore
         #expect(try await h.services.music.searchAll("  ", filter: nil) == .empty)
     }
 
+    @Test func shortQueryRequiresExplicitSubmitForYouTube() async throws {
+        let h = try Harness()
+        h.youtube.songs["x"] = [T("xxxxxxxxxxx", "X Song", "Artist")]
+        // Default (debounced typing): 1-char query stays local and never hits YouTube.
+        let debounced = try await h.services.music.searchAll("x", filter: .songs)
+        #expect(debounced.songs.isEmpty)
+        // Explicit submit (`allowShortQuery: true`): 1-char query reaches YouTube.
+        let submitted = try await h.services.music.searchAll("x", filter: .songs, allowShortQuery: true)
+        #expect(submitted.songs.map(\.videoId) == ["xxxxxxxxxxx"])
+    }
+
     @Test func trackOrFetchAndRadioForLibraryIds() async throws {
         let h = try Harness()
         h.youtube.info["dQw4w9WgXcQ"] = T("dQw4w9WgXcQ", "Never", "Rick")

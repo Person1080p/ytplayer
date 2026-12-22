@@ -89,9 +89,15 @@ public final class MusicCatalog: MusicService, Sendable {
     }
 
     public func searchAll(_ query: String, filter: SearchFilter?) async throws -> SearchResults {
-        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .empty }
+        try await searchAll(query, filter: filter, allowShortQuery: false)
+    }
+
+    public func searchAll(_ query: String, filter: SearchFilter?, allowShortQuery: Bool) async throws -> SearchResults {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return .empty }
         let wantsSongs = filter == nil || filter == .songs
-        guard youtubeEnabled, query.trimmingCharacters(in: .whitespacesAndNewlines).count >= Self.minYouTubeQuery else {
+        let minLen = allowShortQuery ? 1 : Self.minYouTubeQuery
+        guard youtubeEnabled, trimmed.count >= minLen else {
             return SearchResults(songs: wantsSongs ? await hub.searchLibrary(query, limit: 50) : [])
         }
         var folderSongs: [Track] = []

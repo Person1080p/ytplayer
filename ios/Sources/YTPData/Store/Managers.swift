@@ -148,7 +148,7 @@ public final class SettingsManager: SettingsService, Sendable {
     }
 
     public func update(_ prefs: DevicePrefs) -> DevicePrefs {
-        settings.set(SettingsKey.deviceQuality, prefs.wifiQuality.rawValue)
+        settings.set(SettingsKey.deviceQuality, prefs.quality.rawValue)
         settings.set(SettingsKey.deviceWifiQuality, prefs.wifiQuality.rawValue)
         settings.set(SettingsKey.deviceCellularQuality, prefs.cellularQuality.rawValue)
         settings.set(SettingsKey.deviceOfflineMode, bool: prefs.offlineMode)

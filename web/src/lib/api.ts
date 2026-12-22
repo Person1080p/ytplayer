@@ -1,5 +1,8 @@
 import { apiFetch, getToken } from "./transport";
 import { qualityArgs } from "./quality";
+import type { ArtworkOverrideEntry } from "./artworkOverrides";
+
+export type { ArtworkOverrideEntry };
 
 export type Track = {
   videoId: string;
@@ -10,8 +13,16 @@ export type Track = {
   thumbnail?: string | null;
 };
 
+export type RepeatMode = "off" | "all" | "one";
 export type QueueItem = { uid: string; track: Track; auto: boolean };
-export type Queue = { items: QueueItem[]; index: number; autoplay: boolean; version: number; profile?: string };
+export type Queue = {
+  items: QueueItem[];
+  index: number;
+  autoplay: boolean;
+  repeatMode?: RepeatMode;
+  version: number;
+  profile?: string;
+};
 export type InsertAt = "next" | "end" | "now";
 
 export type HomeItem = {
@@ -24,10 +35,27 @@ export type HomeItem = {
   browseId?: string | null;
   track?: Track | null;
 };
-export type Shelf = { title: string; items: HomeItem[] };
+export type Shelf = { title: string; items: HomeItem[]; rows?: number };
 
-export type PlaylistSummary = { id: number; name: string; count: number; updatedAt: number; thumbnail?: string | null };
-export type Playlist = { id: number; name: string; tracks: Track[] };
+export type PlaylistSummary = {
+  id: number;
+  name: string;
+  count: number;
+  updatedAt: number;
+  thumbnail?: string | null;
+  folderId?: number | null;
+  description?: string | null;
+  customCover?: string | null;
+};
+export type Playlist = {
+  id: number;
+  name: string;
+  tracks: Track[];
+  folderId?: number | null;
+  description?: string | null;
+  customCover?: string | null;
+};
+export type PlaylistDetail = Playlist;
 /** A YouTube Music playlist (or album) linked on the Playlists page; opened live, not copied. */
 export type LinkedPlaylist = { id: string; title: string; subtitle?: string | null; thumbnail?: string | null; addedAt: number };
 
@@ -112,6 +140,7 @@ export type LibraryChoice = {
 export type SourceInfo = {
   source: AudioSource;
   kbps?: number | null;
+  loudnessDb?: number | null;
   /** The library track it plays from (Plex, Jellyfin or the music folder), when it's one. */
   item?: { source: LibrarySourceId; itemId: string; title: string; artist: string } | null;
 };
@@ -142,6 +171,208 @@ export type Prefs = {
   audioCacheHours: number;
   /** Show the Deezer favourites import in Library → Import. */
   deezer: boolean;
+  /** Enabled artwork search providers in priority order. */
+  artworkSources?: string[];
+};
+
+export type StatsPeriod = "week" | "month" | "year" | "all";
+export type DailyStat = { date: string; label: string; plays: number; seconds: number };
+export type TopArtistStat = {
+  artist: string;
+  plays: number;
+  seconds: number;
+  thumbnail?: string | null;
+  sampleVideoId: string;
+};
+export type TopTrackStat = { track: Track; plays: number; seconds: number };
+export type ListeningStats = {
+  period: string;
+  profile: string;
+  totalPlays: number;
+  totalSeconds: number;
+  streakDays: number;
+  uniqueArtists: number;
+  uniqueTracks: number;
+  peakHour?: number | null;
+  activeDays: number;
+  avgPlaysPerDay: number;
+  daily: DailyStat[];
+  topArtists: TopArtistStat[];
+  topTracks: TopTrackStat[];
+};
+
+export type TrackInfoResponse = {
+  track: Track;
+  liked: boolean;
+  playCount: number;
+  lastPlayed?: number | null;
+  source: string;
+  codec?: string | null;
+  bitrateKbps?: number | null;
+  loudnessDb?: number | null;
+  fileSizeBytes?: number | null;
+  cached: boolean;
+};
+
+export type LyricsResponse = {
+  synced?: string | null;
+  plain?: string | null;
+  source: string;
+};
+
+export type ContentFilterKind = "dislike" | "hide" | "block_artist";
+export type ContentFilter = {
+  kind: ContentFilterKind;
+  target: string;
+  label: string;
+  createdAt: number;
+};
+
+export type FollowedArtist = {
+  channelId: string;
+  name: string;
+  thumbnail?: string | null;
+  followedAt: number;
+  lastChecked: number;
+};
+
+export type NewRelease = {
+  id: string;
+  artistId: string;
+  artistName: string;
+  title: string;
+  kind: "album" | "single" | "ep" | string;
+  year?: string | null;
+  thumbnail?: string | null;
+  browseId?: string | null;
+  discoveredAt: number;
+  seen: boolean;
+};
+
+export type WhatsNewResponse = {
+  unseenCount: number;
+  followedCount: number;
+  releases: NewRelease[];
+};
+
+export type SearchHistoryItem = {
+  query: string;
+  searchedAt: number;
+};
+
+export type SearchSuggestion = {
+  text: string;
+  kind: "history" | "artist" | "track";
+};
+
+export type PlaylistFolder = {
+  id: number;
+  name: string;
+  position: number;
+  createdAt: number;
+};
+
+export type PlaylistMetaResponse = {
+  ok: boolean;
+  playlistId: number;
+  folderId?: number | null;
+  description?: string | null;
+  customCover?: string | null;
+};
+
+export type PinnedItem = {
+  kind: string;
+  itemId: string;
+  title: string;
+  subtitle?: string | null;
+  thumbnail?: string | null;
+  pinnedAt: number;
+};
+
+export type ArtworkSearchResult = {
+  url: string;
+  source: string;
+  title: string;
+  artist: string;
+  width?: number | null;
+  height?: number | null;
+};
+
+export type ScrobbleFeatures = {
+  scrobble: boolean;
+  love: boolean;
+  lovesSync: boolean;
+  playlists: boolean;
+  recommendations: boolean;
+};
+
+export type ScrobbleTargetStatus = {
+  id: string;
+  name: string;
+  connected: boolean;
+  username?: string | null;
+  endpoint?: string | null;
+  features: ScrobbleFeatures;
+};
+
+export type RemoteScrobblePlaylist = {
+  sourceId: string;
+  title: string;
+  subtitle?: string | null;
+  kind: "smart" | "jspf" | string;
+  trackCount?: number | null;
+};
+
+export type SavedScrobblePlaylistSummary = {
+  id: string;
+  targetId: string;
+  sourceId: string;
+  title: string;
+  subtitle?: string | null;
+  count: number;
+  syncedAt: number;
+  addedAt: number;
+};
+
+export type SavedScrobblePlaylistDetail = SavedScrobblePlaylistSummary & {
+  tracks: Track[];
+};
+
+export type ListeningRoom = {
+  id: string;
+  code: string;
+  name: string;
+  hostName: string;
+  participants: string[];
+  track?: Track | null;
+  position: number;
+  isPlaying: boolean;
+  queue: Track[];
+  updatedAt: number;
+};
+
+export type CollaborativeTrack = {
+  id: string;
+  track: Track;
+  addedBy: string;
+  addedAt: number;
+};
+
+export type CollabPlaylist = {
+  id: string;
+  code: string;
+  name: string;
+  description?: string | null;
+  contributors: string[];
+  tracks: CollaborativeTrack[];
+  updatedAt: number;
+};
+
+export type BackupData = Record<string, unknown>;
+export type RestoreBackupResponse = {
+  ok: boolean;
+  mode: string;
+  counts: Record<string, number>;
 };
 
 export type YtLogEntry = {
@@ -360,7 +591,23 @@ export const api = {
   liked: (videoId: string) => req<LikedState>(`/tracks/${enc(videoId)}/liked`),
   setLiked: (track: Track, liked: boolean) =>
     req<LikedState>(`/tracks/${enc(track.videoId)}/liked`, { method: "PUT", body: { track, liked } }),
-  history: () => req<HistoryEntry[]>("/history"),
+  trackInfo: (videoId: string) => req<TrackInfoResponse>(`/tracks/${enc(videoId)}/info`),
+  lyrics: (videoId: string, params?: { title?: string; artist?: string; album?: string; duration?: number }) => {
+    const args: string[] = [];
+    if (params?.title) args.push(`title=${enc(params.title)}`);
+    if (params?.artist) args.push(`artist=${enc(params.artist)}`);
+    if (params?.album) args.push(`album=${enc(params.album)}`);
+    if (params?.duration != null && isFinite(params.duration)) args.push(`duration=${Math.round(params.duration)}`);
+    return req<LyricsResponse>(withArgs(`/tracks/${enc(videoId)}/lyrics`, args));
+  },
+  videoStreamUrl: (videoId: string) => videoStreamUrl(videoId),
+  history: (q?: string, limit?: number) => {
+    const args: string[] = [];
+    if (q && q.trim()) args.push(`q=${enc(q.trim())}`);
+    if (limit != null && isFinite(limit)) args.push(`limit=${Math.max(1, Math.floor(limit))}`);
+    return req<HistoryEntry[]>(withArgs("/history", args));
+  },
+  stats: (period: StatsPeriod = "all") => req<ListeningStats>(`/stats?period=${enc(period)}`),
   /** This device started playing: the server tells the others to stop. */
   claimPlayer: (deviceId: string) => req<{ ok: boolean }>("/player/claim", { body: { deviceId } }),
   playback: (ev: {
@@ -383,7 +630,11 @@ export const api = {
     clear: (all = false) => req<Queue>("/queue/clear", { body: { all } }),
     shuffle: () => req<Queue>("/queue/shuffle", { method: "POST" }),
     autoplay: (enabled: boolean) => req<Queue>("/queue/autoplay", { body: { enabled } }),
+    repeat: (mode: RepeatMode) => req<Queue>("/queue/repeat", { body: { mode } }),
   },
+  queueRepeat: (mode: RepeatMode) => req<Queue>("/queue/repeat", { body: { mode } }),
+  queueClear: (all = false) => req<Queue>("/queue/clear", { body: { all } }),
+  queueRadio: (track: Track) => req<Queue>("/queue/radio", { body: { track } }),
 
   playlists: {
     list: () => req<PlaylistSummary[]>("/playlists"),
@@ -505,6 +756,150 @@ export const api = {
   missing: () => req<string[]>("/missing"),
   authCheck: () => req<{ authenticated: boolean; required: boolean }>("/auth/check"),
   login: (token: string) => req<{ ok: boolean }>("/auth/login", { body: { token } }),
+
+  // Content filters
+  filters: () => req<{ filters: ContentFilter[] }>("/filters"),
+  addFilter: (kind: ContentFilterKind, target: string, label?: string) =>
+    req<{ ok: boolean; filter: ContentFilter }>("/filters", { body: { kind, target, label } }),
+  removeFilter: (kind: string, target: string) =>
+    req<{ ok: boolean }>(`/filters?kind=${enc(kind)}&target=${enc(target)}`, { method: "DELETE" }),
+  clearFilters: () => req<{ ok: boolean; deleted: number }>("/filters/all", { method: "DELETE" }),
+
+  // Followed artists & What's New
+  followedArtists: () => req<{ artists: FollowedArtist[] }>("/followed-artists"),
+  followArtist: (body: { channelId?: string; name: string; thumbnail?: string | null }) =>
+    req<{ ok: boolean; artist: FollowedArtist }>("/followed-artists", { body }),
+  unfollowArtist: (id: string) => req<{ ok: boolean }>(`/followed-artists/${enc(id)}`, { method: "DELETE" }),
+  seedFollowedFromLibrary: () =>
+    req<{ ok: boolean; added: number; total: number }>("/followed-artists/seed-library", { method: "POST" }),
+  whatsNew: () => req<WhatsNewResponse>("/whats-new"),
+  refreshWhatsNew: () => req<WhatsNewResponse & { checked: number }>("/whats-new/refresh", { method: "POST" }),
+  markReleaseSeen: (body: { id?: string; all?: boolean }) =>
+    req<{ ok: boolean; unseenCount: number }>("/whats-new/seen", { body }),
+
+  // Search history & autocomplete
+  searchHistory: () => req<{ items: SearchHistoryItem[] }>("/search/history"),
+  addSearchHistory: (query: string) => req<{ ok: boolean }>("/search/history", { body: { query } }),
+  removeSearchHistory: (q?: string) =>
+    req<{ ok: boolean }>(q ? `/search/history?q=${enc(q)}` : "/search/history", { method: "DELETE" }),
+  searchSuggestions: (q: string) => req<{ suggestions: SearchSuggestion[] }>(`/search/suggestions?q=${enc(q)}`),
+
+  // Playlist folders, metadata & pins
+  playlistFolders: () => req<{ folders: PlaylistFolder[] }>("/playlist-folders"),
+  createPlaylistFolder: (name: string) => req<PlaylistFolder>("/playlist-folders", { body: { name } }),
+  updatePlaylistFolder: (id: number, body: { name?: string; position?: number }) =>
+    req<PlaylistFolder>(`/playlist-folders/${id}`, { method: "PUT", body }),
+  deletePlaylistFolder: (id: number) => req<{ ok: boolean }>(`/playlist-folders/${id}`, { method: "DELETE" }),
+  setPlaylistMeta: (
+    id: number,
+    body: { folderId?: number | null; description?: string | null; coverData?: string; clearCover?: boolean },
+  ) => req<PlaylistMetaResponse>(`/playlists/${id}/meta`, { method: "PUT", body }),
+  pins: () => req<{ pins: PinnedItem[] }>("/pins"),
+  addPin: (body: { kind: string; itemId: string; title: string; subtitle?: string | null; thumbnail?: string | null }) =>
+    req<{ ok: boolean; pin: PinnedItem }>("/pins", { body }),
+  removePin: (kind: string, itemId: string) =>
+    req<{ ok: boolean }>(`/pins?kind=${enc(kind)}&itemId=${enc(itemId)}`, { method: "DELETE" }),
+
+  // Artwork search, overrides & cache clear
+  searchArtwork: (params: { q?: string; artist?: string; album?: string }) => {
+    const args: string[] = [];
+    if (params.q) args.push(`q=${enc(params.q)}`);
+    if (params.artist) args.push(`artist=${enc(params.artist)}`);
+    if (params.album) args.push(`album=${enc(params.album)}`);
+    return req<{ results: ArtworkSearchResult[] }>(withArgs("/art/search", args));
+  },
+  artworkOverrides: () => req<{ overrides: Record<string, ArtworkOverrideEntry> }>("/art/overrides"),
+  setArtworkOverride: (videoId: string, body: { mode: "custom" | "original"; url?: string; source?: string }) =>
+    req<{ ok: boolean; override: ArtworkOverrideEntry }>(`/art/override/${enc(videoId)}`, { method: "PUT", body }),
+  deleteArtworkOverride: (videoId: string) => req<{ ok: boolean }>(`/art/override/${enc(videoId)}`, { method: "DELETE" }),
+  clearArtworkCache: () => req<{ ok: boolean; cleared: number }>("/art/cache", { method: "DELETE" }),
+  clearAudioCache: () =>
+    req<{ ok: boolean; removed: number; audioCache: { available: boolean; hours: number; files: number; bytes: number } }>(
+      "/audio-cache",
+      { method: "DELETE" },
+    ),
+
+  // Multi-target scrobbling & scrobble playlists
+  scrobbleTargets: () => req<{ targets: ScrobbleTargetStatus[]; queuedCount: number }>("/scrobble/targets"),
+  updateScrobbleTarget: (
+    id: string,
+    body: {
+      token?: string;
+      username?: string;
+      endpoint?: string;
+      password?: string;
+      sessionKey?: string;
+      features?: Partial<ScrobbleFeatures>;
+    },
+  ) => req<{ ok: boolean; target: ScrobbleTargetStatus }>(`/scrobble/targets/${enc(id)}`, { method: "PUT", body }),
+  disconnectScrobbleTarget: (id: string) => req<{ ok: boolean }>(`/scrobble/targets/${enc(id)}`, { method: "DELETE" }),
+  flushScrobbleQueue: () =>
+    req<{ ok: boolean; flushed: number; failed: number; remaining: number }>("/scrobble/flush", { method: "POST" }),
+  importScrobbleTarget: (id: string, kind: "loved" | "top" | "recent", pace?: string) =>
+    req<{ jobId: number }>(`/scrobble/targets/${enc(id)}/import`, { body: { kind, pace } }),
+  browseScrobblePlaylists: (id: string) =>
+    req<{ targetId: string; playlists: RemoteScrobblePlaylist[] }>(`/scrobble/targets/${enc(id)}/browse-playlists`),
+  scrobblePlaylists: () => req<{ playlists: SavedScrobblePlaylistSummary[] }>("/scrobble/playlists"),
+  saveScrobblePlaylist: (body: { targetId: string; sourceId?: string; url?: string; title?: string; subtitle?: string }) =>
+    req<SavedScrobblePlaylistDetail>("/scrobble/playlists", { body }),
+  scrobblePlaylist: (id: string) => req<SavedScrobblePlaylistDetail>(`/scrobble/playlists/${enc(id)}`),
+  syncScrobblePlaylist: (id: string) =>
+    req<SavedScrobblePlaylistDetail>(`/scrobble/playlists/${enc(id)}/sync`, { method: "POST" }),
+  deleteScrobblePlaylist: (id: string) => req<{ ok: boolean }>(`/scrobble/playlists/${enc(id)}`, { method: "DELETE" }),
+
+  // Social Hub (Listening Rooms / Jam, Collaborative Playlists, Shared Blends)
+  socialRooms: () => req<ListeningRoom[]>("/social/rooms"),
+  createSocialRoom: (body: {
+    name?: string;
+    hostName: string;
+    track?: Track | null;
+    position?: number;
+    isPlaying?: boolean;
+    queue?: Track[];
+  }) =>
+    req<ListeningRoom>("/social/rooms", {
+      body: {
+        name: body.name ?? "Jam Session",
+        hostName: body.hostName,
+        track: body.track ?? null,
+        position: body.position ?? 0,
+        isPlaying: body.isPlaying ?? false,
+        queue: body.queue ?? [],
+      },
+    }),
+  getSocialRoom: (code: string) => req<ListeningRoom>(`/social/rooms/${enc(code)}`),
+  joinSocialRoom: (code: string, displayName: string) =>
+    req<ListeningRoom>(`/social/rooms/${enc(code)}/join`, { body: { displayName } }),
+  syncSocialRoom: (
+    code: string,
+    body: {
+      track?: Track | null;
+      position?: number;
+      isPlaying?: boolean;
+      queue?: Track[];
+      addTrack?: Track;
+      addedBy?: string;
+    },
+  ) => req<ListeningRoom>(`/social/rooms/${enc(code)}/sync`, { body }),
+  socialRoomEventsUrl: (code: string) => {
+    const token = getToken();
+    return `/api${withArgs(`/social/rooms/${enc(code)}/events`, token ? [`token=${enc(token)}`] : [])}`;
+  },
+  socialPlaylists: () => req<CollabPlaylist[]>("/social/playlists"),
+  createSocialPlaylist: (body: { name: string; description?: string; createdBy: string; tracks?: Track[] }) =>
+    req<CollabPlaylist>("/social/playlists", { body }),
+  getSocialPlaylist: (code: string) => req<CollabPlaylist>(`/social/playlists/${enc(code)}`),
+  addSocialPlaylistTrack: (code: string, track: Track, addedBy: string) =>
+    req<CollabPlaylist>(`/social/playlists/${enc(code)}/tracks`, { body: { track, addedBy } }),
+  removeSocialPlaylistTrack: (code: string, trackId: string) =>
+    req<CollabPlaylist>(`/social/playlists/${enc(code)}/tracks/${enc(trackId)}`, { method: "DELETE" }),
+  createSocialBlend: (body: { name?: string; contributors: { name: string; tracks: Track[] }[] }) =>
+    req<CollabPlaylist>("/social/blend", { body }),
+
+  // Backup & Restore
+  exportBackup: () => req<BackupData>("/backup/export"),
+  restoreBackup: (mode: "merge" | "replace", data: BackupData) =>
+    req<RestoreBackupResponse>("/backup/restore", { body: { mode, data } }),
 };
 
 /** Matching calls for one library source (Plex keeps its own endpoints). */
@@ -577,6 +972,12 @@ export function fetchAudio(videoId: string, via?: "youtube" | "pipe", signal?: A
 
 export function streamUrl(videoId: string, via?: "youtube" | "pipe") {
   return `/api${streamPath(videoId, via)}`;
+}
+
+/** Direct video stream URL for Music Video mode (`/api/stream/:id/video`). */
+export function videoStreamUrl(videoId: string) {
+  const token = getToken();
+  return `/api${withArgs(`/stream/${enc(videoId)}/video`, token ? [`token=${enc(token)}`] : [])}`;
 }
 
 /**

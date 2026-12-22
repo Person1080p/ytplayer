@@ -1,7 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api, isNotConnected, type Track } from "../lib/api";
+import {
+  downloadCollection,
+  isOfflineStorageSupported,
+  removeDownload,
+  useOfflineDownloads,
+} from "../lib/offlineDownloads";
 import { enqueue, playTracks } from "../lib/player";
+import { collectionShareUrl, shareItem } from "../lib/share";
 import { useStore } from "../lib/store";
 import { BackIcon, LinkIcon, ListIcon, PlayIcon, QueueIcon, ShuffleIcon } from "../components/Icons";
 import { Cover, TrackList } from "../components/TrackRow";
@@ -33,15 +40,32 @@ export default function Collection() {
   // to the end. Its name comes from the episodes (or the card it was opened from), not from a
   // separate lookup, so opening one is a single call.
   const isPodcast = id.startsWith("MPSP");
-  // Opened from a card the title comes along; from a pasted link it's looked up.
+  // Opened from a card the title comes along; albums always fetch info too for artist & cover metadata.
   const given = params.get("title");
   const [info, setInfo] = useState<{ title?: string | null; artist?: string | null; thumbnail?: string | null } | null>(null);
   const title =
     given ?? info?.title ?? (isPodcast ? tracks?.[0]?.artist : null) ?? (isAlbum ? "Album" : isPodcast ? "Podcast" : "Playlist");
+  const albumArtist = isAlbum ? info?.artist ?? tracks?.[0]?.artist ?? null : null;
+
   useEffect(() => {
     setInfo(null);
-    if (!given && !isPodcast) api.playlistInfo(id).then(setInfo).catch(() => {});
-  }, [id, given, isPodcast]);
+    if ((!given || isAlbum) && !isPodcast) api.playlistInfo(id).then(setInfo).catch(() => {});
+  }, [id, given, isAlbum, isPodcast]);
+
+  const offline = useOfflineDownloads();
+  const downloadStats = useMemo(() => {
+    const list = tracks ?? [];
+    const uniqueIds = [...new Set(list.map((t) => t.videoId).filter(Boolean))];
+    const downloadedSet = new Set(offline.items.map((it) => it.track.videoId));
+    let downloaded = 0;
+    let active = 0;
+    for (const vid of uniqueIds) {
+      if (downloadedSet.has(vid)) downloaded++;
+      const task = offline.tasks[vid];
+      if (task && (task.status === "queued" || task.status === "downloading")) active++;
+    }
+    return { total: uniqueIds.length, downloaded, active, uniqueIds };
+  }, [tracks, offline.items, offline.tasks]);
 
   const [next, setNext] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -136,6 +160,33 @@ export default function Collection() {
     }
   };
 
+  const handleDownloadAll = async () => {
+    if (!tracks || !tracks.length) return;
+    if (!isOfflineStorageSupported()) {
+      toast("Offline downloads require HTTPS or localhost");
+      return;
+    }
+    toast(`Downloading ${tracks.length} tracks…`);
+    await downloadCollection(tracks, (t) => "/api/stream/" + encodeURIComponent(t.videoId));
+  };
+
+  const handleRemoveDownloads = async () => {
+    if (!downloadStats.uniqueIds.length) return;
+    await Promise.all(downloadStats.uniqueIds.map((vid) => removeDownload(vid)));
+    toast("Removed offline downloads");
+  };
+
+  const handleShare = async () => {
+    const res = await shareItem({
+      title,
+      url: collectionShareUrl(id, title),
+    });
+    if (res === "copied") toast("Link copied");
+    else if (res === "shared") toast("Shared");
+  };
+
+  const allDownloaded = downloadStats.total > 0 && downloadStats.downloaded === downloadStats.total;
+
   return (
     <div className="page">
       <button className="btn ghost small" onClick={() => nav(-1)}>
@@ -145,9 +196,9 @@ export default function Collection() {
         <Cover src={info?.thumbnail ?? tracks?.[0]?.thumbnail} size={120} />
         <div>
           <h1>{title}</h1>
-          {isAlbum && tracks?.[0]?.artist && (
-            <button className="link-btn" onClick={() => nav(artistLink(tracks[0].artist))}>
-              {tracks[0].artist}
+          {albumArtist && (
+            <button className="link-btn" onClick={() => nav(artistLink(albumArtist))}>
+              {albumArtist}
             </button>
           )}
           <p className="muted">
@@ -185,6 +236,62 @@ export default function Collection() {
           >
             <LinkIcon size={16} /> {linked ? "Linked in Playlists" : "Link in Playlists"}
           </button>
+          {allDownloaded ? (
+            <button
+              className="btn ghost on"
+              onClick={handleRemoveDownloads}
+              title="Remove offline copies of these tracks"
+            >
+              Downloaded ({downloadStats.downloaded}/{downloadStats.total}) · Remove
+            </button>
+          ) : (
+            <button
+              className="btn ghost"
+              disabled={downloadStats.active > 0}
+              onClick={handleDownloadAll}
+              title="Save all tracks for offline playback on this device"
+            >
+              <svg
+                width={16}
+                height={16}
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={2}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden
+              >
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" />
+              </svg>
+              {downloadStats.active > 0
+                ? `Downloading (${downloadStats.downloaded}/${downloadStats.total})…`
+                : downloadStats.downloaded > 0
+                  ? `Download all (${downloadStats.downloaded}/${downloadStats.total})`
+                  : "Download all"}
+            </button>
+          )}
+          {downloadStats.downloaded > 0 && !allDownloaded && (
+            <button className="btn ghost small danger" onClick={handleRemoveDownloads}>
+              Remove downloads
+            </button>
+          )}
+          <button className="btn ghost" onClick={handleShare} title="Share link">
+            <svg
+              width={16}
+              height={16}
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={2}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden
+            >
+              <path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8M16 6l-4-4-4 4M12 2v13" />
+            </svg>
+            Share
+          </button>
         </div>
       )}
       {error && <p className="error">{error}</p>}
@@ -194,7 +301,7 @@ export default function Collection() {
       {loadingMore && <div className="spinner" />}
       {moreError && (
         <p className="muted">
-          Couldn't load more episodes.{" "}
+          Couldn&apos;t load more episodes.{" "}
           <button className="link-btn" onClick={() => next && loadMore(next)}>
             Try again
           </button>

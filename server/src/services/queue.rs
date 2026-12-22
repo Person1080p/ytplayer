@@ -20,6 +20,9 @@ pub struct Queue {
     pub items: Vec<QueueItem>,
     pub index: usize,
     pub autoplay: bool,
+    /// "off" | "all" | "one"
+    #[serde(default = "default_repeat_mode")]
+    pub repeat_mode: String,
     /// Bumped on every change so clients can ignore stale updates.
     #[serde(default)]
     pub version: u64,
@@ -28,13 +31,17 @@ pub struct Queue {
     pub profile: String,
 }
 
+fn default_repeat_mode() -> String {
+    "off".to_string()
+}
+
 fn main_profile() -> String {
     profile::MAIN.to_string()
 }
 
 impl Default for Queue {
     fn default() -> Self {
-        Self { items: vec![], index: 0, autoplay: true, version: 0, profile: main_profile() }
+        Self { items: vec![], index: 0, autoplay: true, repeat_mode: default_repeat_mode(), version: 0, profile: main_profile() }
     }
 }
 
@@ -70,17 +77,48 @@ impl Queue {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         q.profile = profile_name.to_string();
+        if let Ok(Some(mode)) = db.get_setting(&format!("queue.repeat.{profile_name}")).await {
+            if matches!(mode.as_str(), "off" | "all" | "one") {
+                q.repeat_mode = mode;
+            }
+        }
+        if !matches!(q.repeat_mode.as_str(), "off" | "all" | "one") {
+            q.repeat_mode = default_repeat_mode();
+        }
         q
     }
 
     pub async fn save(&mut self, db: &Db) -> anyhow::Result<()> {
         self.version += 1;
+        db.set_setting(&format!("queue.repeat.{}", self.profile), &self.repeat_mode).await?;
         db.set_setting(&profile::queue_key(&self.profile), &serde_json::to_string(self)?).await
     }
 
-    #[cfg(test)]
     pub fn current(&self) -> Option<&QueueItem> {
         self.items.get(self.index)
+    }
+
+    pub fn set_repeat_mode(&mut self, mode: &str) -> Result<(), &'static str> {
+        match mode {
+            "off" | "all" | "one" => {
+                self.repeat_mode = mode.to_string();
+                Ok(())
+            }
+            _ => Err("repeat mode must be off, all, or one"),
+        }
+    }
+
+    /// Next queue index when advancing naturally from the current track, respecting `repeat_mode`.
+    #[allow(dead_code)]
+    pub fn next_index(&self) -> Option<usize> {
+        if self.items.is_empty() {
+            return None;
+        }
+        match self.repeat_mode.as_str() {
+            "one" => Some(self.index.min(self.items.len() - 1)),
+            "all" => Some((self.index + 1) % self.items.len()),
+            _ => (self.index + 1 < self.items.len()).then_some(self.index + 1),
+        }
     }
 
     pub fn remaining(&self) -> usize {
@@ -121,6 +159,21 @@ impl Queue {
     pub fn replace(&mut self, tracks: Vec<Track>, index: usize) {
         self.items = tracks.into_iter().map(|t| item(t, false)).collect();
         self.index = index.min(self.items.len().saturating_sub(1));
+    }
+
+    /// Preserve items `0..=index` (including the current item's `uid`) and replace everything
+    /// after `index` with `upcoming`, skipping the first item if it matches the current track.
+    pub fn replace_upcoming(&mut self, mut upcoming: Vec<Track>) {
+        if self.items.is_empty() {
+            self.replace(upcoming, 0);
+            return;
+        }
+        let cur_id = self.items[self.index].track.video_id.clone();
+        self.items.truncate(self.index + 1);
+        if upcoming.first().is_some_and(|t| t.video_id == cur_id) {
+            upcoming.remove(0);
+        }
+        self.items.extend(upcoming.into_iter().map(|t| item(t, false)));
     }
 
     pub fn append_auto(&mut self, tracks: Vec<Track>) {
@@ -204,5 +257,30 @@ mod tests {
         q.move_item(2, 0);
         assert_eq!(ids(&q), ["c", "a", "b"]);
         assert_eq!(q.current().unwrap().track.video_id, "b");
+    }
+
+    #[test]
+    fn replace_upcoming_preserves_current_uid() {
+        let mut q = Queue::default();
+        q.add(vec![t("a"), t("b"), t("c")], InsertAt::End);
+        q.index = 1;
+        let orig_uid = q.current().unwrap().uid.clone();
+        q.replace_upcoming(vec![t("b"), t("r1"), t("r2")]);
+        assert_eq!(ids(&q), ["a", "b", "r1", "r2"]);
+        assert_eq!(q.index, 1);
+        assert_eq!(q.current().unwrap().uid, orig_uid);
+    }
+
+    #[test]
+    fn repeat_mode_next_index() {
+        let mut q = Queue::default();
+        q.add(vec![t("a"), t("b")], InsertAt::End);
+        q.index = 1;
+        assert_eq!(q.next_index(), None);
+        q.set_repeat_mode("all").unwrap();
+        assert_eq!(q.next_index(), Some(0));
+        q.set_repeat_mode("one").unwrap();
+        assert_eq!(q.next_index(), Some(1));
+        assert!(q.set_repeat_mode("invalid").is_err());
     }
 }

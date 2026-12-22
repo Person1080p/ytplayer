@@ -39,6 +39,9 @@ pub struct SourceInfo {
     plex: Option<PlexTrack>,
     /// Bitrate (kbps) of the audio `/stream` sends for the same `kbps`/`opus` arguments.
     kbps: Option<u32>,
+    /// Track loudness in dB when reported by YouTube / yt-dlp.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loudness_db: Option<f64>,
     /// The library file it plays from (Plex or Jellyfin).
     item: Option<ItemInfo>,
 }
@@ -213,7 +216,7 @@ pub async fn source(
 /// What `/stream` would send from a library file.
 async fn describe(song: &Song<'_>, item: LibraryItem, q: QualityQuery) -> Tried<SourceInfo> {
     let st = song.st;
-    let info = |kbps, plex| SourceInfo { source: item.source().as_str().into(), plex, kbps, item: Some(item.info()) };
+    let info = |kbps, plex| SourceInfo { source: item.source().as_str().into(), plex, kbps, loudness_db: None, item: Some(item.info()) };
     match &item {
         LibraryItem::Plex(t) => {
             let kbps = st.plex.stream_url(t, q.kbps).await.ok().map(|(_, k)| k);
@@ -237,19 +240,20 @@ async fn youtube_source(st: &SharedState, video_id: &str, q: QualityQuery) -> Tr
         Err(e) => return Tried::Failed(e),
     };
     if st.audio_cache.peek(&youtube, q.cache_ok()) {
-        return Tried::Played(SourceInfo { source: "cache".into(), plex: None, kbps: Some(audiocache::KBPS), item: None });
+        let loudness_db = st.ytdlp.peek_cached(&youtube).await.and_then(|r| r.loudness_db);
+        return Tried::Played(SourceInfo { source: "cache".into(), plex: None, kbps: Some(audiocache::KBPS), loudness_db, item: None });
     }
     // Same (cached) resolve the stream itself uses, so this rarely runs yt-dlp.
-    let kbps = match st.ytdlp.resolve(&youtube, q.level(), q.opus()).await {
-        Ok(r) => r.kbps.or(Some(q.level().nominal_kbps(q.opus()))),
+    let (kbps, loudness_db) = match st.ytdlp.resolve(&youtube, q.level(), q.opus()).await {
+        Ok(r) => (r.kbps.or(Some(q.level().nominal_kbps(q.opus()))), r.loudness_db),
         Err(e) => {
             if missing::video_gone(&format!("{e:#}")) {
                 missing::mark(st, video_id, &format!("{e:#}")).await;
             }
-            None
+            (None, None)
         }
     };
-    Tried::Played(SourceInfo { source: "youtube".into(), plex: None, kbps, item: None })
+    Tried::Played(SourceInfo { source: "youtube".into(), plex: None, kbps, loudness_db, item: None })
 }
 
 #[derive(Deserialize)]
@@ -326,6 +330,47 @@ pub async fn stream(
         }
     }
     Err(song.nothing_plays(failure).await)
+}
+
+/// `GET /stream/{id}/video`: proxy an MP4/H.264 video stream (<= 720p) with Range support.
+pub async fn video(
+    State(st): State<SharedState>,
+    Path(video_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    if !video_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') || video_id.len() > 40 {
+        return Err(AppError::bad("invalid video id"));
+    }
+    if !sources::youtube_enabled(&st.db).await {
+        return Err(AppError::NotConfigured(sources::YOUTUBE_OFF.into()));
+    }
+    let youtube = youtube_video(&st, &video_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound)?;
+    let range = headers.get(header::RANGE).cloned();
+    let mut last_err = None;
+    for attempt in 0..2 {
+        let resolved = match st.ytdlp.resolve_video(&youtube).await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = Some(AppError::Other(e));
+                break;
+            }
+        };
+        let extra = request_headers(&resolved);
+        match proxy_youtube(&st.http, &resolved.url, range.clone(), &extra, &resolved.mime, None).await {
+            Ok(mut resp) => {
+                resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                return Ok(resp);
+            }
+            Err(e) => {
+                tracing::warn!("video proxy failed for {youtube} (attempt {attempt}): {e:#}");
+                st.ytdlp.invalidate(&youtube).await;
+                last_err = Some(AppError::Other(e));
+            }
+        }
+    }
+    Err(last_err.unwrap_or(AppError::NotFound))
 }
 
 /// Serve a song's library file: Plex and Jellyfin proxied (transcoded by them when needed), a

@@ -63,18 +63,81 @@ pub async fn lastfm_similar(state: &AppState, seed: &Track, n: usize) -> Vec<Tra
     }
 }
 
-/// Up to `limit` tracks to follow `seed`, excluding `exclude` video ids.
+/// Content filters (`dislike`, `hide`, `block_artist`) loaded from SQLite.
+pub async fn load_content_filters(db: &crate::db::Db) -> (HashSet<String>, HashSet<String>) {
+    let rows: Vec<(String, String)> = db
+        .call(|c| {
+            let mut stmt = c.prepare("SELECT kind, target FROM content_filters")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            rows.collect()
+        })
+        .await
+        .unwrap_or_default();
+    let mut blocked_ids = HashSet::new();
+    let mut blocked_artists = HashSet::new();
+    for (kind, target) in rows {
+        match kind.as_str() {
+            "dislike" | "hide" => {
+                blocked_ids.insert(target);
+            }
+            "block_artist" => {
+                let low = target.trim().to_lowercase();
+                if !low.is_empty() {
+                    blocked_artists.insert(low);
+                }
+                let norm = matching::normalize(&target);
+                if !norm.is_empty() {
+                    blocked_artists.insert(norm);
+                }
+            }
+            _ => {}
+        }
+    }
+    (blocked_ids, blocked_artists)
+}
+
+pub fn is_filtered(t: &Track, blocked_ids: &HashSet<String>, blocked_artists: &HashSet<String>) -> bool {
+    if blocked_ids.contains(&t.video_id) {
+        return true;
+    }
+    if blocked_artists.is_empty() || t.artist.trim().is_empty() {
+        return false;
+    }
+    let full_low = t.artist.trim().to_lowercase();
+    if blocked_artists.contains(&full_low) || blocked_artists.contains(&matching::normalize(&t.artist)) {
+        return true;
+    }
+    let primary = matching::primary_artist(&t.artist);
+    if !primary.is_empty() && blocked_artists.contains(&primary) {
+        return true;
+    }
+    for part in t.artist.split([',', ';', '/']).flat_map(|s| s.split(" & ")) {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if blocked_artists.contains(&p.to_lowercase()) || blocked_artists.contains(&matching::normalize(p)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Up to `limit` tracks to follow `seed`, excluding `exclude` video ids and active content filters.
 pub async fn for_track(state: &AppState, seed: &Track, limit: usize, exclude: &HashSet<String>) -> anyhow::Result<Vec<Track>> {
     if !sources::youtube_enabled(&state.db).await {
         return library_for_track(state, seed, limit, exclude).await;
     }
-    let radio = async {
-        match youtube_seed(state, seed).await {
-            Some(id) => state.yt.watch_playlist(Some(&id), None, limit + 10).await,
-            None => Ok(vec![]),
-        }
-    };
-    let (yt, lf) = tokio::join!(radio, lastfm_similar(state, seed, limit / 3 + 2));
+    let ((blocked_ids, blocked_artists), yt, lf) = tokio::join!(
+        load_content_filters(&state.db),
+        async {
+            match youtube_seed(state, seed).await {
+                Some(id) => state.yt.watch_playlist(Some(&id), None, limit + 10).await,
+                None => Ok(vec![]),
+            }
+        },
+        lastfm_similar(state, seed, limit / 3 + 2),
+    );
     let yt = yt.unwrap_or_else(|e| {
         tracing::warn!("youtube radio failed: {e:#}");
         vec![]
@@ -93,6 +156,9 @@ pub async fn for_track(state: &AppState, seed: &Track, limit: usize, exclude: &H
         let next = if turn % 3 == 2 { li.next().or_else(|| yi.next()) } else { yi.next().or_else(|| li.next()) };
         let Some(t) = next else { break };
         turn += 1;
+        if is_filtered(&t, &blocked_ids, &blocked_artists) {
+            continue;
+        }
         if seen_ids.insert(t.video_id.clone()) && seen_names.insert(name_key(&t)) {
             out.push(t);
         }
@@ -112,7 +178,8 @@ pub async fn library_for_track(
     limit: usize,
     exclude: &HashSet<String>,
 ) -> anyhow::Result<Vec<Track>> {
-    let (similar, mut by_artist) = tokio::join!(library_similar(state, seed, limit), library_by_artist(state, seed));
+    let ((blocked_ids, blocked_artists), similar, mut by_artist) =
+        tokio::join!(load_content_filters(&state.db), library_similar(state, seed, limit), library_by_artist(state, seed));
     by_artist.shuffle(&mut rand::thread_rng());
 
     let mut seen_ids: HashSet<String> = exclude.clone();
@@ -120,7 +187,11 @@ pub async fn library_for_track(
     let mut seen_names: HashSet<String> = HashSet::from([name_key(seed)]);
     let mut out = Vec::with_capacity(limit);
     let mut add = |out: &mut Vec<Track>, t: Track| {
-        if out.len() < limit && seen_ids.insert(t.video_id.clone()) && seen_names.insert(name_key(&t)) {
+        if out.len() < limit
+            && !is_filtered(&t, &blocked_ids, &blocked_artists)
+            && seen_ids.insert(t.video_id.clone())
+            && seen_names.insert(name_key(&t))
+        {
             out.push(t);
         }
     };
@@ -221,7 +292,7 @@ pub async fn library_home(state: &AppState) -> anyhow::Result<Vec<Shelf>> {
     let mut shelves = Vec::new();
     let mut shelf = |title: String, tracks: Vec<Track>| {
         if !tracks.is_empty() {
-            shelves.push(Shelf { title, items: tracks.into_iter().map(song_item).collect() });
+            shelves.push(Shelf { title, items: tracks.into_iter().map(song_item).collect(), rows: None });
         }
     };
     let last_artist = recent.first().map(|t| t.artist.clone());
@@ -276,11 +347,25 @@ pub async fn discover(state: &AppState) -> anyhow::Result<Vec<Shelf>> {
     let seed = recent.first().cloned().unwrap_or_default();
     // "yt:" prefix so the YouTube log shows these hits as "cache discover".
     let key = format!("yt:{profile}:{lastfm}:discover:{seed}");
-    crate::services::cache::cached(&state.db, &key, crate::services::cache::HOUR, false, || build_discover(state, recent)).await
+    let mut shelves = crate::services::cache::cached(&state.db, &key, crate::services::cache::HOUR, false, || build_discover(state, recent)).await?;
+    let (blocked_ids, blocked_artists) = load_content_filters(&state.db).await;
+    if !blocked_ids.is_empty() || !blocked_artists.is_empty() {
+        for shelf in &mut shelves {
+            shelf.items.retain(|it| {
+                it.track
+                    .as_ref()
+                    .map(|t| !is_filtered(t, &blocked_ids, &blocked_artists))
+                    .unwrap_or(true)
+            });
+        }
+        shelves.retain(|s| !s.items.is_empty());
+    }
+    Ok(shelves)
 }
 
 async fn build_discover(state: &AppState, recent: Vec<String>) -> anyhow::Result<Vec<Shelf>> {
     let exclude: HashSet<String> = recent.iter().cloned().collect();
+    let (blocked_ids, blocked_artists) = load_content_filters(&state.db).await;
     let mut shelves = Vec::new();
 
     if let Some(last) = recent.first() {
@@ -290,6 +375,7 @@ async fn build_discover(state: &AppState, recent: Vec<String>) -> anyhow::Result
                 shelves.push(Shelf {
                     title: format!("Because you played {}", seed.title),
                     items: recs.into_iter().map(song_item).collect(),
+                    rows: None,
                 });
             }
         }
@@ -305,10 +391,14 @@ async fn build_discover(state: &AppState, recent: Vec<String>) -> anyhow::Result
             }
         }
         let mut tracks = resolve_many(state, pairs).await;
-        tracks.retain(|t| !exclude.contains(&t.video_id));
+        tracks.retain(|t| !exclude.contains(&t.video_id) && !is_filtered(t, &blocked_ids, &blocked_artists));
         crate::services::ytmusic::dedupe(&mut tracks);
         if !tracks.is_empty() {
-            shelves.push(Shelf { title: "Last.fm picks for you".into(), items: tracks.into_iter().map(song_item).collect() });
+            shelves.push(Shelf {
+                title: "Last.fm picks for you".into(),
+                items: tracks.into_iter().map(song_item).collect(),
+                rows: None,
+            });
         }
     }
     Ok(shelves)

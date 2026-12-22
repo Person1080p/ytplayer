@@ -713,6 +713,8 @@ final class PlayerEngine: PlayerControlling {
                     trace("gapless", "now \(uid) gen \(generation): \(PlaybackTrace.describe(item.source)) status \(PlaybackTrace.status(item.item))")
                     currentItem = item
                     preloadedVideoId = nil
+                    dspBox.setLoudnessDb(item.loudnessDb)
+                    backend.setPlaybackRate(settings.devicePrefs().playbackSpeed)
                     sendSource(item.source, generation: generation)
                     updateProtected()
                 }
@@ -797,10 +799,12 @@ final class PlayerEngine: PlayerControlling {
         if let pre = carried ?? (reusable ? backend.takePreloaded(uid: req.uid) : nil) {
             preloadTask?.cancel()
             sendSource(pre.source, generation: req.generation)
+            dspBox.setLoudnessDb(pre.loudnessDb)
             currentItem = pre
             preloadedVideoId = nil
             backend.load(pre, generation: req.generation, autoplay: machine.snapshot.playing, startAt: req.startAt,
                          fadeSeconds: useCrossfade ? req.fadeSeconds : 0)
+            backend.setPlaybackRate(settings.devicePrefs().playbackSpeed)
             updateProtected()
             return
         }
@@ -921,6 +925,14 @@ final class PlayerEngine: PlayerControlling {
                 }
                 let item = try await factory.make(source, track: track, uid: uid, budget: budget, downloadFirst: false, stage: true)
                 guard let self, !Task.isCancelled, self.machine.preloaded?.uid == uid else {
+                    item.release()
+                    return
+                }
+                if let mix = await AudioMixProcessor.makeAudioMix(for: item.item.asset, settings: self.dspBox) {
+                    item.item.audioMix = mix
+                }
+                item.item.audioTimePitchAlgorithm = .spectral
+                guard !Task.isCancelled, self.machine.preloaded?.uid == uid else {
                     item.release()
                     return
                 }

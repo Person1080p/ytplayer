@@ -80,7 +80,15 @@ enum DeepLink {
             return .tab(.playlists)
         case "spotify":
             guard let id = tail else { return nil }
-            return .push(.library, .spotify(id: id))
+            return .push(.playlists, .spotify(id: id))
+        case "scrobble-playlist":
+            guard let id = tail else { return nil }
+            return .push(.playlists, .scrobblePlaylist(id: id))
+        case "stats": return .push(.library, .stats)
+        case "history": return .push(.library, .history)
+        case "whats-new", "whatsnew": return .push(.home, .whatsNew)
+        case "content-filters", "filters": return .push(.settings, .contentFilters)
+        case "social", "jam": return .push(.home, .socialHub)
         case "library": return .library(importOpen: query["import"] == "1")
         case "settings":
             let anchor = comps?.fragment ?? tail

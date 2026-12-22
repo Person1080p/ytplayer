@@ -3,23 +3,48 @@ import { Link } from "react-router-dom";
 import { api, isNotConnected, type Shelf, type Status } from "../lib/api";
 import { ShelfView } from "../components/Shelf";
 import ProfileToggle from "../components/ProfileToggle";
+import { useConnect } from "../lib/connect";
 import { useProfile } from "../lib/profile";
 import { fetchStatus, loadStatus, useStatus, useYoutubeOn, youtubeOn, sourceOn } from "../lib/serverStatus";
 import { randomFolderTracks, useMusicFolder } from "../lib/localFolder";
+import { useStore } from "../lib/store";
 
 export default function Home() {
   const [shelves, setShelves] = useState<Shelf[] | null>(null);
   const [personal, setPersonal] = useState<Shelf[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [offline, setOffline] = useState(false);
+  const [unseenReleases, setUnseenReleases] = useState(0);
   // Infinite scroll, like YouTube Music's own home page: the token for the next shelves, fetched
   // only when you scroll near the bottom (one YouTube call per page, cached on the server).
   const [next, setNext] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [moreError, setMoreError] = useState(false);
+  const [moreError, setMoreError] = useState<string | null>(null);
   // Bumped by a refresh so a page still loading for the old feed is dropped.
   const generation = useRef(0);
+  const seenTokens = useRef<Set<string>>(new Set());
   const sentinel = useRef<HTMLDivElement>(null);
+
+  const openConnect = useStore((s) => s.openConnect);
+  const devices = useConnect((s) => s.devices);
+  const selfDeviceId = useConnect((s) => s.deviceId);
+  const otherDevices = devices.filter((d) => d.deviceId !== selfDeviceId).length;
+
+  // Folder shelf state (used here so we can deduplicate the server's "From your music folder" shelf)
+  const folderReady = useMusicFolder((s) => s.state === "ready");
+  const folderTracks = useMusicFolder((s) => s.tracks);
+  const folderOn = sourceOn(useStatus(), "local");
+  const folderShelf = useMemo<Shelf | null>(() => {
+    if (!folderReady || !folderOn || !folderTracks) return null;
+    const items = randomFolderTracks(20).map((t) => ({
+      kind: "song" as const,
+      title: t.title,
+      subtitle: t.artist,
+      videoId: t.videoId,
+      track: t,
+    }));
+    return items.length ? { title: "From your music folder", items } : null;
+  }, [folderReady, folderOn, folderTracks]);
 
   // The YouTube sign-in expired (YouTube answers as if signed out) and refreshing it failed:
   // why, for the warning next to Refresh. Checked after the feed loads, since that request is
@@ -34,8 +59,9 @@ export default function Home() {
   const [refreshing, setRefreshing] = useState(false);
   const load = (refresh = false) => {
     const gen = ++generation.current;
+    seenTokens.current.clear();
     if (refresh) setRefreshing(true);
-    setMoreError(false);
+    setMoreError(null);
     api
       .home(refresh)
       .then((r) => {
@@ -54,6 +80,12 @@ export default function Home() {
       if (youtubeOn(s)) api.discover().then((r) => setPersonal(r.shelves)).catch(() => {});
       else setPersonal([]);
     });
+    api
+      .whatsNew()
+      .then((wn) => {
+        if (gen === generation.current) setUnseenReleases(wn.unseenCount);
+      })
+      .catch(() => {});
   };
   useEffect(() => {
     load();
@@ -61,18 +93,28 @@ export default function Home() {
   }, []);
 
   const loadMore = (token: string) => {
+    if (seenTokens.current.has(token)) {
+      setNext(null);
+      return;
+    }
+    seenTokens.current.add(token);
     const gen = generation.current;
     setLoadingMore(true);
-    setMoreError(false);
+    setMoreError(null);
     api
       .homeMore(token)
       .then((r) => {
         if (gen !== generation.current) return;
         setShelves((s) => [...(s ?? []), ...r.shelves]);
-        // A page with nothing on it ends the feed rather than asking forever.
-        setNext(r.shelves.length > 0 ? r.continuation ?? null : null);
+        // A page with nothing on it, or a duplicate continuation token, ends the feed cleanly.
+        const cont = r.continuation ?? null;
+        setNext(r.shelves.length > 0 && cont && !seenTokens.current.has(cont) ? cont : null);
       })
-      .catch(() => gen === generation.current && setMoreError(true))
+      .catch((e) => {
+        if (gen !== generation.current) return;
+        seenTokens.current.delete(token);
+        setMoreError((e as Error)?.message || "Request failed");
+      })
       .finally(() => setLoadingMore(false));
   };
 
@@ -95,9 +137,42 @@ export default function Home() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [next, loadingMore, moreError]);
 
+  const displayedShelves = useMemo(() => {
+    if (!shelves) return null;
+    if (!folderShelf) return shelves;
+    return shelves.filter((s) => s.title.trim().toLowerCase() !== "from your music folder");
+  }, [shelves, folderShelf]);
+
   const fresh = useProfile((s) => s.active === "fresh");
+  const chipStyle: React.CSSProperties = {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 7,
+    padding: "7px 13px",
+    borderRadius: 999,
+    background: "var(--surface, var(--bg-2))",
+    border: "1px solid var(--border, var(--line))",
+    color: "var(--text)",
+    textDecoration: "none",
+    fontSize: 13,
+    fontWeight: 600,
+    whiteSpace: "nowrap",
+    flexShrink: 0,
+  };
+
   return (
     <div className="page">
+      <style>{`
+        @keyframes ytp-shimmer {
+          0% { background-position: -400px 0; }
+          100% { background-position: 400px 0; }
+        }
+        .ytp-skel {
+          background: linear-gradient(90deg, var(--surface, var(--bg-2)) 25%, var(--surface-2, var(--bg-3)) 50%, var(--surface, var(--bg-2)) 75%);
+          background-size: 800px 100%;
+          animation: ytp-shimmer 1.4s ease-in-out infinite;
+        }
+      `}</style>
       <div className="row between home-head">
         <h1>Listen now</h1>
         <div className="row gap">
@@ -111,11 +186,68 @@ export default function Home() {
               Token Expired
             </Link>
           )}
-          <button className="btn ghost small" disabled={refreshing} onClick={() => load(true)} title={youtube ? "Get a fresh feed from YouTube Music" : "Build the feed again from your libraries"}>
+          <button
+            className="btn ghost small"
+            disabled={refreshing}
+            onClick={() => load(true)}
+            title={youtube ? "Get a fresh feed from YouTube Music" : "Build the feed again from your libraries"}
+          >
             {refreshing ? "Refreshing…" : "Refresh"}
           </button>
         </div>
       </div>
+
+      {/* Horizontal scrollable Quick Discovery Bar */}
+      <div
+        className="shelf-scroll"
+        aria-label="Quick discovery"
+        style={{ display: "flex", gap: 8, margin: "4px 0 16px", paddingBottom: 4 }}
+      >
+        <Link to="/whats-new" style={chipStyle}>
+          <span>What&apos;s New</span>
+          {unseenReleases > 0 && (
+            <span
+              style={{
+                background: "var(--accent)",
+                color: "#fff",
+                borderRadius: 999,
+                padding: "1px 7px",
+                fontSize: 11,
+                fontWeight: 700,
+              }}
+            >
+              {unseenReleases}
+            </span>
+          )}
+        </Link>
+        <Link to="/stats" style={chipStyle}>
+          <span>Recap</span>
+        </Link>
+        <Link to="/history" style={chipStyle}>
+          <span>History</span>
+        </Link>
+        <Link to="/social" style={chipStyle}>
+          <span>Jam &amp; Collab</span>
+        </Link>
+        <button type="button" onClick={openConnect} style={chipStyle}>
+          <span>Devices</span>
+          {otherDevices > 0 && (
+            <span
+              style={{
+                background: "var(--ok)",
+                color: "#04210f",
+                borderRadius: 999,
+                padding: "1px 7px",
+                fontSize: 11,
+                fontWeight: 700,
+              }}
+            >
+              {otherDevices}
+            </span>
+          )}
+        </button>
+      </div>
+
       {fresh && (
         <p className="fresh-note small">
           <strong>Fresh start</strong> — you're listening as a brand-new user: no history, not signed in to YouTube, nothing
@@ -125,28 +257,72 @@ export default function Home() {
       {personal.map((s) => (
         <ShelfView key={`p-${s.title}`} shelf={s} />
       ))}
-      <FolderShelf />
+      {folderShelf && <ShelfView shelf={folderShelf} />}
       {error && <p className="error">{error}</p>}
       {offline && <p className="muted">Your mixes and recommendations will appear here once you're connected.</p>}
-      {!shelves && !error && !offline && <div className="spinner" />}
-      {shelves?.map((s, i) => <ShelfView key={`${s.title}-${i}`} shelf={s} />)}
+
+      {/* Shimmer skeleton placeholders while initial Home loads */}
+      {!displayedShelves && !error && !offline && (
+        <div aria-label="Loading home feed" aria-busy="true">
+          {[0, 1, 2].map((row) => (
+            <section key={row} className="shelf">
+              <div className="ytp-skel" style={{ width: 170, height: 22, borderRadius: 6, marginBottom: 12 }} />
+              <div className="shelf-scroll">
+                {[0, 1, 2, 3, 4, 5].map((card) => (
+                  <div key={card} className="card" style={{ width: 148 }}>
+                    <div className="ytp-skel" style={{ width: 148, height: 148, borderRadius: 8 }} />
+                    <div className="ytp-skel" style={{ width: "80%", height: 14, borderRadius: 4, marginTop: 9 }} />
+                    <div className="ytp-skel" style={{ width: "55%", height: 12, borderRadius: 4, marginTop: 6 }} />
+                  </div>
+                ))}
+              </div>
+            </section>
+          ))}
+        </div>
+      )}
+
+      {displayedShelves?.map((s, i) => <ShelfView key={`${s.title}-${i}`} shelf={s} />)}
       <div ref={sentinel} aria-hidden />
       {loadingMore && <div className="spinner" />}
       {moreError && (
         <p className="muted">
-          Couldn't load more.{" "}
+          Couldn&apos;t load more: {moreError}.{" "}
           <button className="link-btn" onClick={() => next && loadMore(next)}>
             Try again
           </button>
         </p>
       )}
-      {shelves && shelves.length === 0 && !youtube && (
+      {displayedShelves && displayedShelves.length > 0 && next === null && !loadingMore && !moreError && (
+        <div
+          className="row center"
+          style={{
+            justifyContent: "center",
+            gap: 12,
+            padding: "20px 0 12px",
+            borderTop: "1px solid var(--border, var(--line))",
+            marginTop: 8,
+          }}
+        >
+          <span className="muted small">You&apos;re all caught up</span>
+          <button
+            className="btn ghost small"
+            disabled={refreshing}
+            onClick={() => {
+              load(true);
+              document.querySelector(".content")?.scrollTo({ top: 0, behavior: "smooth" });
+            }}
+          >
+            {refreshing ? "Refreshing…" : "Refresh"}
+          </button>
+        </div>
+      )}
+      {displayedShelves && displayedShelves.length === 0 && !youtube && (
         <p className="muted">
           YouTube is off, so Home is built from your libraries and what you play. Connect Plex or Jellyfin, or add a music
           folder, in <Link to="/settings#sources">Settings</Link>.
         </p>
       )}
-      {shelves && shelves.length < 3 && !fresh && youtube && (
+      {displayedShelves && displayedShelves.length < 3 && !fresh && youtube && (
         <p className="muted">
           Tip: add your YouTube Music cookie in <Link to="/settings">Settings</Link> for personalised mixes, Quick picks and
           your Supermix.
@@ -186,18 +362,4 @@ function tokenProblem(y: Status["ytmusic"]): string | null {
     `so Home shows general picks instead of your mixes, and your likes and history aren't used. ${refresh} ` +
     fix
   );
-}
-
-/** Songs from the music folder on this device (the server can't see it, so this is built here). */
-function FolderShelf() {
-  const ready = useMusicFolder((s) => s.state === "ready");
-  const tracks = useMusicFolder((s) => s.tracks);
-  const on = sourceOn(useStatus(), "local");
-  // Picked once per visit (and when the folder's song count changes), not on every render.
-  const shelf = useMemo<Shelf | null>(() => {
-    if (!ready || !on || !tracks) return null;
-    const items = randomFolderTracks(20).map((t) => ({ kind: "song" as const, title: t.title, subtitle: t.artist, videoId: t.videoId, track: t }));
-    return items.length ? { title: "From your music folder", items } : null;
-  }, [ready, on, tracks]);
-  return shelf ? <ShelfView shelf={shelf} /> : null;
 }

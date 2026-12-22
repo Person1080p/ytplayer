@@ -143,6 +143,7 @@ impl LastFm {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub async fn unlove(&self, t: &Track) -> anyhow::Result<()> {
         self.unlove_by_name(&first_artist(&t.artist), &t.title).await
     }
@@ -206,6 +207,7 @@ impl LastFm {
         Ok(out)
     }
 
+    #[allow(dead_code)]
     pub async fn love(&self, t: &Track) -> anyhow::Result<()> {
         self.love_by_name(&first_artist(&t.artist), &t.title).await
     }
@@ -253,10 +255,19 @@ impl LastFm {
     }
 
     async fn fetch_top(&self, user: String, limit: u32) -> anyhow::Result<Vec<Similar>> {
+        self.top_tracks_period_for(&user, "1month", limit).await
+    }
+
+    pub async fn top_tracks_period(&self, period: &str, limit: u32) -> anyhow::Result<Vec<Similar>> {
+        let (_, user) = self.session().await.context("Last.fm not connected")?;
+        self.top_tracks_period_for(&user, period, limit).await
+    }
+
+    async fn top_tracks_period_for(&self, user: &str, period: &str, limit: u32) -> anyhow::Result<Vec<Similar>> {
         let v = self
             .call(
                 "user.getTopTracks",
-                vec![("user", user), ("period", "1month".into()), ("limit", limit.to_string())],
+                vec![("user", user.to_string()), ("period", period.to_string()), ("limit", limit.to_string())],
                 false,
                 false,
             )
@@ -275,6 +286,56 @@ impl LastFm {
                     .collect()
             })
             .unwrap_or_default())
+    }
+
+    /// Recent scrobbles for the connected user: (artist, title, album).
+    pub async fn recent_tracks(&self, limit: u32) -> anyhow::Result<Vec<(String, String, Option<String>)>> {
+        let (_, user) = self.session().await.context("Last.fm not connected")?;
+        let v = self
+            .call(
+                "user.getRecentTracks",
+                vec![("user", user), ("limit", limit.to_string())],
+                false,
+                false,
+            )
+            .await?;
+        let mut out = Vec::new();
+        for t in v["recenttracks"]["track"].as_array().into_iter().flatten() {
+            let artist = t["artist"]["#text"].as_str().or_else(|| t["artist"]["name"].as_str());
+            let title = t["name"].as_str();
+            if let (Some(a), Some(n)) = (artist, title) {
+                let album = t["album"]["#text"].as_str().filter(|s| !s.trim().is_empty()).map(String::from);
+                out.push((a.to_string(), n.to_string(), album));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Search albums on Last.fm for cover art: (title, artist, image_url).
+    pub async fn album_search(&self, query: &str, limit: u32) -> anyhow::Result<Vec<(String, String, String)>> {
+        if self.keys().await.is_none() {
+            return Ok(vec![]);
+        }
+        let v = self
+            .call("album.search", vec![("album", query.to_string()), ("limit", limit.to_string())], false, false)
+            .await?;
+        let mut out = Vec::new();
+        for a in v["results"]["albummatches"]["album"].as_array().into_iter().flatten() {
+            let title = a["name"].as_str().unwrap_or_default().to_string();
+            let artist = a["artist"].as_str().unwrap_or_default().to_string();
+            let url = a["image"]
+                .as_array()
+                .and_then(|imgs| {
+                    imgs.iter()
+                        .rev()
+                        .find_map(|img| img["#text"].as_str().filter(|u| u.starts_with("https://") && !u.contains("2a96cbd8b46e442fc41c2b86b821562f")))
+                })
+                .map(String::from);
+            if let Some(u) = url {
+                out.push((title, artist, u));
+            }
+        }
+        Ok(out)
     }
 }
 

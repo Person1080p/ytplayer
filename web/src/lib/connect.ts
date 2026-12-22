@@ -4,7 +4,7 @@
 
 import { create } from "zustand";
 import { randomId, type Track } from "./api";
-import { next, pause, play, playTracks, previous, seek } from "./player";
+import { loadTransferredTracks, next, pause, play, previous, seek } from "./player";
 import { currentTrack, useStore } from "./store";
 import { apiFetch, getConnection, getToken } from "./transport";
 
@@ -220,6 +220,28 @@ export async function pullPlaybackFrom(sourceDeviceId: string): Promise<boolean>
   return sendConnectCommand(sourceDeviceId, "requestTransfer");
 }
 
+/** Seek playback on another connected device to `position` seconds. */
+export async function sendRemoteSeek(targetDeviceId: string, position: number): Promise<boolean> {
+  return sendConnectCommand(targetDeviceId, "seek", { position });
+}
+
+/** Fallback poll for queued commands when SSE is disconnected. */
+async function pollPendingCommands(): Promise<void> {
+  const { deviceId } = useConnect.getState();
+  try {
+    const res = await apiFetch(`/connect/commands?deviceId=${encodeURIComponent(deviceId)}`);
+    if (!res.ok) return;
+    const cmds = (await res.json()) as RemoteCommand[];
+    if (Array.isArray(cmds)) {
+      for (const cmd of cmds) {
+        if (cmd && typeof cmd.id === "string") handleCommand(cmd);
+      }
+    }
+  } catch {
+    /* ignore transient poll errors */
+  }
+}
+
 function handleCommand(cmd: RemoteCommand) {
   const { deviceId } = useConnect.getState();
   if (cmd.targetDeviceId !== deviceId) return;
@@ -251,11 +273,10 @@ function handleCommand(cmd: RemoteCommand) {
     case "transfer":
       if (cmd.tracks && cmd.tracks.length > 0) {
         const idx = Math.max(0, Math.min(cmd.index ?? 0, cmd.tracks.length - 1));
-        playTracks(cmd.tracks, idx);
-        if (typeof cmd.position === "number" && cmd.position > 1) {
-          const targetPos = cmd.position;
-          setTimeout(() => seek(targetPos), 650);
-        }
+        loadTransferredTracks(cmd.tracks, idx, {
+          autoPlay: cmd.autoPlay !== false,
+          position: typeof cmd.position === "number" && isFinite(cmd.position) && cmd.position > 1 ? cmd.position : undefined,
+        });
         useStore.getState().toastMsg("Playback transferred here");
       }
       break;
@@ -378,10 +399,15 @@ export function startConnect() {
 
   void pushConnectState();
   void fetchConnectDevices().catch(() => {});
+  void pollPendingCommands();
   openEventStream();
 
   heartbeatTimer = setInterval(() => {
-    if (running) void pushConnectState();
+    if (!running) return;
+    void pushConnectState();
+    if (!useConnect.getState().connected) {
+      void pollPendingCommands();
+    }
   }, HEARTBEAT_MS);
 
   let prevPlaying = useStore.getState().playing;

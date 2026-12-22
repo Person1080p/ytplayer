@@ -124,8 +124,20 @@ struct PlaybackPage: View {
             }
             .tint(Theme.accent)
             SettingsGroup("Audio · this device", footer: qualityText(d),
-                          info: "Automatic adjusts to your connection. High is the original quality (YouTube ~130 kbps, Plex file as-is). Normal is about 96 kbps (YouTube ~66 kbps). Low is about 50–64 kbps, for very slow connections.") {
-                Picker("Quality", selection: Binding(get: { d.quality }, set: { v in model.updateDevice { $0.quality = v } })) {
+                          info: "Automatic adjusts to your connection. High is the original quality (YouTube ~130 kbps, Plex file as-is). Normal is about 96 kbps (YouTube ~66 kbps). Low is about 48–64 kbps, for very slow connections.") {
+                Picker("Wi-Fi quality", selection: Binding(
+                    get: { d.wifiQuality },
+                    set: { v in model.updateDevice { $0.wifiQuality = v; $0.quality = v } }
+                )) {
+                    Text("Automatic").tag(QualityPref.auto)
+                    Text("High").tag(QualityPref.high)
+                    Text("Normal").tag(QualityPref.normal)
+                    Text("Low").tag(QualityPref.low)
+                }
+                Picker("Cellular quality", selection: Binding(
+                    get: { d.cellularQuality },
+                    set: { v in model.updateDevice { $0.cellularQuality = v } }
+                )) {
                     Text("Automatic").tag(QualityPref.auto)
                     Text("High").tag(QualityPref.high)
                     Text("Normal").tag(QualityPref.normal)
@@ -170,7 +182,7 @@ struct PlaybackPage: View {
         if let k = snap.netKbps {
             s += "Connection: about \(k >= 1000 ? String(format: "%.1f Mbps", Double(k) / 1000) : "\(k) kbps"). "
         } else { s += "The connection is measured as songs load. " }
-        if d.quality == .auto {
+        if d.wifiQuality == .auto || d.cellularQuality == .auto {
             // iOS keeps the playing song as it is (as the web does on iPhone); the next songs get the lower quality.
             if let b = snap.qualityBudget { s += "New songs are limited to about \(b) kbps." }
             else { s += "Streaming at full quality." }

@@ -495,4 +495,422 @@ a.btn { text-decoration: none; }
   .np-controls .icon-btn.play.big { width: 60px; height: 60px; }
   .np-volume { display: none; }
   .np-radio { margin-top: 0; justify-self: center; width: auto !important; }
+  .np-utility-row { margin: 4px 0; gap: 6px; }
+  .np-lyrics-panel { height: var(--np-art) !important; }
+}
+
+/* ============================================================================================
+   PARITY UI — Quick Picks, Now Playing, Lyrics, EQ/Sheets, Library, Playlists, Settings
+   ============================================================================================ */
+
+/* ---- Skeleton shimmer ---- */
+@keyframes ytp-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+.ytp-skel {
+  background: linear-gradient(90deg, var(--bg-2) 25%, var(--bg-3) 50%, var(--bg-2) 75%);
+  background-size: 200% 100%;
+  animation: ytp-shimmer 1.4s ease-in-out infinite;
+  border-radius: 8px;
+}
+
+/* ---- Compact multi-row Quick Picks shelf ---- */
+.shelf-grid-rows,
+.shelf-song-grid {
+  display: flex;
+  gap: 14px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
+  padding-bottom: 6px;
+  scrollbar-width: thin;
+}
+.shelf-col,
+.shelf-song-col {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 0 0 min(310px, 84vw);
+  scroll-snap-align: start;
+}
+.shelf-song-row {
+  min-height: 54px;
+  padding: 4px 2px;
+  border-radius: 10px;
+}
+.shelf-song-row:hover { background: var(--bg-2); }
+
+/* ---- Track downloaded indicator ---- */
+.track-downloaded {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ok);
+  flex-shrink: 0;
+}
+
+/* ---- Now Playing: Audio/Video toggle, Video overlay, Lyrics, Utility strip ---- */
+.np-mode-toggle {
+  margin-bottom: 6px;
+}
+.np-video-wrap {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: 14px;
+  overflow: hidden;
+  background: #000;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+}
+.np-video-wrap video {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.np-video-fit-btn {
+  position: absolute;
+  bottom: 10px;
+  right: 10px;
+  background: rgba(15, 15, 18, 0.78);
+  color: var(--text);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(8px);
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.np-video-error {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px;
+  text-align: center;
+  background: rgba(15, 15, 18, 0.85);
+}
+
+.np-lyrics-panel {
+  border-radius: 14px;
+  background: rgba(15, 15, 18, 0.72);
+  border: 1px solid var(--line);
+  backdrop-filter: blur(16px);
+}
+.np-lyrics-scroll {
+  scrollbar-width: thin;
+}
+.lyric-line {
+  width: 100%;
+  text-align: left;
+  border-radius: 6px;
+  transition: opacity 0.18s, color 0.18s, transform 0.18s;
+}
+.lyric-line:hover { opacity: 1 !important; color: var(--text); }
+.lyric-line.active { color: var(--text); font-weight: 700; opacity: 1; }
+.np-lyrics-preview {
+  max-width: 100%;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  transition: background 0.15s, color 0.15s;
+}
+.np-lyrics-preview:hover { background: rgba(255, 255, 255, 0.12) !important; color: var(--text) !important; }
+
+.repeat-btn.on { color: var(--accent); }
+.seek-remaining-toggle {
+  cursor: pointer;
+  padding: 0 2px;
+  border-radius: 4px;
+  transition: color 0.12s;
+}
+.seek-remaining-toggle:hover { color: var(--text); }
+
+.np-utility-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  max-width: 520px;
+  margin: 4px 0 12px;
+}
+.np-util-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+.np-util-btn:hover { background: rgba(255, 255, 255, 0.13); color: var(--text); }
+.np-util-btn.on {
+  background: rgba(255, 77, 109, 0.16);
+  border-color: rgba(255, 77, 109, 0.45);
+  color: var(--accent);
+}
+
+/* ---- Player Sheets (EQ, Sleep Timer, Connect, Track Info, Artwork Picker, Lyrics Card) ---- */
+.sheet-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 6px 10px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 12px;
+}
+.fx-section {
+  background: var(--bg-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  margin-bottom: 12px;
+}
+.fx-presets,
+.sleep-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.eq-bands {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 6px;
+  align-items: center;
+}
+.eq-band {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+.sleep-active-banner {
+  background: rgba(255, 77, 109, 0.12);
+  border: 1px solid rgba(255, 77, 109, 0.35);
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+}
+.connect-self-card,
+.connect-device-card {
+  background: var(--bg-3);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px;
+  margin-bottom: 10px;
+}
+.artwork-results-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(116px, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+.lyrics-card-preview {
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+.lyrics-share-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 220px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.playlist-dup-confirm {
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin: 8px 4px 12px;
+}
+
+/* ---- Library: Tabs, Sort, Multi-Select Bulk Bar, Artists/Albums ---- */
+.library-tabs-bar {
+  margin: 4px 0 14px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+.sort-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.bulk-check {
+  width: 18px;
+  height: 18px;
+  margin: 0 4px 0 6px;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.bulk-bar {
+  position: sticky;
+  bottom: calc(var(--bar-h) + 12px);
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 16px;
+  padding: 12px 16px;
+  border-radius: 14px;
+  background: rgba(23, 23, 28, 0.94);
+  border: 1px solid rgba(255, 77, 109, 0.45);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+}
+.bulk-count {
+  font-size: 14px;
+  color: var(--accent);
+}
+.library-group-card {
+  padding: 0;
+}
+.library-detail {
+  margin-top: 8px;
+}
+
+/* ---- Playlists: Pinned, Folders, Edit Modal, Duplicate Banner ---- */
+.pinned-section {
+  margin-bottom: 22px;
+}
+.playlist-folders {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  margin-top: 16px;
+}
+.folder-section {
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  margin-top: 14px;
+}
+.folder-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.folder-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  color: var(--text);
+}
+.folder-section .grid {
+  margin-top: 12px;
+}
+.playlist-desc {
+  color: var(--muted);
+  font-size: 14px;
+  margin: 4px 0 6px;
+  max-width: 620px;
+  white-space: pre-line;
+}
+.dup-banner {
+  border-color: rgba(245, 158, 11, 0.4);
+  background: rgba(245, 158, 11, 0.1);
+  color: var(--text);
+}
+.edit-playlist-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 0 6px;
+}
+
+/* ---- Settings: Quick Actions, Multi-Target Scrobbling, Filters ---- */
+.quick-actions-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.quick-action-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--bg-3);
+  border: 1px solid var(--line);
+  text-align: left;
+  transition: border-color 0.15s, background 0.15s;
+}
+.quick-action-btn:hover {
+  border-color: var(--accent);
+  background: rgba(255, 77, 109, 0.08);
+}
+
+.scrobble-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 10px;
+}
+.scrobble-card {
+  background: var(--bg-3);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.scrobble-controls {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+.scrobble-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+}
+
+.filter-group {
+  margin-top: 10px;
+}
+.filter-list {
+  list-style: none;
+  padding: 0;
+  margin: 4px 0 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.filter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: var(--bg-3);
+  border-radius: 8px;
+}
+
+@media (max-width: 760px) {
+  .bulk-bar {
+    bottom: calc(var(--bar-h) + var(--nav-h) + var(--safe-b) + 10px);
+    padding: 10px 12px;
+  }
+  .np-utility-row { gap: 6px; }
+  .np-util-btn { padding: 5px 10px; font-size: 12px; }
+  .eq-bands { gap: 2px; }
 }

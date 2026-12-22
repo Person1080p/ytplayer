@@ -51,6 +51,10 @@ pub struct ResolvedStream {
     pub thumbnail: Option<String>,
     /// Audio bitrate in kbps, when yt-dlp reports it.
     pub kbps: Option<u32>,
+    /// Audio codec reported by yt-dlp (e.g. "mp4a.40.2", "opus").
+    pub acodec: Option<String>,
+    /// Track loudness in dB (relative to -14 LUFS) when reported by YouTube / yt-dlp.
+    pub loudness_db: Option<f64>,
     /// A livestream: `url` is an HLS playlist (YouTube offers live audio only that way), not a file.
     pub live: bool,
 }
@@ -225,6 +229,91 @@ impl YtDlp {
         self.cache.lock().await.retain(|k, _| !k.starts_with(&prefix));
     }
 
+    /// Return a non-expired cached audio resolve for `video_id`, without invoking yt-dlp.
+    pub async fn peek_cached(&self, video_id: &str) -> Option<ResolvedStream> {
+        let prefix = format!("{video_id}|");
+        let cache = self.cache.lock().await;
+        cache
+            .iter()
+            .find(|(k, (_, at))| k.starts_with(&prefix) && !k.ends_with("|video") && at.elapsed() < URL_TTL)
+            .map(|(_, (s, _))| s.clone())
+    }
+
+    /// Resolve a direct MP4/H.264 video stream (<= 720p) for `<video>` playback.
+    pub async fn resolve_video(&self, video_id: &str) -> anyhow::Result<ResolvedStream> {
+        const VIDEO_FMT: &str = "bestvideo[ext=mp4][height<=720]/best[ext=mp4][height<=720]/best[height<=720]";
+        let key = format!("{video_id}|video");
+        let (_flight, _) = crate::services::cache::Flight::join(&format!("ytdlp:{key}")).await;
+        if let Some((s, at)) = self.cache.lock().await.get(&key) {
+            if at.elapsed() < URL_TTL {
+                return Ok(s.clone());
+            }
+        }
+        let bin = self.binary().await?;
+        let timer = crate::services::ytlog::start("ytdlp", "resolve-video", video_id);
+        let run = |clients: Option<&str>| {
+            let mut cmd = Command::new(&bin);
+            cmd.args(["-f", VIDEO_FMT, "-j", "--no-playlist", "--no-warnings", "--no-progress"]);
+            if let Some(c) = clients {
+                cmd.arg("--extractor-args").arg(format!("youtube:player_client={c}"));
+            }
+            cmd.arg(watch_url(video_id)).stdin(Stdio::null()).kill_on_drop(true);
+            async move {
+                tokio::time::timeout(RESOLVE_TIMEOUT, cmd.output())
+                    .await
+                    .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "yt-dlp took too long")))
+            }
+        };
+        let mut out = run(self.clients.as_deref()).await;
+        if self.clients.is_some() && out.as_ref().is_ok_and(|o| !o.status.success()) {
+            out = run(None).await;
+        }
+        let out = match out {
+            Ok(o) => o,
+            Err(e) => {
+                timer.done("error", None, 1, Some(e.to_string()));
+                return Err(anyhow::Error::new(e).context("running yt-dlp"));
+            }
+        };
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            timer.done("error", None, 1, Some(err.chars().take(200).collect()));
+            bail!("yt-dlp video failed: {err}");
+        }
+        timer.done("ok", None, 1, None);
+        let v: Value = serde_json::from_slice(&out.stdout).context("parsing yt-dlp video json")?;
+        let url = v["url"].as_str().context("yt-dlp returned no video url")?.to_string();
+        let ext = v["ext"].as_str().unwrap_or("mp4");
+        let mime = match ext {
+            "mp4" => "video/mp4",
+            "webm" => "video/webm",
+            _ => "video/mp4",
+        }
+        .to_string();
+        let headers = v["http_headers"]
+            .as_object()
+            .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
+            .unwrap_or_default();
+        let s = |k: &str| v[k].as_str().map(String::from);
+        let resolved = ResolvedStream {
+            url,
+            mime,
+            content_length: v["filesize"].as_u64().or_else(|| v["filesize_approx"].as_u64()),
+            headers,
+            title: s("track").or_else(|| s("title")),
+            artist: s("artist").or_else(|| s("uploader").map(|u| u.trim_end_matches(" - Topic").to_string())),
+            album: s("album"),
+            duration: v["duration"].as_f64().map(|d| d.round() as u32),
+            thumbnail: s("thumbnail"),
+            kbps: v["tbr"].as_f64().or_else(|| v["vbr"].as_f64()).map(|k| k.round() as u32),
+            acodec: v["acodec"].as_str().filter(|s| *s != "none").map(String::from),
+            loudness_db: extract_loudness(&v),
+            live: v["is_live"].as_bool() == Some(true) || v["protocol"].as_str().is_some_and(|p| p.starts_with("m3u8")),
+        };
+        self.cache.lock().await.insert(key, (resolved.clone(), Instant::now()));
+        Ok(resolved)
+    }
+
     /// Resolve the direct audio URL (cached for a few hours; googlevideo URLs expire after ~6h).
     pub async fn resolve(&self, video_id: &str, level: AudioLevel, opus: bool) -> anyhow::Result<ResolvedStream> {
         let format = level.format(opus);
@@ -302,6 +391,8 @@ impl YtDlp {
             duration: v["duration"].as_f64().map(|d| d.round() as u32),
             thumbnail: s("thumbnail"),
             kbps: v["abr"].as_f64().or_else(|| v["tbr"].as_f64()).map(|k| k.round() as u32),
+            acodec: v["acodec"].as_str().filter(|s| *s != "none").map(String::from),
+            loudness_db: extract_loudness(&v),
             live: v["is_live"].as_bool() == Some(true) || v["protocol"].as_str().is_some_and(|p| p.starts_with("m3u8")),
         };
         self.cache.lock().await.insert(key, (resolved.clone(), Instant::now()));
@@ -392,6 +483,15 @@ pub fn parse_netscape_cookies(text: &str) -> Vec<BrowserCookie> {
             (f.len() >= 7).then(|| BrowserCookie { domain: f[0].to_string(), name: f[5].to_string(), value: f[6].to_string() })
         })
         .collect()
+}
+
+fn extract_loudness(v: &Value) -> Option<f64> {
+    v["loudness"]
+        .as_f64()
+        .or_else(|| v["loudnessDb"].as_f64())
+        .or_else(|| v["loudness_db"].as_f64())
+        .or_else(|| v["audio_loudness"].as_f64())
+        .filter(|x| x.is_finite())
 }
 
 fn watch_url(video_id: &str) -> String {

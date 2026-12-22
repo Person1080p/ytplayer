@@ -58,22 +58,40 @@ struct SpotifyPlaylistView: View {
         }
     }
 
+    /// Backfills live artwork discovered during playback (in `player.queue.items`) into Spotify tracks lacking thumbnails.
+    private func displayedTracks(for p: SpotifyPlaylist) -> [Track] {
+        var liveArt: [String: String] = [:]
+        for item in player.queue.items {
+            if let thumb = item.track.thumbnail, !thumb.isEmpty {
+                liveArt[item.track.videoId] = thumb
+            }
+        }
+        guard !liveArt.isEmpty else { return p.tracks }
+        return p.tracks.map { t in
+            guard (t.thumbnail == nil || t.thumbnail?.isEmpty == true), let art = liveArt[t.videoId] else { return t }
+            var copy = t
+            copy.thumbnail = art
+            return copy
+        }
+    }
+
     @ViewBuilder private func content(_ p: SpotifyPlaylist) -> some View {
+        let tracks = displayedTracks(for: p)
         HStack(spacing: 14) {
-            CoverView(src: p.thumbnail ?? p.tracks.first?.thumbnail, size: 120, radius: 8)
+            CoverView(src: p.thumbnail ?? tracks.first?.thumbnail, size: 120, radius: 8)
             VStack(alignment: .leading, spacing: 6) {
                 Text(p.name).font(.ytp(22, .bold)).foregroundStyle(Theme.text).lineLimit(3)
-                MutedText("Spotify · \(p.owner ?? "Spotify") · \(p.tracks.count) songs · synced \(Format.ago(p.syncedAt, now: Int(Date().timeIntervalSince1970)))")
+                MutedText("Spotify · \(p.owner ?? "Spotify") · \(tracks.count) songs · synced \(Format.ago(p.syncedAt, now: Int(Date().timeIntervalSince1970)))")
             }
         }.padding(.top, 8)
         if let note = p.note, !note.isEmpty { Notice(note) }
         FlowRow {
-            PlayActions(tracks: p.tracks)
+            PlayActions(tracks: tracks)
         }
         if chosic { chosicBox }
-        if p.tracks.isEmpty && !loading { MutedText("This playlist is empty on Spotify.", size: 14) }
-        ForEach(Array(p.tracks.enumerated()), id: \.offset) { i, t in
-            TrackRow(track: t) { Task { await player.play(tracks: p.tracks, startingAt: i) } }
+        if tracks.isEmpty && !loading { MutedText("This playlist is empty on Spotify.", size: 14) }
+        ForEach(Array(tracks.enumerated()), id: \.offset) { i, t in
+            TrackRow(track: t) { Task { await player.play(tracks: tracks, startingAt: i) } }
         }
     }
 
@@ -106,7 +124,6 @@ struct SpotifyPlaylistView: View {
             model.showToast("Playlist link copied")
             chosic = true
             model.safariURL = URL(string: "https://www.chosic.com/spotify-playlist-exporter/")
-            return
         }
         syncing = true
         Task { await load(refresh: true); syncing = false }

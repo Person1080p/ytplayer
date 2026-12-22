@@ -94,25 +94,29 @@ struct OutputRouteButton: View {
 
 /// "Playing on Living Room" under the Now Playing caption, when the audio isn't on the phone's speaker.
 struct NowPlayingRouteCaption: View {
+    var showTitle = true
     @Environment(PlayerEngine.self) private var player
 
     var body: some View {
         let cast = player.cast
         let route = AudioRouteMonitor.shared
-        VStack(spacing: 2) {
-            Caption("Now playing")
-            if let name = cast.isCasting || cast.isConnecting ? cast.deviceName : route.externalName {
-                HStack(spacing: 4) {
-                    Image(systemName: cast.isCasting || cast.isConnecting ? "tv" : route.isAirPlay ? "airplayaudio" : "headphones")
-                    Text(cast.isConnecting ? "Connecting to \(name)…" : name).lineLimit(1)
+        let name = cast.isCasting || cast.isConnecting ? cast.deviceName : route.externalName
+        if showTitle || name != nil {
+            VStack(spacing: 2) {
+                if showTitle { Caption("Now playing") }
+                if let name {
+                    HStack(spacing: 4) {
+                        Image(systemName: cast.isCasting || cast.isConnecting ? "tv" : route.isAirPlay ? "airplayaudio" : "headphones")
+                        Text(cast.isConnecting ? "Connecting to \(name)…" : name).lineLimit(1)
+                    }
+                    .font(.ytp(11, .semibold))
+                    .foregroundStyle(Theme.accent)
+                    .transition(.opacity)
+                    .accessibilityLabel("Playing on \(name)")
                 }
-                .font(.ytp(11, .semibold))
-                .foregroundStyle(Theme.accent)
-                .transition(.opacity)
-                .accessibilityLabel("Playing on \(name)")
             }
+            .animation(Motion.fade, value: cast.deviceName ?? route.externalName)
         }
-        .animation(Motion.fade, value: cast.deviceName ?? route.externalName)
     }
 }
 

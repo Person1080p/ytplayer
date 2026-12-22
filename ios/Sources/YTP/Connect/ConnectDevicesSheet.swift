@@ -10,6 +10,7 @@ struct ConnectDevicesSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var connect = RemoteConnectService.shared
+    @State private var scrubbingPositions: [String: Double] = [:]
 
     var body: some View {
         NavigationStack {
@@ -212,6 +213,35 @@ struct ConnectDevicesSheet: View {
                     Text(Format.time(device.position))
                         .font(.ytp(11).monospacedDigit())
                         .foregroundStyle(Theme.muted)
+                }
+            }
+
+            if device.duration > 0 {
+                let pos = scrubbingPositions[device.deviceId] ?? device.position
+                let dur = max(1, device.duration)
+                HStack(spacing: 8) {
+                    Text(Format.time(pos))
+                        .font(.ytp(11).monospacedDigit())
+                        .foregroundStyle(Theme.muted)
+                        .frame(width: 38, alignment: .trailing)
+                    Slider(
+                        value: Binding(
+                            get: { min(max(0, pos), dur) },
+                            set: { scrubbingPositions[device.deviceId] = $0 }
+                        ),
+                        in: 0...dur,
+                        onEditingChanged: { editing in
+                            if !editing, let target = scrubbingPositions.removeValue(forKey: device.deviceId) {
+                                Task { _ = await connect.sendCommand(to: device.deviceId, command: "seek", position: target) }
+                            }
+                        }
+                    )
+                    .tint(Theme.accent)
+                    .accessibilityLabel("Seek on \(device.name)")
+                    Text(Format.time(dur))
+                        .font(.ytp(11).monospacedDigit())
+                        .foregroundStyle(Theme.muted)
+                        .frame(width: 38, alignment: .leading)
                 }
             }
 
