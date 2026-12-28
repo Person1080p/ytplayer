@@ -41,6 +41,7 @@ final class PreparedItem {
     /// (the 2x bug), the real length is reported instead and the item is made to end there (`forwardPlaybackEndTime`),
     /// so the seek bar, Now Playing, crossfade and the gapless advance all follow the real end.
     func checkedDuration() -> Double? {
+        if source.isLive { return nil }
         let d = item.duration.seconds
         guard d.isFinite, d > 0 else { return nil }
         guard let real = realDuration, real > 1, d > real * 1.5 else { return d }
@@ -77,6 +78,7 @@ final class PreparedItem {
 
     /// Played to the (checked) end.
     var isAtEnd: Bool {
+        if source.isLive { return false }
         guard let d = checkedDuration() else { return false }
         let t = item.currentTime().seconds
         return t.isFinite && t >= d - 0.05
@@ -151,8 +153,9 @@ final class ItemFactory {
             return prepared(AVURLAsset(url: stream.url, options: options), source: source, track: track, uid: uid,
                             cacheVideoId: nil, stream: nil)
         case .youtube(let r):
-            if r.isLive, let hls = r.hlsManifestURL {
-                return prepared(AVURLAsset(url: hls), source: source, track: track, uid: uid, cacheVideoId: nil, stream: nil)
+            if let hls = r.hlsManifestURL {
+                let options: [String: Any] = r.headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": r.headers]
+                return prepared(AVURLAsset(url: hls, options: options), source: source, track: track, uid: uid, cacheVideoId: nil, stream: nil)
             }
             return try await youtubeItem(r, source: source, track: track, uid: uid, budget: budget, downloadFirst: downloadFirst)
         }

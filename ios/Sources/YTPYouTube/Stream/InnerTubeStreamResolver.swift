@@ -97,7 +97,7 @@ public final class InnerTubeStreamResolver: YouTubeStreamResolver, Sendable {
             }
             switch PlayabilityClassifier.classify(v) {
             case .ok:
-                if let live = try await liveResult(v, client: client, videoId: videoId) {
+                if let live = try await liveResult(v, client: client, videoId: videoId, level: level, allowHEAAC: allowHEAAC) {
                     await gate.succeeded()
                     return live
                 }
@@ -237,24 +237,79 @@ public final class InnerTubeStreamResolver: YouTubeStreamResolver, Sendable {
                              initRange: f.initRange, indexRange: f.indexRange, loudnessDb: f.loudnessDb)
     }
 
-    /// Livestreams play the HLS manifest (AVPlayer plays it directly). When the client gave none, the IOS client
-    /// (which still returns `hlsManifestUrl` for lives) is asked once.
-    func liveResult(_ v: JSONValue, client: PlayerClient, videoId: String) async throws -> ResolvedAudio? {
+    /// Livestreams play the HLS manifest (AVPlayer plays it directly). If the current client omitted `hlsManifestUrl`,
+    /// try the remaining HLS-capable clients in order. When YouTube returns a master variant playlist, prefer its
+    /// audio-only media playlist (itag 234 AAC-LC / 233 HE-AAC) so playback doesn't pull video bandwidth.
+    func liveResult(_ v: JSONValue, client: PlayerClient, videoId: String, level: AudioLevel = .high,
+                    allowHEAAC: Bool = false) async throws -> ResolvedAudio? {
         guard v.at("videoDetails", "isLive")?.boolValue == true else { return nil }
         var response = v
         var used = client
-        if response.at("streamingData", "hlsManifestUrl")?.stringValue == nil, client.kind != .ios {
-            response = try await player(.ios, videoId: videoId)
-            used = .ios
+        if response.at("streamingData", "hlsManifestUrl")?.stringValue == nil {
+            let candidates: [PlayerClient] = [.iosProducer, .visionOS, .androidVR, .ios]
+            for alt in candidates where alt.kind != client.kind {
+                try Task.checkCancellation()
+                guard let candidate = try? await player(alt, videoId: videoId) else { continue }
+                if candidate.at("streamingData", "hlsManifestUrl")?.stringValue != nil {
+                    response = candidate
+                    used = alt
+                    break
+                }
+            }
         }
-        guard let s = response.at("streamingData", "hlsManifestUrl")?.stringValue, let url = URL(string: s) else {
+        guard let s = response.at("streamingData", "hlsManifestUrl")?.stringValue, let masterURL = URL(string: s) else {
             throw YTPError.unavailable("YouTube didn't return this livestream's audio")
         }
+        let preferLow = level != .high && allowHEAAC
+        let picked = await resolveAudioHLSPlaylist(masterURL: masterURL, headers: used.cdnHeaders, preferLow: preferLow)
+        let playURL = picked?.url ?? masterURL
         let d = Self.details(response)
         let expires = response.at("streamingData", "expiresInSeconds")?.doubleValue
-            .map { clock.now().addingTimeInterval($0 - 300) } ?? Self.expiry(of: url, now: clock.now())
-        return ResolvedAudio(videoId: videoId, url: url, itag: 0, mime: "application/vnd.apple.mpegurl", headers: used.cdnHeaders,
-                             expiresAt: expires, client: used.kind, isLive: true, hlsManifestURL: url,
+            .map { clock.now().addingTimeInterval($0 - 300) } ?? Self.expiry(of: masterURL, now: clock.now())
+        return ResolvedAudio(videoId: videoId, url: playURL, itag: picked?.itag ?? 0, mime: "application/vnd.apple.mpegurl",
+                             kbps: picked?.kbps, headers: used.cdnHeaders,
+                             expiresAt: expires, client: used.kind, isLive: true, hlsManifestURL: playURL,
                              title: d.title, artist: d.artist, thumbnail: d.thumbnail)
+    }
+
+    private func resolveAudioHLSPlaylist(masterURL: URL, headers: [String: String], preferLow: Bool) async -> (url: URL, itag: Int, kbps: Int)? {
+        guard let resp = try? await http.send(HTTPRequest(url: masterURL, headers: headers, timeout: 10)),
+              resp.isSuccess else { return nil }
+        return Self.pickAudioHLSPlaylist(from: resp.text, preferLow: preferLow)
+    }
+
+    /// Extracts the audio-only HLS media playlist (`GROUP-ID="234"` 128k AAC-LC or `"233"` 48k HE-AAC) from a YouTube
+    /// master `hls_variant` manifest. Returns nil if `manifest` isn't a master HLS playlist with separate audio media.
+    public static func pickAudioHLSPlaylist(from manifest: String, preferLow: Bool = false) -> (url: URL, itag: Int, kbps: Int)? {
+        guard manifest.hasPrefix("#EXTM3U") else { return nil }
+        var byGroup: [String: URL] = [:]
+        var fallback: URL?
+        for rawLine in manifest.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("#EXT-X-MEDIA:"), line.contains("TYPE=AUDIO") else { continue }
+            guard let uri = hlsAttribute("URI", in: line), let url = URL(string: uri) else { continue }
+            if fallback == nil { fallback = url }
+            if let group = hlsAttribute("GROUP-ID", in: line) {
+                byGroup[group] = url
+            }
+        }
+        let order: [(group: String, itag: Int, kbps: Int)] = preferLow
+            ? [("233", 233, 48), ("234", 234, 128)]
+            : [("234", 234, 128), ("233", 233, 48)]
+        for entry in order {
+            if let url = byGroup[entry.group] {
+                return (url, entry.itag, entry.kbps)
+            }
+        }
+        if let fallback { return (fallback, 0, 128) }
+        return nil
+    }
+
+    private static func hlsAttribute(_ name: String, in line: String) -> String? {
+        let needle = "\(name)=\""
+        guard let range = line.range(of: needle) else { return nil }
+        let rest = line[range.upperBound...]
+        guard let end = rest.firstIndex(of: "\"") else { return nil }
+        return String(rest[..<end])
     }
 }

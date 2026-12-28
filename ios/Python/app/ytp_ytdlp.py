@@ -22,7 +22,7 @@ _log = []
 # ios_producer serves full progressive itag 139/140 byte ranges without PO-token 403s;
 # visionos started returning HTTP 403 on full-file ranges (Dec 2026) and is kept as fallback.
 DEFAULT_CLIENTS = ['ios_producer', 'visionos']
-DEFAULT_FORMAT = 'bestaudio[ext=m4a]/140/141'
+DEFAULT_FORMAT = 'bestaudio[ext=m4a]/140/141/234/233/18/bestaudio/best'
 
 
 class _Logger:
@@ -196,23 +196,33 @@ def _result(video_id, info):
     url = f.get('url')
     if not url:
         raise ValueError('yt-dlp returned no direct URL')
-    itag = f.get('format_id') or ''
-    acodec = f.get('acodec') or 'mp4a.40.2'
+    itag_str = str(f.get('format_id') or '')
+    itag_num = int(itag_str.split('-')[0]) if itag_str.split('-')[0].isdigit() else 0
+    is_live = bool(info.get('is_live') or info.get('live_status') == 'is_live')
+    proto = (f.get('protocol') or '').lower()
+    is_hls = bool(is_live or proto.startswith('m3u8'))
+    acodec = f.get('acodec')
+    if not acodec or acodec == 'none':
+        acodec = 'mp4a.40.5' if itag_num == 233 else 'mp4a.40.2'
+    abr = f.get('abr') or f.get('tbr')
+    if abr is None and itag_num in (233, 234):
+        abr = 48 if itag_num == 233 else 128
     ext = f.get('ext') or 'm4a'
-    mime = f'audio/{"mp4" if ext in ("m4a", "mp4") else ext}; codecs="{acodec}"'
+    mime = 'application/vnd.apple.mpegurl' if is_hls else f'audio/{"mp4" if ext in ("m4a", "mp4") else ext}; codecs="{acodec}"'
     headers = {k: v for k, v in (f.get('http_headers') or {}).items() if k.lower() in ('user-agent', 'origin', 'referer')}
     return {
         'ok': True,
         'video_id': video_id,
         'url': url,
-        'itag': int(itag.split('-')[0]) if itag.split('-')[0].isdigit() else 0,
+        'itag': itag_num,
         'mime': mime,
-        'abr': f.get('abr') or f.get('tbr'),
-        'filesize': f.get('filesize'),
-        'duration': info.get('duration'),
+        'abr': abr,
+        'filesize': None if is_live else f.get('filesize'),
+        'duration': None if is_live else info.get('duration'),
         'headers': headers,
         'client': _pick_client(f, info),
-        'is_live': bool(info.get('is_live')),
+        'is_live': is_live,
+        'is_hls': is_hls,
         'title': info.get('track') or info.get('title'),
         'artist': info.get('artist') or (info.get('artists') or [None])[0] or info.get('uploader'),
         'album': info.get('album'),
@@ -231,12 +241,17 @@ def _classify(msg):
         return 'login'
     if 'sign in' in m or 'login required' in m or 'members-only' in m or 'join this channel' in m:
         return 'login'
-    if ('video unavailable' in m or 'private video' in m or 'has been removed' in m or 'not available' in m
+    if 'requested format is not available' in m or 'no video formats' in m:
+        return 'formats'
+    if ('live event will begin' in m or 'premieres in' in m
+            or 'this live stream recording is not available' in m or 'is offline' in m):
+        return 'not_live'
+    if ('video unavailable' in m or 'private video' in m or 'has been removed' in m
+            or 'this video is not available' in m or 'not available in your country' in m
+            or 'uploader has not made this video available' in m
             or 'terminated' in m or 'copyright' in m or 'no longer available' in m or 'is unavailable' in m
             or 'incomplete youtube id' in m):
         return 'gone'
-    if 'requested format is not available' in m or 'no video formats' in m:
-        return 'formats'
     if ('timed out' in m or 'urlopen error' in m or 'connection' in m or 'network is unreachable' in m
             or 'name or service not known' in m or 'nodename nor servname' in m or 'temporary failure' in m):
         return 'network'
@@ -283,7 +298,7 @@ def resolve(video_id, options_json='{}'):
             fast_kind = _classify(fast_msg)
             # Terminal errors won't succeed on a slower full extract; only retry full mode for missing formats,
             # livestreams (HLS skipped in fast mode), or extractor quirks.
-            if fast_kind in ('gone', 'rate', 'bot', 'login', 'network', 'ssl'):
+            if fast_kind in ('gone', 'not_live', 'rate', 'bot', 'login', 'network', 'ssl'):
                 raise
             if _ydl_full is None:
                 _ydl_full = _new_ydl(fast=False)

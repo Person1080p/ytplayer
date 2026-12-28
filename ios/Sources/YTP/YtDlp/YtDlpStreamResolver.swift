@@ -61,8 +61,11 @@ final class YtDlpStreamResolver: YouTubeStreamResolver, Sendable {
 
     static func format(for level: AudioLevel, allowHEAAC: Bool) -> String {
         switch level {
-        case .high: return "bestaudio[ext=m4a]/140/141/18"
-        case .medium, .low: return allowHEAAC ? "139/140/bestaudio[ext=m4a]/18" : "140/bestaudio[ext=m4a]/139/18"
+        case .high: return "bestaudio[ext=m4a]/140/141/234/233/18/bestaudio/best"
+        case .medium, .low:
+            return allowHEAAC
+                ? "139/140/bestaudio[ext=m4a]/233/234/18/bestaudio/best"
+                : "140/bestaudio[ext=m4a]/234/233/139/18/bestaudio/best"
         }
     }
 
@@ -88,14 +91,15 @@ final class YtDlpStreamResolver: YouTubeStreamResolver, Sendable {
             if let str = value.stringValue { headers[k] = str }
         }
         let isLive = v["is_live"]?.boolValue ?? false
-        let filesize = v["filesize"]?.doubleValue.map { Int64($0) }
+        let isHLS = isLive || (v["is_hls"]?.boolValue ?? false) || url.pathExtension.lowercased() == "m3u8"
+        let filesize = isHLS ? nil : v["filesize"]?.doubleValue.map { Int64($0) }
         return ResolvedAudio(
             videoId: videoId, url: url, itag: v["itag"]?.intValue ?? 0,
-            mime: isLive ? "application/vnd.apple.mpegurl" : (v["mime"]?.stringValue ?? "audio/mp4"),
+            mime: isHLS ? "application/vnd.apple.mpegurl" : (v["mime"]?.stringValue ?? "audio/mp4"),
             kbps: v["abr"]?.doubleValue.map { Int($0.rounded()) }, contentLength: filesize,
-            durationSeconds: v["duration"]?.doubleValue, headers: headers,
+            durationSeconds: isLive ? nil : v["duration"]?.doubleValue, headers: headers,
             expiresAt: InnerTubeStreamResolver.expiry(of: url, now: now),
-            client: clientKind(v["client"]?.stringValue), isLive: isLive, hlsManifestURL: isLive ? url : nil,
+            client: clientKind(v["client"]?.stringValue), isLive: isLive, hlsManifestURL: isHLS ? url : nil,
             title: v["title"]?.stringValue, artist: v["artist"]?.stringValue, album: v["album"]?.stringValue,
             thumbnail: v["thumbnail"]?.stringValue)
     }
@@ -113,6 +117,9 @@ final class YtDlpStreamResolver: YouTubeStreamResolver, Sendable {
         }
         if kind == "bot" || kind == "rate" || PlayabilityClassifier.isRateLimited(message) {
             return .rateLimited(PlayabilityClassifier.rateLimitedMessage)
+        }
+        if kind == "formats" || kind == "not_live" {
+            return .unavailable(message)
         }
         if kind == "gone" || PlayabilityClassifier.isVideoGone(message) {
             return .videoGone(PlayabilityClassifier.videoGoneMessage)

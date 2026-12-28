@@ -312,6 +312,44 @@ private func status(_ s: String, _ reason: String) -> HTTPResponse {
         #expect(r.expiresAt == Date(timeIntervalSince1970: 1_700_050_000 - 300))
     }
 
+    @Test func livestreamExtractsAudioOnlyHLSVariant() async throws {
+        let env = Env()
+        env.settings.set(InnerTubeStreamResolver.visitorKey, "V")
+        let masterURL = "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1700050000/x/index.m3u8"
+        let audio233 = "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/233/index.m3u8"
+        let audio234 = "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/index.m3u8"
+        let manifest = """
+        #EXTM3U
+        #EXT-X-INDEPENDENT-SEGMENTS
+        #EXT-X-MEDIA:URI="\(audio233)",TYPE=AUDIO,GROUP-ID="233",NAME="Default",DEFAULT=YES
+        #EXT-X-MEDIA:URI="\(audio234)",TYPE=AUDIO,GROUP-ID="234",NAME="Default",DEFAULT=YES
+        #EXT-X-STREAM-INF:BANDWIDTH=507418,CODECS="avc1.4D4015,mp4a.40.2",AUDIO="234"
+        https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/229/index.m3u8
+        """
+        let t = RecordingTransport { r, _ in
+            if r.url.absoluteString == masterURL {
+                return HTTPResponse(status: 200, body: Data(manifest.utf8))
+            }
+            let name = bodyJSON(r).at("context", "client", "clientName")?.stringValue ?? ""
+            var v: [String: JSONValue] = ["playabilityStatus": ["status": "OK"], "videoDetails": ["title": "Miku Station", "isLive": true]]
+            if name == "VISIONOS" { v["streamingData"] = ["hlsManifestUrl": .string(masterURL)] }
+            return json(.object(v))
+        }
+        let r = try await resolver(t, env).resolve(videoId: "abcdefghijk", level: .high, options: .default)
+        #expect(r.isLive)
+        #expect(r.client == .visionOS)
+        #expect(r.itag == 234)
+        #expect(r.kbps == 128)
+        #expect(r.hlsManifestURL?.absoluteString == audio234)
+
+        // Low + HE-AAC prefers 233 (48 kbps).
+        let lowPicked = InnerTubeStreamResolver.pickAudioHLSPlaylist(from: manifest, preferLow: true)
+        #expect(lowPicked?.itag == 233)
+        #expect(lowPicked?.kbps == 48)
+        #expect(lowPicked?.url.absoluteString == audio233)
+        #expect(InnerTubeStreamResolver.pickAudioHLSPlaylist(from: "<html>not hls</html>") == nil)
+    }
+
     @Test func rejectsNonYouTubeIds() async {
         let res = resolver(RecordingTransport { _, _ in okPlayer() })
         await #expect(throws: YTPError.self) { try await res.resolve(videoId: "song_0123456789abcdef", level: .high, options: .default) }

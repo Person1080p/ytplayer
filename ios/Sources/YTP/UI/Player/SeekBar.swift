@@ -16,6 +16,7 @@ struct SeekBar: View {
     let buffered: [ClosedRange<Double>]
     var fill: Color = Theme.text
     var showTimes = true
+    var isLive = false
     /// Glass track (Now Playing): thicker, and the bar and thumb grow while dragging.
     var glass = false
     let onSeek: (Double) -> Void
@@ -28,7 +29,7 @@ struct SeekBar: View {
             GeometryReader { geo in
                 let shown = displayed
                 let w = max(1, geo.size.width)
-                let frac = duration > 0 ? min(1, max(0, shown / duration)) : 0
+                let frac = isLive ? 1.0 : (duration > 0 ? min(1, max(0, shown / duration)) : 0)
                 let pressed = drag != nil
                 let barH: CGFloat = glass ? (pressed ? 12 : 6) : (pressed ? 6 : 4)
                 let thumb: CGFloat = glass ? (pressed ? 24 : 14) : 14
@@ -42,11 +43,13 @@ struct SeekBar: View {
                                 .offset(x: s * w)
                         }
                     }
-                    Capsule().fill(fill).frame(width: frac * w, height: barH)
-                    Circle().fill(fill).frame(width: thumb, height: thumb)
-                        .shadow(color: .black.opacity(glass ? 0.3 : 0), radius: 4, y: 1)
-                        .scaleEffect(glass ? 1 : (pressed ? 1.1 : 0.85))
-                        .offset(x: min(max(0, frac * w - thumb / 2), w - thumb))
+                    Capsule().fill(isLive ? Theme.youtubeBadge : fill).frame(width: frac * w, height: barH)
+                    if !isLive {
+                        Circle().fill(fill).frame(width: thumb, height: thumb)
+                            .shadow(color: .black.opacity(glass ? 0.3 : 0), radius: 4, y: 1)
+                            .scaleEffect(glass ? 1 : (pressed ? 1.1 : 0.85))
+                            .offset(x: min(max(0, frac * w - thumb / 2), w - thumb))
+                    }
                     if let d = drag, duration > 0 {
                         Text(Format.time(d)).font(.ytp(12).monospacedDigit()).foregroundStyle(Theme.text)
                             .padding(.vertical, 3).padding(.horizontal, 8)
@@ -81,12 +84,19 @@ struct SeekBar: View {
                 HStack {
                     Text(PlaybackClock.elapsed(displayed, duration: duration))
                     Spacer()
-                    Text(PlaybackClock.trailing(position: displayed, duration: duration, showRemaining: showRemaining))
+                    if isLive {
+                        HStack(spacing: 4) {
+                            Circle().fill(Theme.youtubeBadge).frame(width: 6, height: 6)
+                            Text("LIVE").font(.ytp(11, .bold)).foregroundStyle(Theme.text)
+                        }
+                    } else {
+                        Text(PlaybackClock.trailing(position: displayed, duration: duration, showRemaining: showRemaining))
+                    }
                 }
                 .font(.ytp(12).monospacedDigit()).foregroundStyle(Theme.muted)
                 .padding(.vertical, 6)
                 .contentShape(Rectangle())
-                .onTapGesture { showRemaining.toggle() }
+                .onTapGesture { if !isLive { showRemaining.toggle() } }
             }
         }
         .accessibilityElement(children: .ignore)

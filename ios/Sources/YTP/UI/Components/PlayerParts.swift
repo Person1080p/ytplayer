@@ -9,6 +9,14 @@ struct SourceBadge: View {
     var body: some View {
         if snapshot.buffering && snapshot.playing {
             pill("Loading", bg: Theme.bg3, fg: Theme.muted)
+        } else if snapshot.isLive {
+            HStack(spacing: 5) {
+                Circle().fill(Color.white).frame(width: 6, height: 6)
+                Text("LIVE").font(.ytp(10, .bold)).tracking(0.5).foregroundStyle(.white)
+            }
+            .padding(.vertical, 2).padding(.horizontal, 7)
+            .background(RoundedRectangle(cornerRadius: 4).fill(Theme.youtubeBadge))
+            .accessibilityLabel("Live stream")
         } else if let source = snapshot.source {
             let kbps: String = {
                 if snapshot.qualityBudget != nil, let k = snapshot.streamKbps { return " · \(k) kbps" }

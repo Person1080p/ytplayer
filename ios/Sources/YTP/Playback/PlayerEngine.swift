@@ -714,7 +714,7 @@ final class PlayerEngine: PlayerControlling {
                     currentItem = item
                     preloadedVideoId = nil
                     dspBox.setLoudnessDb(item.loudnessDb)
-                    backend.setPlaybackRate(settings.devicePrefs().playbackSpeed)
+                    backend.setPlaybackRate(item.source.isLive ? 1.0 : settings.devicePrefs().playbackSpeed)
                     sendSource(item.source, generation: generation)
                     updateProtected()
                 }
@@ -804,7 +804,7 @@ final class PlayerEngine: PlayerControlling {
             preloadedVideoId = nil
             backend.load(pre, generation: req.generation, autoplay: machine.snapshot.playing, startAt: req.startAt,
                          fadeSeconds: useCrossfade ? req.fadeSeconds : 0)
-            backend.setPlaybackRate(settings.devicePrefs().playbackSpeed)
+            backend.setPlaybackRate(pre.source.isLive ? 1.0 : settings.devicePrefs().playbackSpeed)
             updateProtected()
             return
         }
@@ -862,7 +862,7 @@ final class PlayerEngine: PlayerControlling {
                     return nil
                 }()
                 self.dspBox.setLoudnessDb(loudnessDb)
-                if let mix = await AudioMixProcessor.makeAudioMix(for: item.item.asset, settings: self.dspBox) {
+                if !source.isLive, let mix = await AudioMixProcessor.makeAudioMix(for: item.item.asset, settings: self.dspBox) {
                     item.item.audioMix = mix
                 }
                 self.currentItem = item
@@ -870,8 +870,8 @@ final class PlayerEngine: PlayerControlling {
                 self.pendingSeek = nil
                 self.resolvingGeneration = nil
                 self.backend.load(item, generation: req.generation, autoplay: self.machine.snapshot.playing,
-                                  startAt: seek ?? req.startAt, fadeSeconds: useCrossfade ? req.fadeSeconds : 0)
-                self.backend.setPlaybackRate(self.settings.devicePrefs().playbackSpeed)
+                                  startAt: source.isLive ? 0 : (seek ?? req.startAt), fadeSeconds: useCrossfade ? req.fadeSeconds : 0)
+                self.backend.setPlaybackRate(source.isLive ? 1.0 : self.settings.devicePrefs().playbackSpeed)
                 self.updateProtected()
                 // A start this close to 0 isn't sought by the backend: the pinned seek target is reached already.
                 if let s = seek, s <= 0.5 {
@@ -928,10 +928,12 @@ final class PlayerEngine: PlayerControlling {
                     item.release()
                     return
                 }
-                if let mix = await AudioMixProcessor.makeAudioMix(for: item.item.asset, settings: self.dspBox) {
-                    item.item.audioMix = mix
+                if !source.isLive {
+                    if let mix = await AudioMixProcessor.makeAudioMix(for: item.item.asset, settings: self.dspBox) {
+                        item.item.audioMix = mix
+                    }
+                    item.item.audioTimePitchAlgorithm = .spectral
                 }
-                item.item.audioTimePitchAlgorithm = .spectral
                 guard !Task.isCancelled, self.machine.preloaded?.uid == uid else {
                     item.release()
                     return
@@ -1114,7 +1116,7 @@ final class PlayerEngine: PlayerControlling {
 
     private func devicePrefsChanged(_ p: DevicePrefs) {
         dspBox.update(device: p)
-        backend.setPlaybackRate(p.playbackSpeed)
+        backend.setPlaybackRate(snapshot.isLive ? 1.0 : p.playbackSpeed)
         let effPref = QualityController.effectivePref(for: p, interface: currentInterface)
         if effPref != quality.pref {
             quality.pref = effPref

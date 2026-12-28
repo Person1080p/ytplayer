@@ -149,7 +149,7 @@ struct NowPlayingView: View {
                 .padding(.top, 14)
                 .contentShape(Rectangle())
                 .modifier(NowPlayingDragGesture(startOpen: true))
-            SeekBar(position: snap.position, duration: snap.duration, buffered: snap.buffered, glass: true) { player.seek(to: $0) }
+            SeekBar(position: snap.position, duration: snap.duration, buffered: snap.buffered, isLive: snap.isLive, glass: true) { player.seek(to: $0) }
                 .padding(.top, 10)
             controls(track).padding(.top, 10)
             radioButton(track).padding(.top, 16)
@@ -178,7 +178,7 @@ struct NowPlayingView: View {
                     .contentShape(Rectangle())
                     .modifier(NowPlayingDragGesture(startOpen: true))
                 Spacer(minLength: 6)
-                SeekBar(position: snap.position, duration: snap.duration, buffered: snap.buffered, glass: true) { player.seek(to: $0) }
+                SeekBar(position: snap.position, duration: snap.duration, buffered: snap.buffered, isLive: snap.isLive, glass: true) { player.seek(to: $0) }
                 controls(track).padding(.top, 6)
                 radioButton(track, compact: true).padding(.top, 8)
                 Spacer(minLength: 4)

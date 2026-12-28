@@ -193,10 +193,11 @@ final class VideoSwitchController {
             return
         }
 
+        let isLive = item.duration.isIndefinite
         let currentSeconds = item.currentTime().seconds
         let drift = currentSeconds.isFinite ? abs(currentSeconds - position) : .infinity
 
-        if (forceSeek || drift > Self.syncDriftThreshold), !seeking {
+        if !isLive, (forceSeek || drift > Self.syncDriftThreshold), !seeking {
             seeking = true
             let target = CMTime(seconds: max(0, position), preferredTimescale: 600)
             let tolerance = CMTime(seconds: 0.15, preferredTimescale: 600)
