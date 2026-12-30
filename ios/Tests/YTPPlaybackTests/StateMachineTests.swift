@@ -404,4 +404,121 @@ func setIndexes(_ a: [PlayerAction]) -> [Int] {
         h.m.restorePosition(73, uid: "u0")
         #expect(h.m.snapshot.position == 0)
     }
+
+    @Test func threeYoutubeFailuresTriggerLocalCacheFallbackWhenEnabled() {
+        var h = Harness()
+        h.m.fallbackToCacheOnFailure = true
+        h.startPlaying(4)
+        // Song 0 fails 3 times (initial + 2 recoveries) -> skips to song 1.
+        for _ in 0..<2 { _ = h.event(.failed(generation: h.gen, message: "429")) }
+        let skip0 = h.event(.failed(generation: h.gen, message: "429"))
+        #expect(setIndexes(skip0) == [1])
+        #expect(!skip0.contains(.fallbackToLocalCache))
+        #expect(h.m.youtubeFailuresInARow == 1)
+
+        // Song 1 fails -> skips to song 2.
+        _ = h.m.queueChanged(Harness.queue(4, index: 1, version: 10), now: h.now)
+        for _ in 0..<2 { _ = h.event(.loadFailed(generation: h.gen, error: .network("429"))) }
+        let skip1 = h.event(.loadFailed(generation: h.gen, error: .network("429")))
+        #expect(setIndexes(skip1) == [2])
+        #expect(!skip1.contains(.fallbackToLocalCache))
+        #expect(h.m.youtubeFailuresInARow == 2)
+
+        // Song 2 fails -> 3rd consecutive YouTube song failure triggers local cache shuffle fallback.
+        _ = h.m.queueChanged(Harness.queue(4, index: 2, version: 11), now: h.now)
+        for _ in 0..<2 { _ = h.event(.loadFailed(generation: h.gen, error: .network("429"))) }
+        let fallback = h.event(.loadFailed(generation: h.gen, error: .network("429")))
+        #expect(fallback == [.fallbackToLocalCache])
+        #expect(!fallback.contains(.pause))
+        #expect(toasts(fallback).isEmpty)
+        #expect(h.m.inLocalCacheFallback)
+        #expect(h.m.failedInARow == 0)
+        #expect(h.m.youtubeFailuresInARow == 0)
+        #expect(h.m.youtubeQueryFailures == 0)
+    }
+
+    @Test func threeYoutubeFailuresStopNormallyWhenFallbackDisabled() {
+        var h = Harness()
+        h.m.fallbackToCacheOnFailure = false
+        h.startPlaying(4)
+        for idx in 0..<2 {
+            if idx > 0 { _ = h.m.queueChanged(Harness.queue(4, index: idx, version: 10 + idx), now: h.now) }
+            for _ in 0..<3 { _ = h.event(.loadFailed(generation: h.gen, error: .network("429"))) }
+        }
+        _ = h.m.queueChanged(Harness.queue(4, index: 2, version: 12), now: h.now)
+        for _ in 0..<2 { _ = h.event(.loadFailed(generation: h.gen, error: .network("429"))) }
+        let stop = h.event(.loadFailed(generation: h.gen, error: .network("429")))
+        #expect(stop.contains(.pause))
+        #expect(toasts(stop) == [PlayerStateMachine.stoppedToast])
+        #expect(!stop.contains(.fallbackToLocalCache))
+        #expect(!h.m.inLocalCacheFallback)
+        #expect(!h.m.snapshot.playing)
+    }
+
+    @Test func singleSongQueueTriggersFallbackAfterThreeYoutubeQueryFailures() {
+        var h = Harness()
+        h.m.fallbackToCacheOnFailure = true
+        h.setQueue(1, play: true)
+        // Initial attempt fails -> recovery 1.
+        let r1 = loads(h.event(.loadFailed(generation: h.gen, error: .network("429"))))
+        #expect(r1.count == 1 && r1[0].recovery == 1)
+        #expect(h.m.youtubeQueryFailures == 1)
+        // Recovery 1 fails -> recovery 2.
+        let r2 = loads(h.event(.loadFailed(generation: h.gen, error: .network("429"))))
+        #expect(r2.count == 1 && r2[0].recovery == 2)
+        #expect(h.m.youtubeQueryFailures == 2)
+        // Recovery 2 fails (3rd YouTube query failure) with no next item -> fallback to local cache.
+        let fallback = h.event(.loadFailed(generation: h.gen, error: .network("429")))
+        #expect(fallback == [.fallbackToLocalCache])
+        #expect(h.m.inLocalCacheFallback)
+        #expect(h.m.youtubeQueryFailures == 0)
+    }
+
+    @Test func localCacheFallbackLoopGuardStopsInsteadOfLooping() {
+        var h = Harness()
+        h.m.fallbackToCacheOnFailure = true
+        h.setQueue(4, play: true)
+        // Simulate engine having loaded a fallback shuffle queue.
+        h.m.markLocalFallbackActive(true)
+        #expect(h.m.inLocalCacheFallback)
+
+        for idx in 0..<2 {
+            if idx > 0 { _ = h.m.queueChanged(Harness.queue(4, index: idx, version: 20 + idx), now: h.now) }
+            for _ in 0..<3 { _ = h.event(.loadFailed(generation: h.gen, error: .unavailable("bad"))) }
+        }
+        _ = h.m.queueChanged(Harness.queue(4, index: 2, version: 22), now: h.now)
+        for _ in 0..<2 { _ = h.event(.loadFailed(generation: h.gen, error: .unavailable("bad"))) }
+        let stop = h.event(.loadFailed(generation: h.gen, error: .unavailable("bad")))
+        #expect(stop.contains(.pause))
+        #expect(toasts(stop) == [PlayerStateMachine.stoppedToast])
+        #expect(!stop.contains(.fallbackToLocalCache))
+        #expect(!h.m.inLocalCacheFallback)
+        #expect(!h.m.snapshot.playing)
+    }
+
+    @Test func localCacheFallbackEmptyPausesAndToasts() {
+        var h = Harness()
+        h.m.fallbackToCacheOnFailure = true
+        h.setQueue(1, play: true)
+        for _ in 0..<2 { _ = h.event(.loadFailed(generation: h.gen, error: .network("429"))) }
+        #expect(h.event(.loadFailed(generation: h.gen, error: .network("429"))) == [.fallbackToLocalCache])
+        #expect(h.m.inLocalCacheFallback)
+
+        let empty = h.m.localCacheFallbackEmpty()
+        #expect(empty == [.pause, .toast("YouTube failed 3 times · no local cached songs available")])
+        #expect(!h.m.inLocalCacheFallback)
+        #expect(!h.m.snapshot.playing)
+        #expect(h.m.snapshot.phase == .failed)
+    }
+
+    @Test func newUserQueueClearsLocalFallbackGuard() {
+        var h = Harness()
+        h.m.fallbackToCacheOnFailure = true
+        h.setQueue(1, play: true)
+        for _ in 0..<3 { _ = h.event(.loadFailed(generation: h.gen, error: .network("429"))) }
+        #expect(h.m.inLocalCacheFallback)
+        // Starting a fresh non-fallback queue clears the guard so fallback works again later.
+        _ = h.setQueue(2, index: 0, play: true)
+        #expect(!h.m.inLocalCacheFallback)
+    }
 }

@@ -175,7 +175,7 @@ struct SettingsPageView: View {
         case .listenbrainz: ListenBrainzPage(kind: .listenbrainz)
         case .librefm: LibreFmPage()
         case .customScrobble: ListenBrainzPage(kind: .custom)
-        case .folder: FolderPage()
+        case .folder: OfflineSongsPage()
         case .playback: PlaybackPage()
         case .offline: OfflineSongsPage()
         case .contentFilters: ContentFiltersSheet(filterStore: AppEnvironment.shared.data.contentFilters)
@@ -209,7 +209,6 @@ struct SettingsView: View {
                 SettingsNavRow(icon: "chevron.right.2", tint: Theme.plex, title: "Plex", value: st.plex.connected ? "Connected" : "Not connected", page: .plex)
                 SettingsNavRow(icon: "server.rack", tint: Theme.jellyfinBadge, title: "Jellyfin", value: st.jellyfin.connected ? (st.jellyfin.user ?? "Connected") : "Not connected", page: .jellyfin)
                 SettingsNavRow(icon: "dot.radiowaves.left.and.right", tint: Color(hex: 0xd51007), title: "Scrobbling", value: ScrobblingPage.summary(model), page: .scrobbling)
-                SettingsNavRow(icon: "folder.fill", tint: Theme.folderBadge, title: "Music folder", value: folderValue, page: .folder)
                 Toggle(isOn: Binding(get: { model.prefs.deezer }, set: { v in model.updatePrefs { $0.deezer = v } })) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Deezer").foregroundStyle(Theme.text)
@@ -221,8 +220,8 @@ struct SettingsView: View {
             }
             SettingsGroup("Playback") {
                 SettingsNavRow(icon: "slider.horizontal.3", tint: Theme.accent2, title: "Playback & quality", value: qualityValue, page: .playback)
-                SettingsNavRow(icon: "arrow.down.circle.fill", tint: .green, title: "Offline & downloads",
-                               value: model.status.device.offlineMode ? "Offline" : (st.audioCache.files == 0 ? "None" : "\(st.audioCache.files) · \(Format.bytes(st.audioCache.bytes))"), page: .offline)
+                SettingsNavRow(icon: "folder.fill", tint: Theme.folderBadge, title: "Local music & cache",
+                               value: localMusicValue.text, valueTone: localMusicValue.tone, page: .offline)
                 SettingsNavRow(icon: "hand.raised.slash.fill", tint: .orange, title: "Hidden & blocked",
                                value: { let n = AppEnvironment.shared.data.contentFilters.allRules().count; return n == 0 ? "None" : "\(n)" }(),
                                page: .contentFilters)
@@ -309,12 +308,26 @@ struct SettingsView: View {
         return l.connected ? (l.username ?? "Connected") : l.configured ? "Not connected" : "Not set up"
     }
 
-    private var folderValue: String {
+    private var localMusicValue: (text: String, tone: SettingsNote.Tone) {
+        if model.status.device.offlineMode { return ("Offline", .plain) }
         let f = model.status.folder
+        let c = model.status.audioCache
         switch f.state {
-        case .none: return "None"
-        case .permission, .repick: return "Needs access"
-        case .ready: return f.scanning ? "Scanning…" : "\(f.tracks) track\(f.tracks == 1 ? "" : "s")"
+        case .permission, .repick:
+            return ("Needs access", .warn)
+        case .none, .ready:
+            if f.scanning { return ("Scanning…", .plain) }
+            let tracks = max(f.tracks, c.files)
+            if tracks > 0 && c.bytes > 0 {
+                return ("\(tracks) · \(Format.bytes(c.bytes))", .plain)
+            }
+            if f.tracks > 0 {
+                return ("\(f.tracks) track\(f.tracks == 1 ? "" : "s")", .plain)
+            }
+            if c.files > 0 {
+                return ("\(c.files) · \(Format.bytes(c.bytes))", .plain)
+            }
+            return ("None", .plain)
         }
     }
 

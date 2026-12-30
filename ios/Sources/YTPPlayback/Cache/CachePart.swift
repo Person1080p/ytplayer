@@ -1,4 +1,5 @@
 import Foundation
+import YTPCore
 
 /// Byte ranges received for one `.part` file (port of audiocache.rs `Part.add`, spec-playback 3.4).
 public struct CachePart: Hashable, Sendable {
@@ -117,6 +118,43 @@ public enum CacheNaming {
               id.utf8.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x61 && $0 <= 0x7A) || $0 == 0x2D || $0 == 0x5F })
         else { return nil }
         return id
+    }
+
+    /// Returns the YouTube 11-character video ID only when `fileName` is a YouTube cache file (`… [<11-char-id>].m4a`/`.mp3`).
+    /// Non-YouTube files (including user files with brackets like `Artist - Song [Remix].m4a` or `Track [2024].mp3`) return `nil`.
+    public static func youtubeVideoId(fileName: String) -> String? {
+        guard let id = cachedId(fileName: fileName), MediaID.isYouTubeId(id) else { return nil }
+        return id
+    }
+
+    /// True when `fileName` belongs to a cached YouTube video (as opposed to a user's own local music file).
+    public static func isYouTubeCacheFile(_ fileName: String) -> Bool {
+        youtubeVideoId(fileName: fileName) != nil
+    }
+
+    /// Parses `"Artist - Title [id].m4a"` into a fallback `Track` when metadata isn't in `TrackStore`.
+    public static func parseTrack(fileName: String, videoId: String) -> Track {
+        var base = fileName
+        if let dot = base.lastIndex(of: "."), dot != base.startIndex {
+            let ext = base[base.index(after: dot)...]
+            if !ext.isEmpty && ext.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+                base = String(base[..<dot])
+            }
+        }
+        base = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix = "[\(videoId)]"
+        if base.hasSuffix(suffix) {
+            base = String(base.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let sep = base.range(of: " - ") {
+            let artist = String(base[..<sep.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = String(base[sep.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if title.isEmpty {
+                return Track(videoId: videoId, title: artist.isEmpty ? videoId : artist, artist: "")
+            }
+            return Track(videoId: videoId, title: title, artist: artist)
+        }
+        return Track(videoId: videoId, title: base.isEmpty ? videoId : base, artist: "")
     }
 
     /// `<stem>.m4a`.

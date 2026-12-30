@@ -1,11 +1,11 @@
 import Foundation
 
 /// Which folder is the local library: one the user picked (security-scoped bookmark) or the app's own `Documents`
-/// folders, which need no permission. In the app's-folder mode the scan root is Documents and only the listed
-/// top-level folders are read (`Music`, and `Cache` when the visible cache is included).
+/// folders, which need no permission. In the unified app-folder mode the scan root is Documents and both
+/// `Music` and `Cache` top-level folders are read together as one local library.
 public enum FolderMode: Hashable, Sendable {
     case picked
-    case appFolder(includeCache: Bool)
+    case appFolder(includeCache: Bool = true)
 
     public static let musicFolderName = "Music"
     public static let cacheFolderName = "Cache"
@@ -14,14 +14,13 @@ public enum FolderMode: Hashable, Sendable {
     public var stored: String {
         switch self {
         case .picked: return "picked"
-        case .appFolder(let c): return c ? "app+cache" : "app"
+        case .appFolder: return "app+cache"
         }
     }
 
     public init(stored: String?) {
         switch stored {
-        case "app": self = .appFolder(includeCache: false)
-        case "app+cache": self = .appFolder(includeCache: true)
+        case "app", "app+cache": self = .appFolder(includeCache: true)
         default: self = .picked
         }
     }
@@ -30,7 +29,7 @@ public enum FolderMode: Hashable, Sendable {
     public var includedTopLevel: Set<String>? {
         switch self {
         case .picked: return nil
-        case .appFolder(let c): return c ? [Self.musicFolderName, Self.cacheFolderName] : [Self.musicFolderName]
+        case .appFolder: return [Self.musicFolderName, Self.cacheFolderName]
         }
     }
 

@@ -51,8 +51,9 @@ public actor AudioCacheStore: AudioCacheService {
 
     public func stats() async -> AudioCacheStats {
         rescan()   // the user may have added or deleted files in Files
-        let bytes = entries.values.reduce(Int64(0)) { $0 + $1.bytes }
-        return AudioCacheStats(available: true, hours: retention.hours, files: entries.count, bytes: bytes)
+        let ytEntries = entries.filter { MediaID.isYouTubeId($0.key) && CacheNaming.isYouTubeCacheFile($0.value.url.lastPathComponent) }
+        let bytes = ytEntries.values.reduce(Int64(0)) { $0 + $1.bytes }
+        return AudioCacheStats(available: true, hours: retention.hours, files: ytEntries.count, bytes: bytes)
     }
 
     public func freshVideoIDs() async -> Set<String> {
@@ -69,6 +70,24 @@ public actor AudioCacheStore: AudioCacheService {
         scanIfNeeded()
         pruneMissing()
         return Set(entries.keys).union(pinnedEntries.keys)
+    }
+
+    /// All audio files currently stored on disk in the cache (root entries + server-synced `Synced/` entries).
+    public func allCachedEntries() async -> [(videoId: String, url: URL)] {
+        scanIfNeeded()
+        pruneMissing()
+        var seen: Set<String> = []
+        var result: [(videoId: String, url: URL)] = []
+        result.reserveCapacity(entries.count + pinnedEntries.count)
+        for (id, e) in entries {
+            seen.insert(id)
+            result.append((videoId: id, url: e.url))
+        }
+        for (id, e) in pinnedEntries where !seen.contains(id) {
+            result.append((videoId: id, url: e.url))
+        }
+        result.sort { $0.videoId < $1.videoId }
+        return result
     }
 
     /// Total bytes across all cached audio files (root cache + server-synced entries).
@@ -160,14 +179,19 @@ public actor AudioCacheStore: AudioCacheService {
                 if activePaths.contains(url.standardizedFileURL.path) { continue }
                 guard let modified = Self.modificationDate(url) else { continue }
                 let age = now.timeIntervalSince(modified)
-                if dir == directory, let id = CacheNaming.cachedId(fileName: name) {
+                if dir == directory, let id = CacheNaming.youtubeVideoId(fileName: name) {
                     if keepIds.contains(id) { continue }
                     if r.shouldDelete(age: age), (try? fm.removeItem(at: url)) != nil {
                         if entries[id]?.url.lastPathComponent == name { entries[id] = nil }
                         changed = true
                     }
                 } else if name.hasSuffix(".part") || name.hasSuffix(".tmp") || dir != directory {
-                    if let id = Self.partVideoId(name), keepIds.contains(id) { continue }
+                    if dir == directory {
+                        guard let id = Self.partVideoId(name), MediaID.isYouTubeId(id) else { continue }
+                        if keepIds.contains(id) { continue }
+                    } else if let id = Self.partVideoId(name), keepIds.contains(id) {
+                        continue
+                    }
                     if CacheRetention.shouldDeletePart(idle: age) { try? fm.removeItem(at: url) }
                 }
             }
@@ -180,17 +204,20 @@ public actor AudioCacheStore: AudioCacheService {
         let fm = FileManager.default
         let keepIds = protected.union(userPinnedIDs())
         for (id, e) in entries where !keepIds.contains(id) {
+            guard MediaID.isYouTubeId(id), CacheNaming.isYouTubeCacheFile(e.url.lastPathComponent) else { continue }
             try? fm.removeItem(at: e.url)
             entries[id] = nil
         }
         for (id, part) in parts where !keepIds.contains(id) {
+            guard MediaID.isYouTubeId(id) else { continue }
             part.discard()
             parts[id] = nil
         }
         for dir in [directory, partsDirectory] {
             guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { continue }
             for name in names where name.hasSuffix(".part") || name.hasSuffix(".tmp") {
-                if let id = Self.partVideoId(name), keepIds.contains(id) { continue }
+                guard let id = Self.partVideoId(name), MediaID.isYouTubeId(id) else { continue }
+                if keepIds.contains(id) { continue }
                 try? fm.removeItem(at: dir.appendingPathComponent(name))
             }
         }
@@ -308,13 +335,24 @@ public actor AudioCacheStore: AudioCacheService {
         guard let urls = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { return }
         for url in urls {
             let name = url.lastPathComponent
-            guard let id = CacheNaming.cachedId(fileName: name) else { continue }
+            guard let id = CacheNaming.cachedId(fileName: name), Self.isKnownCacheId(id) else { continue }
             guard let values = try? url.resourceValues(forKeys: Set(keys)),
                   let modified = values.contentModificationDate else { continue }
             let bytes = Int64(values.fileSize ?? 0)
             if let existing = entries[id], existing.modified >= modified { continue }
             entries[id] = Entry(url: url, modified: modified, bytes: bytes)
         }
+    }
+
+    /// True for canonical YTP track IDs (YouTube 11-char IDs and prefixed library/song IDs),
+    /// rejecting arbitrary bracketed words in user music files like `[Remix].m4a` or `[2024].mp3`.
+    private static func isKnownCacheId(_ id: String) -> Bool {
+        MediaID.isYouTubeId(id)
+            || MediaID.isPlexId(id)
+            || MediaID.isJellyfinId(id)
+            || MediaID.isSpotifyId(id)
+            || MediaID.isSongId(id)
+            || MediaID.isLocalId(id)
     }
 
     /// Re-reads the directory (tests, or after files changed behind the store's back).
@@ -361,7 +399,7 @@ public actor AudioCacheStore: AudioCacheService {
         guard let urls = try? fm.contentsOfDirectory(at: pinnedDirectory, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { return }
         for url in urls {
             let name = url.lastPathComponent
-            guard let id = CacheNaming.cachedId(fileName: name) else { continue }
+            guard let id = CacheNaming.cachedId(fileName: name), Self.isKnownCacheId(id) else { continue }
             guard let values = try? url.resourceValues(forKeys: Set(keys)),
                   let modified = values.contentModificationDate else { continue }
             pinnedEntries[id] = Entry(url: url, modified: modified, bytes: Int64(values.fileSize ?? 0))

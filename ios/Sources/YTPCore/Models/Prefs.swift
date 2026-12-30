@@ -99,6 +99,8 @@ public struct DevicePrefs: Codable, Hashable, Sendable {
     public var eqEnabled: Bool
     public var eqPreset: EQPreset
     public var eqBands: [Double]
+    /// Automatically shuffle local cached/folder songs after 3 consecutive YouTube playback failures.
+    public var fallbackToCacheOnFailure: Bool
 
     public init(
         quality: QualityPref = .auto,
@@ -114,7 +116,8 @@ public struct DevicePrefs: Codable, Hashable, Sendable {
         stereoBalance: Double = 0.0,
         eqEnabled: Bool = false,
         eqPreset: EQPreset = .flat,
-        eqBands: [Double] = EQPreset.flat.defaultBands
+        eqBands: [Double] = EQPreset.flat.defaultBands,
+        fallbackToCacheOnFailure: Bool = true
     ) {
         self.quality = quality
         self.wifiQuality = wifiQuality ?? quality
@@ -130,6 +133,7 @@ public struct DevicePrefs: Codable, Hashable, Sendable {
         self.eqEnabled = eqEnabled
         self.eqPreset = eqPreset
         self.eqBands = EQPreset.clampedBands(eqBands)
+        self.fallbackToCacheOnFailure = fallbackToCacheOnFailure
     }
 
     public static let `default` = DevicePrefs()

@@ -4,103 +4,11 @@ import UniformTypeIdentifiers
 import YTPCore
 import YTPData
 
-// MARK: - Music folder (4.8.5)
+// MARK: - Music folder (4.8.5 — unified into Local music & cache)
 
 struct FolderPage: View {
-    @Environment(AppModel.self) private var model
-    @State private var confirmRemove = false
-    @State private var error: String?
-
     var body: some View {
-        let f = model.status.folder
-        let app = AppEnvironment.shared.folder.appFolderMode()
-        List {
-            SettingsGroup("Folder", footer: f.state == .none ? "Pick a folder, or use the app's own folder." : nil,
-                          info: "A folder of music on this iPhone or in iCloud Drive: the app reads the files in it and all its subfolders (tags, length, cover art) and keeps the list here. Songs that match play straight from the files. Or use the app's own folder: in Files, open On My iPhone, YTP Music, Music, and drop songs there.") {
-                if f.state != .none, let name = f.name {
-                    LabeledContent("Folder", value: name)
-                    SettingsNote(f.scanning ? "Scanning… \(f.scanned) file\(f.scanned == 1 ? "" : "s") looked at so far"
-                                 : "\(f.tracks) track\(f.tracks == 1 ? "" : "s")" + (f.lastScanAt.map { " · last scanned \(Format.ago($0, now: Int(Date().timeIntervalSince1970), shortDays: true))" } ?? ""))
-                }
-                if let e = f.error ?? error { SettingsNote(e, .danger) }
-                if app.active {
-                    Toggle("Include saved YouTube songs (Cache folder)", isOn: Binding(
-                        get: { app.includeCache },
-                        set: { v in useAppFolder(includeCache: v) }))
-                        .tint(Theme.accent)
-                }
-            }
-            SettingsGroup {
-                switch f.state {
-                case .none: Button("Choose folder…") { pickFolder() }
-                case .repick: Button("Pick folder again…") { pickFolder() }
-                case .permission: Button("Allow access") { pickFolder() }
-                case .ready: Button("Choose another folder…") { pickFolder() }
-                }
-                if f.state == .none || !app.active {
-                    Button("Use the app's folder") { useAppFolder(includeCache: false) }
-                }
-                if f.state == .ready {
-                    Button("Rescan now") { Task { await AppEnvironment.shared.folder.rescan() } }.disabled(f.scanning)
-                }
-            }
-            if f.state != .none {
-                Section {
-                    Button("Remove folder", role: .destructive) { confirmRemove = true }
-                }
-                .listRowBackground(Theme.bg2)
-            }
-        }
-        .settingsPage("Music folder")
-        .confirmationDialog("Stop using this folder on this device? Its song list and your picks here are removed (the files stay).",
-                            isPresented: $confirmRemove, titleVisibility: .visible) {
-            Button("Remove", role: .destructive) {
-                Task {
-                    await AppEnvironment.shared.folder.remove()
-                    model.showToast("Music folder removed")
-                    await model.refreshStatus()
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        }
-    }
-
-    private func pickFolder() {
-        FolderPickerPresenter.shared.present { result in
-            switch result {
-            case .success(let url):
-                Task {
-                    do {
-                        try await AppEnvironment.shared.folder.pick(folder: url)
-                        error = nil
-                    } catch {
-                        report(error)
-                    }
-                    await model.refreshStatus()
-                }
-            case .failure(let e):
-                if e is CancellationError { return }
-                report(e)
-            }
-        }
-    }
-
-    private func useAppFolder(includeCache: Bool) {
-        Task {
-            do {
-                try await AppEnvironment.shared.folder.useAppFolder(includeCache: includeCache)
-                error = nil
-            } catch {
-                report(error)
-            }
-            await model.refreshStatus()
-        }
-    }
-
-    private func report(_ e: Error) {
-        let message = LoadFailure.from(e)?.message ?? e.localizedDescription
-        error = message
-        model.showToast("Couldn't use that folder: \(message)")
+        OfflineSongsPage()
     }
 }
 
@@ -170,6 +78,19 @@ struct PlaybackPage: View {
                             .font(.subheadline).foregroundStyle(Theme.muted)
                     }
                 }
+                Toggle(isOn: Binding(
+                    get: { d.fallbackToCacheOnFailure },
+                    set: { v in model.updateDevice { $0.fallbackToCacheOnFailure = v } }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Shuffle local cache if YouTube fails")
+                            .foregroundStyle(Theme.text)
+                        Text("After 3 failed YouTube requests, keep music playing from your local cache instead of stopping")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.muted)
+                    }
+                }
+                .tint(Theme.accent)
             }
             LyricsSettingsSection()
         }
@@ -205,10 +126,11 @@ private struct LyricsSettingsSection: View {
     }
 }
 
-// MARK: - Offline songs (cache retention, server downloads, uploads)
+// MARK: - Local music & cache (unified local folder, downloads, YouTube cache, server sync)
 
 struct OfflineSongsPage: View {
     @Environment(AppModel.self) private var model
+    @Environment(PlayerEngine.self) private var player
     @State private var status = SyncStatus()
     @State private var progress: CacheDownloadProgress?
     @State private var download = false
@@ -217,6 +139,7 @@ struct OfflineSongsPage: View {
     @State private var loaded = false
     @State private var confirmClear = false
     @State private var confirmRemove = false
+    @State private var folderError: String?
 
     private static let hours: [(Int, String)] = [(0, "Off"), (1, "1 hour"), (3, "3 hours"), (6, "6 hours"), (12, "12 hours"),
                                                  (24, "1 day"), (72, "3 days"), (168, "1 week"), (720, "30 days"), (-1, "Forever")]
@@ -227,11 +150,49 @@ struct OfflineSongsPage: View {
     var body: some View {
         let prefs = model.prefs
         let stats = model.status.audioCache
+        let f = model.status.folder
+        let isCustom = env.folder.isUsingCustomFolder()
         List {
+            SettingsGroup(
+                "Local music & cache",
+                footer: isCustom ? nil : "In Files, open On My iPhone → YTP Music → Cache (or Music) to drop in your own audio files.",
+                info: "Local music files you drop in (On My iPhone → YTP Music → Cache or a custom folder) and cached YouTube songs share one unified local library. Clearing the cache only removes cached YouTube copies — never your own local files."
+            ) {
+                LabeledContent("Folder", value: isCustom ? (f.name ?? "Custom folder") : "YTP Music (App folder)")
+                SettingsNote(
+                    f.scanning
+                        ? "Scanning… \(f.scanned) file\(f.scanned == 1 ? "" : "s") looked at so far"
+                        : "\(f.tracks) track\(f.tracks == 1 ? "" : "s")"
+                            + (f.lastScanAt.map { " · last scanned \(Format.ago($0, now: Int(Date().timeIntervalSince1970), shortDays: true))" } ?? "")
+                )
+                if let e = f.error ?? folderError {
+                    SettingsNote(e, .danger)
+                }
+                Button {
+                    Task { _ = await player.playLocalCacheShuffle() }
+                } label: {
+                    Label("Shuffle play local cache", systemImage: "shuffle")
+                }
+                switch f.state {
+                case .repick:
+                    Button("Pick folder again…") { pickFolder() }
+                case .permission:
+                    Button("Allow access") { pickFolder() }
+                case .none, .ready:
+                    Button("Choose custom folder…") { pickFolder() }
+                }
+                if isCustom {
+                    Button("Use app folder (default)") { useDefaultAppFolder() }
+                }
+                Button("Rescan local files") {
+                    Task { await env.folder.rescan() }
+                }
+                .disabled(f.scanning)
+            }
             SettingsDownloadsSection()
-            SettingsGroup("YouTube copies",
-                          footer: "\(stats.files) saved (\(Format.bytes(stats.bytes)))" + (prefs.audioCacheHours == -1 ? " · never deleted automatically" : ""),
-                          info: "Once a song from YouTube has fully loaded at high quality, the app saves a tagged copy on this iPhone and plays that copy instead, shown as “Cached”. With Forever the cache can grow; clear it when you need the space.") {
+            SettingsGroup("YouTube cache",
+                          footer: "\(stats.files) cached YouTube \(stats.files == 1 ? "song" : "songs") (\(Format.bytes(stats.bytes)))" + (prefs.audioCacheHours == -1 ? " · never deleted automatically" : ""),
+                          info: "Once a song from YouTube has fully loaded at high quality, the app saves a tagged copy on this iPhone and plays that copy instead, shown as “Cached”. Cache retention and “Clear YouTube cache” only remove cached YouTube copies and leave your own local music files without a YouTube ID untouched.") {
                 Picker("Keep copies", selection: Binding(get: { prefs.audioCacheHours }, set: { v in model.updatePrefs { $0.audioCacheHours = v } })) {
                     ForEach(Self.hours, id: \.0) { Text($0.1).tag($0.0) }
                 }
@@ -258,31 +219,70 @@ struct OfflineSongsPage: View {
             if status.cache.pinnedFiles > 0 || stats.files > 0 {
                 Section {
                     if status.cache.pinnedFiles > 0 {
-                        Button("Remove downloaded songs", role: .destructive) { confirmRemove = true }
+                        Button("Remove server-synced songs", role: .destructive) { confirmRemove = true }
                     }
-                    Button("Clear cache", role: .destructive) { confirmClear = true }.disabled(stats.files == 0)
+                    Button("Clear YouTube cache", role: .destructive) { confirmClear = true }.disabled(stats.files == 0)
                 }
                 .listRowBackground(Theme.bg2)
             }
         }
-        .settingsPage("Offline songs")
+        .settingsPage("Local music & cache")
         .task { await load() }
-        .confirmationDialog("Clear the saved YouTube copies on this iPhone?", isPresented: $confirmClear, titleVisibility: .visible) {
-            Button("Clear cache", role: .destructive) {
+        .confirmationDialog("Clear cached YouTube songs on this iPhone? Your own local music files and explicit downloads will be kept.", isPresented: $confirmClear, titleVisibility: .visible) {
+            Button("Clear YouTube cache", role: .destructive) {
                 Task {
                     await env.audioCache.clear()
-                    model.showToast("Cache cleared")
+                    model.showToast("YouTube cache cleared")
                     await model.refreshStatus()
                 }
             }
             Button("Cancel", role: .cancel) {}
         }
         .confirmationDialog("Remove the songs downloaded from your server?", isPresented: $confirmRemove, titleVisibility: .visible) {
-            Button("Remove downloaded songs", role: .destructive) {
+            Button("Remove server-synced songs", role: .destructive) {
                 Task { await env.audioCache.removePinned(nil); status = await env.sync.status() }
             }
             Button("Cancel", role: .cancel) {}
         }
+    }
+
+    private func pickFolder() {
+        FolderPickerPresenter.shared.present { result in
+            switch result {
+            case .success(let url):
+                Task {
+                    do {
+                        try await env.folder.pick(folder: url)
+                        folderError = nil
+                    } catch {
+                        reportFolderError(error)
+                    }
+                    await model.refreshStatus()
+                }
+            case .failure(let e):
+                if e is CancellationError { return }
+                reportFolderError(e)
+            }
+        }
+    }
+
+    private func useDefaultAppFolder() {
+        Task {
+            do {
+                try await env.folder.useDefaultAppFolder()
+                folderError = nil
+                model.showToast("Using YTP Music app folder")
+            } catch {
+                reportFolderError(error)
+            }
+            await model.refreshStatus()
+        }
+    }
+
+    private func reportFolderError(_ e: Error) {
+        let message = LoadFailure.from(e)?.message ?? e.localizedDescription
+        folderError = message
+        model.showToast("Couldn't use that folder: \(message)")
     }
 
     private var serverHoursNote: String {

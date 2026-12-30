@@ -53,6 +53,7 @@ final class PlayerEngine: PlayerControlling {
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var preloadTask: Task<Void, Never>?
     @ObservationIgnored private var radioTask: Task<Void, Never>?
+    @ObservationIgnored private var fallbackTask: Task<Void, Never>?
     @ObservationIgnored private var tickTimer: Timer?
     @ObservationIgnored private var purgeTimer: Timer?
     @ObservationIgnored private var lifecycle: [NSObjectProtocol] = []
@@ -134,6 +135,7 @@ final class PlayerEngine: PlayerControlling {
 
         let device = settings.devicePrefs()
         crossfadeSetting = device.crossfadeSeconds
+        machine.fallbackToCacheOnFailure = device.fallbackToCacheOnFailure
         dspBox.update(device: device)
         let effPref = QualityController.effectivePref(for: device, interface: currentInterface)
         quality = QualityController.restore(pref: effPref, saved: kv?.string(SettingsKey.deviceSpeedEstimate),
@@ -481,6 +483,8 @@ final class PlayerEngine: PlayerControlling {
     }
 
     func pause(from origin: String) {
+        fallbackTask?.cancel()
+        fallbackTask = nil
         playWhenRestored = false
         trace("pause", "\(origin) · \(stateLine)")
         perform(machine.userPause())
@@ -537,12 +541,79 @@ final class PlayerEngine: PlayerControlling {
     }
 
     func play(tracks: [Track], startingAt index: Int) async {
+        await replaceQueueAndPlay(tracks, startingAt: index, isFallback: false)
+    }
+
+    private func replaceQueueAndPlay(_ tracks: [Track], startingAt index: Int, isFallback: Bool) async {
         guard !tracks.isEmpty else { return }
+        if !isFallback {
+            fallbackTask?.cancel()
+            fallbackTask = nil
+        }
         radioTask?.cancel()
         radioTask = nil
         session.activate()
         let q = await queueService.replace(tracks, index: max(0, min(index, tracks.count - 1)))
         apply(q, play: true)
+        machine.markLocalFallbackActive(isFallback)
+    }
+
+    /// Collects all locally available tracks from the unified on-device cache and local folder,
+    /// shuffles them, and starts playback immediately. Returns the number of playable tracks found.
+    @discardableResult
+    func playLocalCacheShuffle(reasonToast: String? = nil, isFallback: Bool = false) async -> Int {
+        let env = AppEnvironment.shared
+        let fm = FileManager.default
+        var tracks: [Track] = []
+        var seenVideoIDs = Set<String>()
+
+        // 1. Unified on-device cache (root + Synced/ + explicit downloads).
+        let cachedEntries = await cache.allCachedEntries()
+        for (videoId, url) in cachedEntries {
+            guard fm.fileExists(atPath: url.path) else { continue }
+            guard seenVideoIDs.insert(videoId).inserted else { continue }
+            let track = env.store.tracks.track(videoId)
+                ?? CacheNaming.parseTrack(fileName: url.lastPathComponent, videoId: videoId)
+            tracks.append(track)
+        }
+
+        // 2. Local music folder rows, deduplicated against already-included cache YouTube IDs.
+        let folderRows = env.data.folder.rows().filter(\.playable)
+        let root = await env.folder.rootURL()
+        for row in folderRows {
+            let fileName = (row.path as NSString).lastPathComponent
+            if let ytId = CacheNaming.youtubeVideoId(fileName: fileName), seenVideoIDs.contains(ytId) {
+                continue
+            }
+            if let root, !fm.fileExists(atPath: root.appendingPathComponent(row.path).path) {
+                continue
+            }
+            guard seenVideoIDs.insert(row.id).inserted else { continue }
+            tracks.append(Track(
+                videoId: row.id,
+                title: row.title,
+                artist: row.artist,
+                album: row.album,
+                duration: row.duration,
+                thumbnail: row.cover == nil ? nil : "ytp-folder://" + row.id
+            ))
+        }
+
+        if isFallback && Task.isCancelled { return 0 }
+
+        guard !tracks.isEmpty else {
+            if !isFallback {
+                notifier.toast("No local or cached songs on this device yet")
+            }
+            return 0
+        }
+
+        let shuffled = tracks.shuffled()
+        session.activate()
+        machine.markLocalFallbackActive(isFallback)
+        await replaceQueueAndPlay(shuffled, startingAt: 0, isFallback: isFallback)
+        notifier.toast(reasonToast ?? "Shuffling \(shuffled.count) local song\(shuffled.count == 1 ? "" : "s")")
+        return shuffled.count
     }
 
     /// Song radio. On the song that is playing (Now Playing / CarPlay radio button, or a menu on the current row) the
@@ -550,11 +621,14 @@ final class PlayerEngine: PlayerControlling {
     /// replaced; on another song that song starts playing at once (never waiting for the YouTube radio API before
     /// audio begins), and the radio up-next list fills in asynchronously once it arrives.
     func playRadio(from track: Track) async {
+        fallbackTask?.cancel()
+        fallbackTask = nil
         radioTask?.cancel()
         radioTask = nil
         let onCurrent = queue.current?.track.videoId == track.videoId
         trace("radio", "\(track.videoId)\(onCurrent ? " (current song, keeps playing)" : " (playing immediately, radio in background)")")
         if onCurrent {
+            machine.markLocalFallbackActive(false)
             do {
                 let q = try await queueService.startRadio(from: track)
                 apply(q)
@@ -586,6 +660,11 @@ final class PlayerEngine: PlayerControlling {
     func enqueue(_ tracks: [Track], at: InsertAt) async {
         guard !tracks.isEmpty else { return }
         let wasEmpty = queue.items.isEmpty
+        if at == .now {
+            fallbackTask?.cancel()
+            fallbackTask = nil
+            machine.markLocalFallbackActive(false)
+        }
         if at == .now || wasEmpty { session.activate() }
         let q = await queueService.add(tracks, at: at)
         apply(q, play: at == .now)
@@ -595,8 +674,11 @@ final class PlayerEngine: PlayerControlling {
     }
 
     func jump(toIndex index: Int) async {
+        fallbackTask?.cancel()
+        fallbackTask = nil
         radioTask?.cancel()
         radioTask = nil
+        machine.markLocalFallbackActive(false)
         session.activate()
         do {
             let q = try await queueService.setIndex(index)
@@ -726,6 +808,17 @@ final class PlayerEngine: PlayerControlling {
                 let lower = quality.reportStall(streamKbps: kbps, now: Date())
                 qualityChanged()
                 if lower { Log.info("stall: new songs get \(quality.budget(now: Date()).map(String.init) ?? "no limit") kbps") }
+            case .fallbackToLocalCache:
+                trace("fallback", "3 YouTube failures; shuffling local cache")
+                fallbackTask?.cancel()
+                fallbackTask = Task { @MainActor [weak self] in
+                    guard let self, !Task.isCancelled else { return }
+                    let count = await self.playLocalCacheShuffle(reasonToast: "YouTube failed · shuffling local cache", isFallback: true)
+                    guard !Task.isCancelled else { return }
+                    if count == 0 {
+                        self.perform(self.machine.localCacheFallbackEmpty())
+                    }
+                }
             }
         }
         publish()
@@ -1115,6 +1208,7 @@ final class PlayerEngine: PlayerControlling {
     }
 
     private func devicePrefsChanged(_ p: DevicePrefs) {
+        machine.fallbackToCacheOnFailure = p.fallbackToCacheOnFailure
         dspBox.update(device: p)
         backend.setPlaybackRate(snapshot.isLive ? 1.0 : p.playbackSpeed)
         let effPref = QualityController.effectivePref(for: p, interface: currentInterface)

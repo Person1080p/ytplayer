@@ -227,6 +227,7 @@ private struct NearBottomTrigger: ViewModifier {
 /// Home, "Listen now" (spec-ui 4.1).
 struct HomeView: View {
     @Environment(AppModel.self) private var model
+    @Environment(PlayerEngine.self) private var player
     @State private var home = HomeModel()
     @State private var unseenReleases = 0
 
@@ -289,6 +290,13 @@ struct HomeView: View {
     private var quickBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
+                Button { Task { _ = await player.playLocalCacheShuffle() } } label: {
+                    Label("Local Play", systemImage: "shuffle")
+                        .font(.ytp(13, .semibold))
+                }
+                .buttonStyle(.glassCapsule(prominent: true, small: true))
+                .accessibilityHint("Shuffle songs from your local music and cache")
+
                 Button { model.push(.whatsNew) } label: {
                     HStack(spacing: 5) {
                         Image(systemName: unseenReleases > 0 ? "bell.badge.fill" : "bell")
@@ -358,7 +366,14 @@ struct HomeView: View {
     @ViewBuilder private var states: some View {
         if let f = home.failure {
             if f.offline {
-                MutedText("Your mixes and recommendations will appear here once you're connected.", size: 14).padding(.vertical, 8)
+                VStack(alignment: .leading, spacing: 10) {
+                    MutedText("Your mixes and recommendations will appear here once you're connected.", size: 14)
+                    Button { Task { _ = await player.playLocalCacheShuffle() } } label: {
+                        Label("Shuffle local cache", systemImage: "shuffle")
+                    }
+                    .buttonStyle(.glassCapsule(small: true))
+                }
+                .padding(.vertical, 8)
             } else {
                 ErrorLine(f.message).padding(.vertical, 8)
             }

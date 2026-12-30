@@ -36,7 +36,7 @@ struct SettingsDownloadsSection: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Offline Mode")
                         .foregroundStyle(Theme.text)
-                    Text("Only play downloaded, cached, and local folder tracks")
+                    Text("Only play songs stored in your local music & cache")
                         .font(.footnote)
                         .foregroundStyle(Theme.muted)
                 }

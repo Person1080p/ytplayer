@@ -129,6 +129,7 @@ public final class SettingsManager: SettingsService, Sendable {
             }
             return EQPreset.clampedBands(parsed)
         }()
+        let fallbackToCacheOnFailure = settings.bool(SettingsKey.deviceFallbackToCacheOnFailure) ?? true
         return DevicePrefs(
             quality: quality,
             wifiQuality: wifiQuality,
@@ -143,7 +144,8 @@ public final class SettingsManager: SettingsService, Sendable {
             stereoBalance: balance,
             eqEnabled: eqEnabled,
             eqPreset: eqPreset,
-            eqBands: eqBands
+            eqBands: eqBands,
+            fallbackToCacheOnFailure: fallbackToCacheOnFailure
         )
     }
 
@@ -165,6 +167,7 @@ public final class SettingsManager: SettingsService, Sendable {
            let json = String(data: data, encoding: .utf8) {
             settings.set(SettingsKey.deviceEQBands, json)
         }
+        settings.set(SettingsKey.deviceFallbackToCacheOnFailure, bool: prefs.fallbackToCacheOnFailure)
         let saved = devicePrefs()
         changes.publish(.devicePrefs(saved))
         return saved

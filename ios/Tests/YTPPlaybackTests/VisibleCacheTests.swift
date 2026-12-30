@@ -85,13 +85,18 @@ struct VisibleCacheTests {
 
     @Test func folderModes() {
         #expect(FolderMode(stored: nil) == .picked)
+        #expect(FolderMode(stored: "picked") == .picked)
         #expect(FolderMode(stored: FolderMode.appFolder(includeCache: true).stored) == .appFolder(includeCache: true))
-        #expect(FolderMode(stored: "app") == .appFolder(includeCache: false))
-        let top = FolderMode.appFolder(includeCache: false).includedTopLevel
-        #expect(FolderMode.isIncluded(relativePath: "Music/a.mp3", topLevel: top))
-        #expect(!FolderMode.isIncluded(relativePath: "Cache/a.m4a", topLevel: top))
-        #expect(!FolderMode.isIncluded(relativePath: "stray.mp3", topLevel: top))
-        #expect(FolderMode.isIncluded(relativePath: "Cache/Synced/a.mp3", topLevel: FolderMode.appFolder(includeCache: true).includedTopLevel))
+        #expect(FolderMode(stored: "app") == .appFolder(includeCache: true))
+        #expect(FolderMode(stored: "app+cache") == .appFolder(includeCache: true))
+        let unifiedTop = FolderMode.appFolder(includeCache: true).includedTopLevel
+        let legacyFlagTop = FolderMode.appFolder(includeCache: false).includedTopLevel
+        #expect(unifiedTop == [FolderMode.musicFolderName, FolderMode.cacheFolderName])
+        #expect(legacyFlagTop == [FolderMode.musicFolderName, FolderMode.cacheFolderName])
+        #expect(FolderMode.isIncluded(relativePath: "Music/a.mp3", topLevel: unifiedTop))
+        #expect(FolderMode.isIncluded(relativePath: "Cache/a.m4a", topLevel: unifiedTop))
+        #expect(FolderMode.isIncluded(relativePath: "Cache/Synced/a.mp3", topLevel: unifiedTop))
+        #expect(!FolderMode.isIncluded(relativePath: "stray.mp3", topLevel: unifiedTop))
         #expect(FolderMode.isIncluded(relativePath: "x.mp3", topLevel: nil))
         #expect(FolderMode.placeholderTarget(".Song.mp3.icloud") == "Song.mp3")
         #expect(FolderMode.placeholderTarget("Song.mp3") == nil)

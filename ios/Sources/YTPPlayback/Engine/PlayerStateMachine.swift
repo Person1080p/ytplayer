@@ -79,6 +79,8 @@ public enum PlayerAction: Hashable, Sendable {
     case stalled(streamKbps: Int?)
     /// A transition worth a line in the in-app debug log (watchdog, rebuilds), so a recurring problem can be reported.
     case log(String)
+    /// Consecutive YouTube failures hit the threshold: shuffle locally cached / folder songs instead of stopping.
+    case fallbackToLocalCache
 }
 
 /// The pure player logic of spec-playback 1 (states, loadToken, recoveries 0..2, failedInARow cap 3, quiet 4 s,
@@ -142,6 +144,7 @@ public struct PlayerStateMachine: Sendable {
     public static let stuckLoadAfter: TimeInterval = 10
     public static let endOfQueueToast = "End of queue"
     public static let stoppedToast = "Several songs in a row couldn't play, so playback stopped. YouTube may be limiting requests from this device for a while."
+    public static let emptyLocalFallbackToast = "YouTube failed 3 times · no local cached songs available"
     public static func skippingToast(_ title: String) -> String { "Couldn't play “\(title)”, skipping" }
 
     public private(set) var snapshot = PlayerSnapshot()
@@ -152,6 +155,14 @@ public struct PlayerStateMachine: Sendable {
     public private(set) var loadedUID: String?
     public private(set) var recoveries = 0
     public private(set) var failedInARow = 0
+    /// When enabled, 3 consecutive YouTube failures fall back to shuffling local cached/folder songs.
+    public var fallbackToCacheOnFailure: Bool = false
+    /// Consecutive non-local/non-cache songs that gave up.
+    public private(set) var youtubeFailuresInARow = 0
+    /// Consecutive failed YouTube load/item attempts in the current failure chain (reset after 10 s playback / end / user play).
+    public private(set) var youtubeQueryFailures = 0
+    /// Loop guard: true while playing a queue started by `.fallbackToLocalCache`.
+    public private(set) var inLocalCacheFallback = false
     /// The displayed position is pinned here from the seek until the player is at the new spot (spec-playback 1.11).
     public private(set) var seekTarget: Double?
     /// Bumped by every seek (user seeks, the start spot of a load, restarts): a newer seek replaces an older pin.
@@ -287,6 +298,23 @@ public struct PlayerStateMachine: Sendable {
         crossfadeSeconds = min(max(seconds, 0), 12)
     }
 
+    /// Marks whether the currently loaded queue is a local-cache fallback shuffle (prevents endless fallback loops).
+    public mutating func markLocalFallbackActive(_ active: Bool) {
+        inLocalCacheFallback = active
+    }
+
+    /// Clears the local-cache fallback guard when the user starts a normal queue.
+    public mutating func clearLocalFallback() {
+        inLocalCacheFallback = false
+    }
+
+    /// Called by the engine when `.fallbackToLocalCache` found zero locally playable cached or folder tracks.
+    public mutating func localCacheFallbackEmpty() -> [PlayerAction] {
+        inLocalCacheFallback = false
+        stopAfterFailure()
+        return [.pause, .toast(Self.emptyLocalFallbackToast)]
+    }
+
     // MARK: queue
 
     /// The queue changed (local mutation result or `.queue` broadcast). `play`: the user asked to play what is now
@@ -324,7 +352,13 @@ public struct PlayerStateMachine: Sendable {
         let profileSwitched = hadQueue && q.profile != oldProfile
         if cur.uid != loadedUID && cur.uid != snapshot.currentUID || (loadedUID != nil && cur.uid != loadedUID) || profileSwitched {
             var autoplay = autoplayOverride ?? (play || snapshot.playing)
-            if play { autoplay = true; failedInARow = 0 }
+            if play {
+                autoplay = true
+                failedInARow = 0
+                youtubeFailuresInARow = 0
+                youtubeQueryFailures = 0
+                inLocalCacheFallback = false
+            }
             if profileSwitched && !play {
                 autoplay = false
                 actions.append(.pause)
@@ -338,6 +372,7 @@ public struct PlayerStateMachine: Sendable {
                 showLazy(cur, now: now)
             }
         } else if play {
+            inLocalCacheFallback = false
             actions += userPlay(now: now)
         } else if loadedUID == nil, cur.uid == snapshot.currentUID {
             track = cur.track
@@ -378,6 +413,8 @@ public struct PlayerStateMachine: Sendable {
     public mutating func userPlay(now: Date, backendUsable: Bool = true) -> [PlayerAction] {
         guard let cur = queue.current else { return [] }
         failedInARow = 0
+        youtubeFailuresInARow = 0
+        youtubeQueryFailures = 0
         // The user (or an interruption ending with shouldResume) decides now.
         interrupted = false
         resumeAfterInterruption = false
@@ -519,6 +556,8 @@ public struct PlayerStateMachine: Sendable {
     /// The next button (`toastAtEnd`: the in-app button says "End of queue"; remote commands and auto-advance don't).
     public mutating func userNext(toastAtEnd: Bool = true, now: Date) -> [PlayerAction] {
         failedInARow = 0
+        youtubeFailuresInARow = 0
+        youtubeQueryFailures = 0
         return next(auto: !toastAtEnd, toastAtEnd: toastAtEnd, fade: 0, now: now)
     }
 
@@ -529,6 +568,8 @@ public struct PlayerStateMachine: Sendable {
             return userSeek(to: 0, now: now)
         }
         failedInARow = 0
+        youtubeFailuresInARow = 0
+        youtubeQueryFailures = 0
         let target = queue.index - 1
         guard queue.items.indices.contains(target) else { return userSeek(to: 0, now: now) }
         pending = (queue.items[target].uid, true, 0)
@@ -855,7 +896,11 @@ public struct PlayerStateMachine: Sendable {
                 snapshot.position = max(position, landing)
             }
         }
-        if position >= Self.failuresResetAfter { failedInARow = 0 }
+        if position >= 10 { youtubeQueryFailures = 0 }
+        if position >= Self.failuresResetAfter {
+            failedInARow = 0
+            youtubeFailuresInARow = 0
+        }
         var actions: [PlayerAction] = []
         if snapshot.phase == .playing, var s = session,
            let e = s.progress(now: now, position: position, duration: snapshot.duration, source: snapshot.source) {
@@ -869,6 +914,8 @@ public struct PlayerStateMachine: Sendable {
 
     mutating func ended(advancedTo: String?, now: Date) -> [PlayerAction] {
         failedInARow = 0
+        youtubeFailuresInARow = 0
+        youtubeQueryFailures = 0
         clearTransitions()
         var actions = endSession(position: snapshot.duration > 0 ? snapshot.duration : realPosition)
         guard let cur = queue.current, cur.uid == loadedUID else { return actions }
@@ -964,6 +1011,10 @@ public struct PlayerStateMachine: Sendable {
         return item.uid == cur.uid ? nil : item
     }
 
+    private func isYouTubeLikeFailure(_ cur: QueueItem) -> Bool {
+        snapshot.source != .local && snapshot.source != .cache && !MediaID.isLocalId(cur.track.videoId)
+    }
+
     mutating func itemFailed(now: Date) -> [PlayerAction] {
         // The loaded item (also right after a gapless advance, before the queue hop arrived: a failure of the item
         // the player just moved to must not be dropped).
@@ -982,6 +1033,9 @@ public struct PlayerStateMachine: Sendable {
         if snapshot.source == .cache, skipCacheFor != cur.track.videoId {
             skipCacheFor = cur.track.videoId
             return beginLoad(cur, autoplay: true, startAt: realPosition, fade: 0, recovery: recoveries, now: now, keepRecoveries: true)
+        }
+        if isYouTubeLikeFailure(cur) {
+            youtubeQueryFailures += 1
         }
         if recoveries < Self.maxRecoveries {
             recoveries += 1
@@ -1011,6 +1065,9 @@ public struct PlayerStateMachine: Sendable {
             snapshot.buffering = true
             return []
         }
+        if isYouTubeLikeFailure(cur) {
+            youtubeQueryFailures += 1
+        }
         switch error {
         case .network, .http, .urlRejected, .unavailable, .decoding:
             if recoveries < Self.maxRecoveries {
@@ -1033,11 +1090,38 @@ public struct PlayerStateMachine: Sendable {
     }
 
     mutating func giveUp(_ cur: QueueItem, now: Date) -> [PlayerAction] {
+        let isYouTube = isYouTubeLikeFailure(cur)
         failedInARow += 1
+        if isYouTube {
+            youtubeFailuresInARow += 1
+        }
         if failedInARow >= Self.maxFailedInARow {
+            let shouldFallback = fallbackToCacheOnFailure
+                && !inLocalCacheFallback
+                && (youtubeFailuresInARow >= Self.maxFailedInARow || youtubeQueryFailures >= Self.maxFailedInARow)
             failedInARow = 0
+            youtubeFailuresInARow = 0
+            youtubeQueryFailures = 0
+            if shouldFallback {
+                inLocalCacheFallback = true
+                clearTransitions()
+                markProgress(now)
+                return [.fallbackToLocalCache]
+            }
             stopAfterFailure()
             return [.pause, .toast(Self.stoppedToast)]
+        }
+        if fallbackToCacheOnFailure
+            && !inLocalCacheFallback
+            && youtubeQueryFailures >= Self.maxFailedInARow
+            && nextIndex() == nil {
+            failedInARow = 0
+            youtubeFailuresInARow = 0
+            youtubeQueryFailures = 0
+            inLocalCacheFallback = true
+            clearTransitions()
+            markProgress(now)
+            return [.fallbackToLocalCache]
         }
         var actions: [PlayerAction] = [.toast(Self.skippingToast(cur.track.title))]
         actions += endSession()
@@ -1048,6 +1132,7 @@ public struct PlayerStateMachine: Sendable {
     }
 
     mutating func stopAfterFailure() {
+        inLocalCacheFallback = false
         clearTransitions()
         snapshot.playing = false
         snapshot.buffering = false
@@ -1211,6 +1296,9 @@ public struct PlayerStateMachine: Sendable {
 
     mutating func goIdle() {
         clearTransitions()
+        inLocalCacheFallback = false
+        youtubeFailuresInARow = 0
+        youtubeQueryFailures = 0
         pendingAdvance = false
         generation += 1
         loadedUID = nil

@@ -29,6 +29,7 @@ public enum SettingsKey {
     public static let deviceEQEnabled = "device.eq_enabled"
     public static let deviceEQPreset = "device.eq_preset"
     public static let deviceEQBands = "device.eq_bands"
+    public static let deviceFallbackToCacheOnFailure = "device.fallback_to_cache_on_failure"
     public static let deviceSpeedEstimate = "device.speed_estimate"   // JSON {kbps, at, interface}
     public static let connectDeviceName = "connect.device_name"
 
